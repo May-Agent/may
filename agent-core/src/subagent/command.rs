@@ -30,8 +30,8 @@ use super::external::{ExternalAgents, ExternalStart};
 use super::finished::{CallId, Expires, Finished};
 use super::mounts::PromptFiles;
 use super::report::{
-    CommitListing, ForkRefusal, ForkRefused, SubagentBrief, SubagentError, SubagentReport,
-    SubagentResult, SubagentUsage, render,
+    CommitListing, ForkRefusal, ForkRefused, ReadOnlySubagentBrief, SubagentBrief, SubagentError,
+    SubagentReport, SubagentResult, SubagentUsage, render,
 };
 use super::tier::{Tier, TierModels};
 use crate::agent::ModelSlot;
@@ -260,6 +260,8 @@ struct Held<LLM: LanguageModel + 'static> {
     /// The directories its grant hands over, a run's diff covers them.
     granted: Vec<PathBuf>,
     working_copies: Vec<PathBuf>,
+    /// The read-only workspace directory named on a confined subagent's first prompt.
+    readonly_workspace: Option<PathBuf>,
     body: Body<LLM>,
 }
 
@@ -303,6 +305,8 @@ struct Pending<LLM: LanguageModel + 'static> {
     agents: AgentsMdBlocks,
     /// Set for `explore` only when the target repository already has a ready index.
     indexed_search_command: Option<&'static str>,
+    /// The caller's workspace directory for read-only subagents that skip cloning.
+    readonly_workspace: Option<PathBuf>,
 }
 
 enum Source {
@@ -602,6 +606,7 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
             ledger,
             granted: requested.granted(Some(working_dir)),
             working_copies,
+            readonly_workspace: None,
             body: Body::External {
                 session: Box::new(session),
                 shell: Some(shell),
@@ -671,7 +676,7 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
                     && tier.is_some()
                 {
                     anyhow::bail!(
-                        "subagent '{name}' pins the {} tier; a call chooses a concrete model with `--model`",
+                        "subagent '{name}' already pins the {} tier; omit `--tier` (or pass a concrete `--model` from `models`)",
                         pinned.short_name()
                     );
                 }
@@ -722,9 +727,21 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
         );
         let working_dir = self.caller_dir(caller);
         let granted = grant.granted(Some(working_dir));
-        let (shell, tui_registry) = self
-            .launch(grant.grant(Some(working_dir)), caller, &name, confined)
-            .await?;
+        let shell_grant = if confined {
+            SubagentGrant::read_only()
+        } else {
+            grant.grant(Some(working_dir))
+        };
+        let (shell, tui_registry) = self.launch(shell_grant, caller, &name, confined).await?;
+        let readonly_workspace = confined.then(|| {
+            if working_dir == self.settings().base_dir
+                && let Some(cwd) = &self.settings().session_cwd
+            {
+                cwd.clone()
+            } else {
+                working_dir.to_path_buf()
+            }
+        });
         // A named subagent works under the rules of where it works: its
         // granted worktree or cloned working copy, else the directory the
         // call ran in. A fork inherits the parent's blocks instead.
@@ -738,11 +755,11 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
                             .prepared_space()
                             .and_then(|space| space.working_copies().first().cloned())
                     })
+                    .or_else(|| readonly_workspace.clone())
                     .unwrap_or_else(|| working_dir.to_path_buf());
                 let agents_fut = load_agents_md(self.settings().global_agents.as_deref(), &root);
                 // Probe the caller's checkout (matching `CodeSearchTool`'s default worktree),
-                // never the freshly cloned ephemeral `working_copies` child repo which has no
-                // index of its own.
+                // never an ephemeral child clone which has no index of its own.
                 let indexed_fut = async {
                     if definition.name != "explore" {
                         return None;
@@ -778,6 +795,7 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
             granted,
             agents,
             indexed_search_command,
+            readonly_workspace,
         })
     }
 
@@ -796,6 +814,7 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
             granted,
             agents,
             indexed_search_command,
+            readonly_workspace,
         } = pending;
         let floor = match &source {
             Source::Definition(_) => ContextPolicy::default().compaction_floor,
@@ -901,6 +920,7 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
             ledger,
             granted,
             working_copies,
+            readonly_workspace,
             body: Body::Agent(Box::new(session)),
         }
     }
@@ -947,15 +967,28 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
 }
 
 /// A run's brief: with working copies in its space, the first prompt says
-/// where they are.
-fn run_prompt<'a>(prompt: &'a str, resumed: bool, working_copies: &[PathBuf]) -> Cow<'a, str> {
-    if resumed || working_copies.is_empty() {
+/// where they are; for a read-only run without working copies, it names the
+/// caller's read-only workspace directory directly.
+fn run_prompt<'a>(
+    prompt: &'a str,
+    resumed: bool,
+    working_copies: &[PathBuf],
+    readonly_workspace: Option<&Path>,
+) -> Cow<'a, str> {
+    if resumed {
         Cow::Borrowed(prompt)
-    } else {
+    } else if !working_copies.is_empty() {
         Cow::Owned(render(&SubagentBrief {
             working_copies,
             brief: prompt,
         }))
+    } else if let Some(workspace_dir) = readonly_workspace {
+        Cow::Owned(render(&ReadOnlySubagentBrief {
+            workspace_dir,
+            brief: prompt,
+        }))
+    } else {
+        Cow::Borrowed(prompt)
     }
 }
 
@@ -1073,7 +1106,13 @@ impl<LLM: LanguageModel + Clone + 'static> SubagentCommand<LLM> {
             prompt: prompt.clone(),
         });
 
-        let prompt_text = run_prompt(&prompt, resumed, &held.working_copies).into_owned();
+        let prompt_text = run_prompt(
+            &prompt,
+            resumed,
+            &held.working_copies,
+            held.readonly_workspace.as_deref(),
+        )
+        .into_owned();
         let (done_tx, done_rx) = async_channel::bounded::<(RunOutcome, Held<LLM>)>(1);
         executor_core::Executor::spawn(&executor_core::DefaultExecutor, async move {
             let outcome = run.run(&mut held.body, &prompt_text).await;
@@ -1401,9 +1440,36 @@ mod tests {
         });
         assert!(search.contains("`search`"), "{search}");
         assert!(search.contains("`search \"<description>\"`"), "{search}");
+        assert!(
+            search.contains("`search --files \"<description>\"`"),
+            "{search}"
+        );
 
         let rag = render(&super::super::report::ExploreIndexed { search_cmd: "rag" });
         assert!(rag.contains("`rag`"), "{rag}");
         assert!(rag.contains("`rag \"<description>\"`"), "{rag}");
+        assert!(rag.contains("`rag --files \"<description>\"`"), "{rag}");
+    }
+
+    #[test]
+    fn read_only_run_prompt_names_workspace_without_commit_instructions() {
+        let rendered = run_prompt(
+            "Trace compaction retry flow",
+            false,
+            &[],
+            Some(Path::new("/workspace/repo")),
+        );
+        assert!(
+            rendered.contains("Workspace directory (read-only): /workspace/repo"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Trace compaction retry flow"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("commit your work"),
+            "read-only subagent prompt must not ask to commit: {rendered}"
+        );
     }
 }

@@ -5376,6 +5376,12 @@ fn prepare_agent_for_request_with_stages<'a>(
                 agent.environment(),
                 crate::agent::AgentEnvironment::Container { .. }
             );
+            // Never reuse a prewarmed or parked agent whose interactivity mode
+            // disagrees with the session (for example, an agent prewarmed on
+            // `POST /api/sessions` before `PATCH { non_interactive: true }`).
+            if agent.is_non_interactive() != ctx.non_interactive {
+                return false;
+            }
             // Moving the home environment between host and container
             // cannot apply in place, so wait until the cache goes cold.
             !(!kind.is_resume()

@@ -103,6 +103,17 @@ pub struct SubagentBrief<'a> {
     pub brief: &'a str,
 }
 
+/// A fresh read-only subagent's first prompt naming the caller's workspace
+/// directory without implying any writable working copy or commit step.
+#[derive(Template)]
+#[template(path = "subagent/readonly_brief.txt", escape = "none")]
+pub struct ReadOnlySubagentBrief<'a> {
+    /// The workspace directory to inspect.
+    pub workspace_dir: &'a std::path::Path,
+    /// The brief.
+    pub brief: &'a str,
+}
+
 /// Extra instruction injected for the `explore` subagent only when the target
 /// repository already has a ready `repo-search` index.
 #[derive(Template)]

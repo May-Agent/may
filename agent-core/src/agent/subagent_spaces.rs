@@ -180,6 +180,11 @@ impl SubagentSpaces for SessionSubagentSpaces {
                 .map_err(SubagentSpaceError::Directories)?;
         }
         let prepared = prepared.with_env_dir(crate::tasks_md::ENV, tasks_md);
+        // Read-only subagents inspect the caller's workspace directly and never
+        // commit, so they need neither a child git clone nor commit-signing config.
+        if run.read_only {
+            return Ok(prepared);
+        }
         // A subagent's `HOME` is its space: the sandbox `.gitconfig` the
         // launcher's space carries (signing program, identity) is copied so
         // the run's commits look like the session's own.
@@ -304,6 +309,7 @@ mod tests {
                 space: &space,
                 launcher: &session.root,
                 caller: &caller,
+                read_only: false,
             })
             .await
             .unwrap();
@@ -361,6 +367,7 @@ mod tests {
                 space: &space,
                 launcher: &session.root,
                 caller: &elsewhere,
+                read_only: false,
             })
             .await
             .unwrap();
@@ -405,6 +412,7 @@ mod tests {
                 space: &space,
                 launcher: &session.root,
                 caller: &session.clone,
+                read_only: false,
             })
             .await
             .unwrap();
@@ -429,6 +437,7 @@ mod tests {
                 space: &space,
                 launcher: &root,
                 caller: &root,
+                read_only: false,
             })
             .await
             .unwrap();
@@ -481,6 +490,7 @@ mod tests {
                 space: &outer,
                 launcher: &session.root,
                 caller: &session.clone,
+                read_only: false,
             })
             .await
             .unwrap();
@@ -498,6 +508,7 @@ mod tests {
                 space: &inner,
                 launcher: &outer,
                 caller: &outer_copy,
+                read_only: false,
             })
             .await
             .unwrap();
@@ -510,6 +521,31 @@ mod tests {
             git(&inner.join(WORKING_COPY), &["remote", "get-url", "origin"]).trim(),
             outer_copy.to_string_lossy()
         );
+    }
+
+    /// A read-only run launched from inside a session clone gets its writable
+    /// temporary/cache directories and skips creating a child git clone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_only_run_skips_cloning_and_keeps_writable_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::new(&tmp).await;
+        let space = Session::space(&session.root, "explore-1");
+
+        let prepared = session
+            .spaces
+            .prepare(RunSpace {
+                space: &space,
+                launcher: &session.root,
+                caller: &session.clone,
+                read_only: true,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(prepared, expected_env(&space));
+        assert_eq!(prepared.working_copies(), &[] as &[PathBuf]);
+        assert_env_dirs_exist(&space);
+        assert!(!space.join(WORKING_COPY).exists());
     }
 
     /// A launch directory that does not resolve fails the launch.
@@ -525,6 +561,7 @@ mod tests {
                 space: &space,
                 launcher: &session.root,
                 caller: &session.root.join("missing"),
+                read_only: false,
             })
             .await
             .unwrap_err();
