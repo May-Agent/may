@@ -5884,6 +5884,8 @@ fn compaction_probe_context(start_distance: usize, safe_buffer: usize) -> Contex
         // before the pause point.
         compact_ceiling: 40_000 - safe_buffer,
         start_distance: start_distance.saturating_sub(safe_buffer),
+        start_max_fraction: 1.0,
+        warn_max_fraction: 1.0,
         ..ContextConfig::default()
     }
 }

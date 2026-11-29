@@ -171,7 +171,7 @@ mod tests {
         // reserve, below the 400k ceiling.
         assert_eq!(report.compact_tokens, 180_000);
         assert_eq!(report.autocompact_buffer_tokens, 20_000);
-        assert_eq!(report.compact_start_tokens, 130_000);
+        assert_eq!(report.compact_start_tokens, 162_000);
     }
 
     #[test]
@@ -188,7 +188,7 @@ mod tests {
             &ContextPolicy::default(),
         );
         assert_eq!(report.compact_tokens, 400_000);
-        assert_eq!(report.compact_start_tokens, 350_000);
+        assert_eq!(report.compact_start_tokens, 380_000);
         assert_eq!(report.autocompact_buffer_tokens, 600_000);
     }
 
@@ -210,8 +210,27 @@ mod tests {
             &policy,
         );
         assert_eq!(report.compact_tokens, 100_000);
-        assert_eq!(report.compact_start_tokens, 80_000);
+        // Bounded by default start_max_fraction (10% of 100k = 10k).
+        assert_eq!(report.compact_start_tokens, 90_000);
         assert_eq!(report.phase, ContextWindowPhase::Compacting);
+
+        let uncapped = may_config::ContextConfig {
+            compact_ceiling: 100_000,
+            start_distance: 20_000,
+            start_max_fraction: 1.0,
+            ..may_config::ContextConfig::default()
+        }
+        .policy();
+        let report = ContextReport::assemble(
+            "gpt-5",
+            "openai",
+            &inventory(&[], &native_tools()),
+            &test_context(),
+            &test_metrics(),
+            ContextWindowPhase::Compacting,
+            &uncapped,
+        );
+        assert_eq!(report.compact_start_tokens, 80_000);
     }
 
     #[test]
