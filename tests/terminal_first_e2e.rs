@@ -122,7 +122,7 @@ enum CompactionProbe {
     /// Every compaction is answered with a valid handoff at once, for a
     /// compaction nothing else in flight would release.
     LandsAtOnce,
-    /// The compaction and the retry aither makes on a bad answer get
+    /// The compaction and the retries aither makes on bad answers get
     /// something that is no handoff; the rerun on the cleaned context gets a
     /// valid one.
     FailsThenLands,
@@ -420,7 +420,7 @@ impl MockScenarioState {
         self.request_index += 1;
         if is_compaction_request(request) {
             self.compactions += 1;
-            if matches!(probe, CompactionProbe::FailsThenLands) && self.compactions <= 2 {
+            if matches!(probe, CompactionProbe::FailsThenLands) && self.compactions <= 3 {
                 return MockHttpResponse::sse(text_stream_frames(
                     vec!["this is not a handoff".to_string()],
                     Duration::ZERO,
@@ -3438,7 +3438,7 @@ fn is_compaction_request(request: &Value) -> bool {
         .get("messages")
         .and_then(Value::as_array)
         .is_some_and(|messages| {
-            messages.iter().rev().take(3).any(|message| {
+            messages.iter().rev().take(6).any(|message| {
                 message
                     .get("content")
                     .and_then(Value::as_str)
@@ -6057,8 +6057,8 @@ async fn a_failed_compaction_shows_its_cleanup_and_rerun() {
         .filter(|request| is_compaction_request(request))
         .count();
     assert_eq!(
-        compactions, 3,
-        "the compaction and its retry fail, the rerun lands"
+        compactions, 4,
+        "the compaction and its two retries fail, the rerun lands"
     );
     server.stop().await;
     environment.release(&harness, &session_id).await;
