@@ -330,7 +330,9 @@ async fn crossing_the_warning_distance_raises_one_alert_in_a_session() {
     let context = ContextConfig {
         compact_ceiling: 40_000,
         start_distance: 2_000,
+        start_max_fraction: 1.0,
         warn_distance: 10_000,
+        warn_max_fraction: 1.0,
         ..ContextConfig::default()
     };
     let mut session = Box::pin(Session::start(&config_for(&model, context))).await;
@@ -341,7 +343,8 @@ async fn crossing_the_warning_distance_raises_one_alert_in_a_session() {
 
     let last = model.last_request().await;
     assert_eq!(
-        last.matches("from automatic compaction").count(),
+        last.matches("Automatic compaction will start in about")
+            .count(),
         1,
         "one alert in the window: {last}"
     );
@@ -451,7 +454,9 @@ async fn async_compaction_restores_context_folds_post_fork_and_allows_file_recal
         handoff_reserve: 2_000,
         compact_ceiling: 50_000,
         start_distance: 25_000,
+        start_max_fraction: 1.0,
         warn_distance: 30_000,
+        warn_max_fraction: 1.0,
         ..ContextConfig::default()
     };
     let config = config_for(&model, context);

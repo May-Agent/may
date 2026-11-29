@@ -188,7 +188,7 @@ During streaming:
 ```
 
 # Terminal-first tool calling
-The native tools are `terminal`, `monitor`, the terminal controls (`terminal_input`, `terminal_read`) and `compact` (aither's `AgentBuilder` registers it and arms the one-shot pre-compaction alert; its description carries the when-to-compact rule, so May's prompt does not repeat it). Background jobs are identified by their real OS PID inside their execution environment and signaled or stopped with native `kill` commands inside `terminal`. This describes command execution capability and does not imply a specific shell implementation.
+The native tools are `terminal`, `monitor`, the terminal controls (`terminal_input`, `terminal_read`) and `compact` (May's prompt tells the model to call `compact` on topic or task switches; the one-shot pre-compaction alert reminds it to update notes before background compaction starts without urging a `compact` call). Background jobs are identified by their real OS PID inside their execution environment and signaled or stopped with native `kill` commands inside `terminal`. This describes command execution capability and does not imply a specific shell implementation.
 
 Everything else is exposed as CLI commands through the terminal tool's IPC bridge rather than as additional native tools.
 A tool the model provider executes server-side is the exception: it is passed to the provider natively and, while enabled, replaces the corresponding terminal command. Web search is always that hosted tool (`web_search` / `google_search`); May does not register a `websearch` command or a client-side search engine. High-frequency browser work should use the May-managed `browser` command rather than ad-hoc shell recipes or direct browser installers.

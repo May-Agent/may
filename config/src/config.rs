@@ -1896,9 +1896,10 @@ impl LanguageConfig {
 /// `[context]` section: when a session's conversation is compacted.
 ///
 /// The pause point is `min(window - handoff_reserve, compact_ceiling)`
-/// tokens; the distances are token counts before it. aither applies them, and
-/// a change reaches running sessions at their next turn.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+/// tokens; the start and warn distances are token counts before it, each
+/// bounded by its fraction of the pause point. aither applies them, and a
+/// change reaches running sessions at their next turn.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ContextConfig {
     /// Tokens kept free below the window for the compaction request and the
@@ -1907,12 +1908,18 @@ pub struct ContextConfig {
     /// Most tokens the conversation may hold before it is compacted,
     /// whatever the window.
     pub compact_ceiling: usize,
-    /// Tokens before the pause point at which compaction starts in the
+    /// Maximum tokens before the pause point at which compaction starts in the
     /// background while the run keeps streaming.
     pub start_distance: usize,
-    /// Tokens before the pause point at which the agent is told once to save
-    /// its work and call `compact` itself.
+    /// Maximum share of the pause point (`0.0..=1.0`) that `start_distance`
+    /// may claim.
+    pub start_max_fraction: f32,
+    /// Maximum tokens before the pause point at which the agent is told once
+    /// to update its notes and records before automatic compaction runs.
     pub warn_distance: usize,
+    /// Maximum share of the pause point (`0.0..=1.0`) that `warn_distance`
+    /// may claim.
+    pub warn_max_fraction: f32,
     /// Tokens before the warn point from which a model that counts through a
     /// provider endpoint is asked for an exact count.
     pub count_distance: usize,
@@ -1925,7 +1932,9 @@ impl Default for ContextConfig {
             handoff_reserve: policy.handoff_reserve,
             compact_ceiling: policy.compact_ceiling,
             start_distance: policy.start_distance,
+            start_max_fraction: policy.start_max_fraction,
             warn_distance: policy.warn_distance,
+            warn_max_fraction: policy.warn_max_fraction,
             count_distance: policy.count_distance,
         }
     }
@@ -1940,7 +1949,9 @@ impl ContextConfig {
             handoff_reserve: self.handoff_reserve,
             compact_ceiling: self.compact_ceiling,
             start_distance: self.start_distance,
+            start_max_fraction: self.start_max_fraction,
             warn_distance: self.warn_distance,
+            warn_max_fraction: self.warn_max_fraction,
             count_distance: self.count_distance,
             ..aither_agent::ContextPolicy::default()
         }

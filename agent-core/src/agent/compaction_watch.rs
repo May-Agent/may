@@ -87,7 +87,7 @@ impl WindowGauge {
     fn remaining(&self) -> usize {
         self.window().map_or(0, |window| {
             self.policy
-                .pause_point(window)
+                .start_point(window)
                 .saturating_sub(self.tokens())
         })
     }
@@ -306,7 +306,9 @@ mod tests {
         ContextPolicy {
             compact_ceiling: 40_000,
             start_distance: 2_000,
+            start_max_fraction: 1.0,
             warn_distance: 10_000,
+            warn_max_fraction: 1.0,
             ..ContextPolicy::default()
         }
     }
@@ -324,7 +326,18 @@ mod tests {
         );
         gauge.record(31_000);
         assert_eq!(source.peek(request).await.len(), 1, "a preview shows it");
-        assert_eq!(source.blocks(request).await.len(), 1);
+        let blocks = source.blocks(request).await;
+        assert_eq!(blocks.len(), 1);
+        // start_point is 38_000 (40_000 - 2_000), so remaining is 7_000 (not 9_000 to pause_point).
+        let text = blocks[0].block().content();
+        assert!(
+            text.contains("7000 tokens"),
+            "alert must report distance to start_point: {text}"
+        );
+        assert!(
+            text.contains("do not stop or call `compact`"),
+            "alert must remind to update notes without urging compact: {text}"
+        );
         gauge.record(35_000);
         assert!(source.blocks(request).await.is_empty(), "once");
 
