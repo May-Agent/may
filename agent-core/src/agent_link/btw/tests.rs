@@ -381,10 +381,9 @@ async fn a_side_request_reads_the_context_of_a_running_turn() {
             .await
             .expect("the side request is allowed")
             .expect("the recipient has a live agent");
-        let mut messages = side.messages;
-        messages.push(aither_core::llm::Message::user(QUESTION));
+        let request = side.side_request([aither_core::llm::Message::user(QUESTION)]);
         let mut answer = String::new();
-        let mut stream = std::pin::pin!(side.model.respond(messages));
+        let mut stream = std::pin::pin!(side.model.respond_request(request));
         while let Some(event) = stream.next().await {
             if let aither_core::llm::Event::Text(text) = event.expect("the model answers") {
                 answer.push_str(&text);
@@ -420,6 +419,21 @@ async fn a_side_request_reads_the_context_of_a_running_turn() {
         .collect::<Vec<_>>();
     assert_eq!(own.len(), 2, "the turn sent its two requests");
     assert!(own[1].contains(TURN_MARKER));
+    let side_json: serde_json::Value = serde_json::from_str(&asked[0]).expect("side JSON");
+    let turn_json: serde_json::Value = serde_json::from_str(&own[1]).expect("turn JSON");
+    assert_eq!(
+        side_json["tools"], turn_json["tools"],
+        "the side request carries the same tool definitions as the running turn"
+    );
+    assert_eq!(
+        side_json["tool_choice"],
+        serde_json::json!("none"),
+        "the side request disables tool execution with tool_choice=none"
+    );
+    assert_eq!(
+        side_json["prompt_cache_key"], turn_json["prompt_cache_key"],
+        "the side request shares the running turn's prompt-cache key"
+    );
     for body in own {
         assert!(
             !body.contains(ANSWER) && !body.contains("agent-btw"),

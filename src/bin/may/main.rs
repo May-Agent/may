@@ -1288,7 +1288,7 @@ where
                         TuiEvent::ContextReport(_)
                         | TuiEvent::UsageReport(_)
                         | TuiEvent::ContextDump(_)
-                        | TuiEvent::ContextMessages(_)
+                        | TuiEvent::SideRequest(_)
                         | TuiEvent::SideModel(_)
                         | TuiEvent::ContextDumpSaved { .. } => {
                             // Reports arrive on the context channel; the agent

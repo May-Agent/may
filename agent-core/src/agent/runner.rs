@@ -88,6 +88,7 @@ pub fn spawn_idle_worker<E: Executor + 'static>(
     let subagent_runs = agent.subagent_runs();
     let languages = agent.language_guard();
     let warmth = agent.cache_warmth();
+    let non_interactive = agent.is_non_interactive();
     let subagent_tracker = agent.subagent_tracker();
 
     executor
@@ -108,6 +109,7 @@ pub fn spawn_idle_worker<E: Executor + 'static>(
         subagent_runs: Some(subagent_runs),
         languages: Some(languages),
         warmth: Some(warmth),
+        non_interactive,
         subagent_tracker,
         foreign_turns: None,
         background: None,
@@ -231,9 +233,9 @@ async fn run_worker(
                 let _ = event_tx.send(TuiEvent::ContextDump(dump)).await;
                 let _ = event_tx.send(TuiEvent::Complete).await;
             }
-            WorkerCommand::ContextMessages { event_tx } => {
-                let messages = agent.context_messages().await;
-                let _ = event_tx.send(TuiEvent::ContextMessages(messages)).await;
+            WorkerCommand::SideRequest { extra, event_tx } => {
+                let request = agent.side_request(extra).await.map(Box::new);
+                let _ = event_tx.send(TuiEvent::SideRequest(request)).await;
                 let _ = event_tx.send(TuiEvent::Complete).await;
             }
             WorkerCommand::SideModel { event_tx } => {
@@ -565,7 +567,7 @@ async fn race_against_commands<F: Future>(
                 | WorkerCommand::ContextReport { .. }
                 | WorkerCommand::UsageReport { .. }
                 | WorkerCommand::ContextDump { .. }
-                | WorkerCommand::ContextMessages { .. }
+                | WorkerCommand::SideRequest { .. }
                 | WorkerCommand::SideModel { .. } => deferred.push(command),
                 WorkerCommand::Compact { event_tx, .. } => {
                     let _ = event_tx
