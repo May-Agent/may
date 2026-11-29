@@ -187,6 +187,12 @@ impl ParkedAgents {
         self.workers().contains_key(session_id)
     }
 
+    /// Whether `session_id`'s idle agent is running in non-interactive mode.
+    pub fn is_non_interactive(&self, session_id: &str) -> bool {
+        self.get(session_id)
+            .is_some_and(|worker| worker.is_non_interactive())
+    }
+
     /// The prompt-cache entry of `session_id`'s idle agent, when it has one.
     pub fn cache_warmth(&self, session_id: &str) -> Option<aither_agent::CacheWarmth> {
         self.get(session_id)?.cache_warmth().cloned()
@@ -553,27 +559,32 @@ pub async fn btw_inner(
     // A live agent answers through a read-only fork of itself: it may run
     // commands in its own sandboxed space to gather what the answer needs.
     let question = req.messages.last().map(|message| message.content.clone());
-    if let Some(question) = question
+    if let Some(question) = question.as_deref()
         && let Some(answer) = super::agent_messaging(state)
-            .side_answer(session_id, &question)
+            .side_answer(session_id, question)
             .await
             .map_err(internal_error)?
     {
         return Ok(Json(BtwResponse { answer }));
     }
-    let messages = req
-        .messages
-        .into_iter()
-        .map(|message| match message.role.as_str() {
-            "system" => Message::system(message.content),
-            "assistant" => Message::assistant(message.content),
-            _ => Message::user(message.content),
-        })
-        .collect::<Vec<_>>();
-    let worker = idle_agent(state, session_id).await?;
-    let llm = worker.side_model().await.map_err(internal_error_message)?;
+    let extra: Vec<Message> = question.into_iter().map(Message::user).collect();
+    let (llm, request) = if let Some(side) = super::sidecar::side_context(state, session_id)
+        .await
+        .map_err(internal_error)?
+    {
+        let request = side.side_request(extra);
+        (side.model, request)
+    } else {
+        let worker = idle_agent(state, session_id).await?;
+        let request = worker
+            .side_request(extra)
+            .await
+            .map_err(internal_error_message)?;
+        let llm = worker.side_model().await.map_err(internal_error_message)?;
+        (llm, request)
+    };
     let mut answer = String::new();
-    let mut stream = std::pin::pin!(llm.respond(messages));
+    let mut stream = std::pin::pin!(llm.respond_request(request));
     while let Some(event) = stream.next().await {
         match event {
             Ok(aither_core::llm::Event::Text(text)) => answer.push_str(&text),

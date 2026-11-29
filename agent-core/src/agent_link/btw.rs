@@ -80,32 +80,16 @@ impl ForkLauncher {
     }
 }
 
-/// What a fork does with its context.
-enum ForkTask<'a> {
-    /// Answers `prompt`.
-    Answer(&'a str),
-    /// Reads the messages its next request would carry.
-    ReadContext,
-}
-
-enum ForkOutcome {
-    Answer(String),
-    Context {
-        messages: Vec<Message>,
-        cache_epoch: u32,
-    },
-}
-
 impl ForkHost {
-    /// Runs `task` on a read-only fork of `snapshot` whose shell is
+    /// Answers `prompt` on a read-only fork of `snapshot` whose shell is
     /// launched from `launcher`, then removes the fork's space.
     async fn run_fork(
         &self,
         snapshot: &aither_agent::ForkSnapshot,
         launcher: &SessionShell,
         base_registry: Option<&crate::ipc::CommandRegistry>,
-        task: ForkTask<'_>,
-    ) -> Result<ForkOutcome, AgentLinkError> {
+        prompt: &str,
+    ) -> Result<String, AgentLinkError> {
         let mut shell = launcher
             .subagent(SubagentGrant::new(), None, "btw")
             .await
@@ -143,17 +127,7 @@ impl ForkHost {
                 BTW_FORK, None,
             )));
         let mut fork = self.toolkit.register(builder, &shell, Some(valve)).build();
-        let outcome = match task {
-            ForkTask::Answer(prompt) => fork.query(prompt).await.map(ForkOutcome::Answer),
-            ForkTask::ReadContext => {
-                fork.snapshot_context_window()
-                    .await
-                    .map(|window| ForkOutcome::Context {
-                        messages: window.messages,
-                        cache_epoch: window.metrics.prompt_cache_epoch,
-                    })
-            }
-        };
+        let outcome = fork.query(prompt).await;
         drop(fork);
         // The fork's space held nothing anyone reads again.
         if let Err(error) = async_fs::remove_dir_all(&space).await {
@@ -163,15 +137,28 @@ impl ForkHost {
     }
 }
 
-/// A live session agent's context for a side request, read from a fork.
+/// A live session agent's context for a side request, backed by the latest
+/// [`aither_agent::ForkSnapshot`] the agent published.
 #[derive(Debug)]
 pub struct SideContext {
-    /// The messages the agent's next request would carry.
-    pub messages: Vec<Message>,
-    /// The agent's model under the prompt-cache key its requests carry.
+    snapshot: Arc<aither_agent::ForkSnapshot>,
+    /// The agent's model.
     pub model: ModelSlot<ProviderLlm>,
     /// The agent's communication and working languages.
     pub languages: crate::harness::language::Languages,
+}
+
+impl SideContext {
+    /// Builds a side [`aither_core::llm::LLMRequest`] that preserves the
+    /// agent's system prompt, tool definitions, parameters, and read-only
+    /// prompt-cache key, appends `extra`, and sets `ToolChoice::None`.
+    #[must_use]
+    pub fn side_request(
+        &self,
+        extra: impl IntoIterator<Item = Message>,
+    ) -> aither_core::llm::LLMRequest {
+        self.snapshot.side_request(extra)
+    }
 }
 
 /// The fork source and model of every session agent the daemon hosts.
@@ -352,17 +339,9 @@ impl AgentMessaging {
                 .expect("btw question template must render");
 
                 let base_registry = host.launcher.get().and_then(|(_, reg)| reg.as_ref());
-                let ForkOutcome::Answer(answer) = host
-                    .run_fork(
-                        &snapshot,
-                        launcher,
-                        base_registry,
-                        ForkTask::Answer(&prompt),
-                    )
-                    .await?
-                else {
-                    unreachable!("an answering fork gives an answer");
-                };
+                let answer = host
+                    .run_fork(&snapshot, launcher, base_registry, &prompt)
+                    .await?;
                 Ok(BtwAnswer {
                     recipient: recipient.name,
                     recipient_id: recipient.session_id,
@@ -442,17 +421,9 @@ impl AgentMessaging {
         .render()
         .map_err(|e| AgentLinkError::Fork(e.to_string()))?;
 
-        let ForkOutcome::Answer(answer) = host
-            .run_fork(
-                &snapshot,
-                target_launcher,
-                base_registry.as_ref(),
-                ForkTask::Answer(&prompt),
-            )
-            .await?
-        else {
-            unreachable!("an answering fork gives an answer");
-        };
+        let answer = host
+            .run_fork(&snapshot, target_launcher, base_registry.as_ref(), &prompt)
+            .await?;
         Ok(BtwAnswer {
             recipient: recipient.name,
             recipient_id: recipient.session_id,
@@ -507,27 +478,19 @@ impl AgentMessaging {
         }
         .render()
         .expect("btw user question template must render");
-        let ForkOutcome::Answer(answer) = host
-            .run_fork(
-                &snapshot,
-                launcher,
-                base_registry.as_ref(),
-                ForkTask::Answer(&prompt),
-            )
-            .await?
-        else {
-            unreachable!("an answering fork gives an answer");
-        };
+        let answer = host
+            .run_fork(&snapshot, launcher, base_registry.as_ref(), &prompt)
+            .await?;
         Ok(Some(answer))
     }
 
     /// The context of `session_id`'s live agent for a side request (`/btw`,
-    /// `/progress`), read from a read-only fork of the request it sent last,
-    /// so it holds what the agent's context holds now, working or idle,
-    /// without touching the agent. `None` when the session has no live
-    /// agent that has sent a request; the caller then reads the idle agent.
-    /// An idle agent with a cold prompt cache, or one about to compact, is
-    /// refused.
+    /// `/progress`, prompt suggestion), backed by the latest
+    /// [`aither_agent::ForkSnapshot`] it published, so it holds what the
+    /// agent's context holds now, working or idle, without touching the agent
+    /// or spawning a fork shell. `None` when the session has no live agent
+    /// that has sent a request; the caller then reads the idle agent. An idle
+    /// agent with a cold prompt cache, or one about to compact, is refused.
     ///
     /// # Errors
     /// See [`AgentLinkError`].
@@ -539,9 +502,6 @@ impl AgentMessaging {
             return Ok(None);
         };
         let Some(snapshot) = host.source.latest() else {
-            return Ok(None);
-        };
-        let Some((launcher, base_registry)) = host.launcher.get() else {
             return Ok(None);
         };
         let name = status_name(&self.runtime_service, session_id).await?;
@@ -560,23 +520,9 @@ impl AgentMessaging {
         if !snapshot.allows_fork() {
             return Err(AgentLinkError::NearCompaction(name));
         }
-        let ForkOutcome::Context {
-            messages,
-            cache_epoch,
-        } = host
-            .run_fork(
-                &snapshot,
-                launcher,
-                base_registry.as_ref(),
-                ForkTask::ReadContext,
-            )
-            .await?
-        else {
-            unreachable!("a context-reading fork gives its context");
-        };
         Ok(Some(SideContext {
-            messages,
-            model: crate::agent::side_slot(&host.model, session_id, cache_epoch),
+            snapshot,
+            model: host.model.clone(),
             languages: host.languages,
         }))
     }

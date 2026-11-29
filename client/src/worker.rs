@@ -30,8 +30,9 @@ pub enum TuiEvent<S = ()> {
     UsageReport(may_protocol::session_usage::SessionUsageReport),
     /// Assembled-context dump for `/context dump` is ready.
     ContextDump(Result<may_protocol::context_dump::ContextDump, aither_agent::AgentError>),
-    /// The agent's effective context, read for a side request.
-    ContextMessages(Result<Vec<aither_core::llm::Message>, aither_agent::AgentError>),
+    /// A prefix-preserving, tool-disabled side request built from the agent's
+    /// effective context.
+    SideRequest(Result<Box<aither_core::llm::LLMRequest>, aither_agent::AgentError>),
     /// The agent's model for a side request, under its prompt-cache key.
     SideModel(Result<Box<S>, aither_agent::AgentError>),
     /// The daemon wrote the `/context dump` to `path`.
@@ -193,9 +194,12 @@ pub enum WorkerCommand<S = (), R = ()> {
         /// Where the dump goes.
         event_tx: Sender<TuiEvent<S>>,
     },
-    /// Read the effective context as request messages.
-    ContextMessages {
-        /// Where the messages go.
+    /// Build a prefix-preserving, tool-disabled side request with `extra`
+    /// messages appended.
+    SideRequest {
+        /// Additional messages appended after the agent's context.
+        extra: Vec<aither_core::llm::Message>,
+        /// Where the assembled request goes.
         event_tx: Sender<TuiEvent<S>>,
     },
     /// Read the model for a side request.
@@ -249,6 +253,10 @@ pub struct AgentWorker<S = (), R = ()> {
     /// daemon.
     #[doc(hidden)]
     pub warmth: Option<aither_agent::CacheWarmth>,
+    /// Whether the underlying agent was built for a non-interactive (one-shot)
+    /// session.
+    #[doc(hidden)]
+    pub non_interactive: bool,
     /// Tracker shared with the session's `subagent` IPC command.
     #[doc(hidden)]
     pub subagent_tracker: crate::subagent_tracker::SubagentTracker,
@@ -390,24 +398,40 @@ impl<S, R> AgentWorker<S, R> {
 
     /// Request the agent's effective context (system prefix, handoff, kept
     /// turns) as the messages its next request would carry. Reading changes
-    /// nothing: no runtime block is reconciled and no source is consumed.
+    /// Builds a prefix-preserving, tool-disabled side [`LLMRequest`] from the
+    /// agent's current context (carrying its active tool definitions,
+    /// read-only prompt-cache parameters, and `ToolChoice::None`) with `extra`
+    /// messages appended.
+    ///
+    /// # Errors
+    ///
+    /// Returns the agent's error when building the request fails, or when the
+    /// worker stops before answering.
     ///
     /// # Panics
     ///
     /// Panics when the worker command channel is already closed — the worker
     /// task has stopped unexpectedly.
-    #[must_use]
-    pub fn context_messages(&self) -> AgentHandle<S, R> {
+    pub async fn side_request(
+        &self,
+        extra: Vec<aither_core::llm::Message>,
+    ) -> Result<aither_core::llm::LLMRequest, String> {
         const ERR_WORKER_CHANNEL_CLOSED: &str =
             include_str!("../texts/agent_worker_channel_closed.txt");
         let (event_tx, event_rx) = unbounded::<TuiEvent<S>>();
         self.command_tx
-            .try_send(WorkerCommand::ContextMessages { event_tx })
+            .try_send(WorkerCommand::SideRequest { extra, event_tx })
             .unwrap_or_else(|_| panic!("{}", ERR_WORKER_CHANNEL_CLOSED.trim()));
-        AgentHandle {
-            event_rx,
-            command_tx: self.command_tx.clone(),
+        while let Ok(event) = event_rx.recv().await {
+            match event {
+                TuiEvent::SideRequest(result) => {
+                    return result.map(|req| *req).map_err(|error| error.to_string());
+                }
+                TuiEvent::Error(message) => return Err(message),
+                _ => {}
+            }
         }
+        Err("the agent stopped before it built a side request".to_string())
     }
 
     /// Run `turn` in the daemon; only a worker from
@@ -515,6 +539,13 @@ impl<S, R> AgentWorker<S, R> {
         self.warmth.as_ref()
     }
 
+    /// Whether the underlying agent belongs to a non-interactive (one-shot)
+    /// session.
+    #[must_use]
+    pub const fn is_non_interactive(&self) -> bool {
+        self.non_interactive
+    }
+
     /// A worker over `command_tx` whose agent runs in the daemon.
     #[must_use]
     pub fn remote(
@@ -528,6 +559,7 @@ impl<S, R> AgentWorker<S, R> {
             subagent_runs: None,
             languages: None,
             warmth: None,
+            non_interactive: false,
             subagent_tracker: crate::subagent_tracker::SubagentTracker::default(),
             foreign_turns: Some(foreign_turns),
             background: Some(background),

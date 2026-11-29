@@ -11,7 +11,7 @@ use askama::Template;
 use skyzen::Result as SkyResult;
 use skyzen::utils::Json;
 
-use crate::error::{internal_error, internal_error_message};
+use crate::error::internal_error_message;
 use crate::state::DaemonState;
 
 /// Longest a progress generation may take.
@@ -29,17 +29,11 @@ struct ProgressPrompt {
     language: Option<crate::harness::language::Language>,
 }
 
-/// The side request: the messages the session's agent would send next, then
-/// the instruction.
-fn progress_messages(
-    mut context: Vec<aither_core::llm::Message>,
-    language: Option<crate::harness::language::Language>,
-) -> Vec<aither_core::llm::Message> {
-    let prompt = ProgressPrompt { language }
+/// Renders the progress instruction in `language` when one is set.
+fn progress_prompt(language: Option<crate::harness::language::Language>) -> String {
+    ProgressPrompt { language }
         .render()
-        .expect("progress prompt template must render");
-    context.push(aither_core::llm::Message::user(prompt));
-    context
+        .expect("progress prompt template must render")
 }
 
 /// Rejects a report that finished more items than it counted.
@@ -64,31 +58,15 @@ pub async fn progress_inner(
 
 /// Generates the remaining-work report of `session_id`.
 async fn report(state: &Arc<DaemonState>, session_id: &str) -> SkyResult<ProgressReport> {
-    if let Some(side) = super::sidecar::side_context(state, session_id)
-        .await
-        .map_err(internal_error)?
-    {
-        let messages = progress_messages(side.messages, side.languages.communication());
-        return super::sidecar::generate_with::<_, ProgressReport>(
-            &side.model,
-            messages,
-            GENERATION_TIMEOUT,
-        )
-        .await
-        .and_then(validated)
-        .map_err(internal_error_message);
-    }
-    let context = super::sidecar::context_messages(state, session_id)
-        .await
-        .map_err(internal_error)?;
-    let languages = super::sidecar::languages(state, session_id)
-        .await
-        .map_err(internal_error)?;
-    let messages = progress_messages(context, languages.communication());
-    super::sidecar::generate::<ProgressReport>(state, session_id, messages, GENERATION_TIMEOUT)
-        .await
-        .and_then(validated)
-        .map_err(internal_error_message)
+    super::sidecar::generate_on_context::<ProgressReport>(
+        state,
+        session_id,
+        |languages| progress_prompt(languages.communication()),
+        GENERATION_TIMEOUT,
+    )
+    .await
+    .and_then(validated)
+    .map_err(internal_error_message)
 }
 
 impl super::sidecar::AuxOutput for ProgressReport {
@@ -131,10 +109,7 @@ mod tests {
     #[test]
     fn the_instruction_names_the_session_language() {
         let chinese: crate::harness::language::Language = "Chinese".parse().unwrap();
-        let context = vec![aither_core::llm::Message::user("继续")];
-        let messages = progress_messages(context, Some(chinese));
-        assert_eq!(messages.len(), 2, "the context, then the instruction");
-        let text = messages[1].content().to_string();
+        let text = progress_prompt(Some(chinese));
         assert!(text.contains("Write in Chinese"), "{text}");
     }
 
@@ -204,12 +179,21 @@ mod tests {
             .find(|body| body.contains("Say hello.") && !body.contains("Report the work"))
             .cloned()
             .expect("the agent's own turn reached the model");
-        let key = |body: &str| {
-            serde_json::from_str::<serde_json::Value>(body).expect("a JSON request")
-                ["prompt_cache_key"]
-                .clone()
-        };
-        assert_eq!(key(&request), key(&turn), "the same prompt-cache entry");
+        let req_json: serde_json::Value = serde_json::from_str(&request).expect("a JSON request");
+        let turn_json: serde_json::Value = serde_json::from_str(&turn).expect("a JSON request");
+        assert_eq!(
+            req_json["prompt_cache_key"], turn_json["prompt_cache_key"],
+            "the same prompt-cache entry"
+        );
+        assert_eq!(
+            req_json["tools"], turn_json["tools"],
+            "/progress preserves tool definitions to keep prompt-cache prefix parity"
+        );
+        assert_eq!(
+            req_json["tool_choice"],
+            serde_json::json!("none"),
+            "/progress disables tool execution via tool_choice=none"
+        );
         for field in [
             "done",
             "total",

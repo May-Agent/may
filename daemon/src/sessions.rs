@@ -1176,6 +1176,7 @@ pub async fn patch_session(
         // non-interactive so the next turn rebuilds with non-interactive
         // prompts, commands, and permission handlers.
         if !session.non_interactive {
+            crate::chat::suggest::cancel(&state, &id);
             state.session_prewarms.cancel(&id);
             state.parked_agents.evict_and_wait(&id).await;
         }

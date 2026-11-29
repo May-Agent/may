@@ -2483,6 +2483,22 @@ impl MayAgent {
         Ok(self.inner.snapshot_context_window().await?.messages)
     }
 
+    /// Builds a prefix-preserving, tool-disabled side [`LLMRequest`] from this
+    /// agent's current context (carrying its active tool definitions,
+    /// read-only prompt-cache parameters, and `ToolChoice::None`) with `extra`
+    /// messages appended.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] when the model profiles cannot be fetched during
+    /// initialization.
+    pub async fn side_request(
+        &mut self,
+        extra: impl IntoIterator<Item = LlmMessage>,
+    ) -> Result<aither_core::llm::LLMRequest, AgentError> {
+        self.inner.side_request(extra).await
+    }
+
     /// Get session ID.
     #[must_use]
     pub const fn session_id(&self) -> &SessionId {

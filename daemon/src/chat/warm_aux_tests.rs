@@ -318,8 +318,8 @@ async fn aux_generations_leave_the_conversation_and_the_next_request_untouched()
 
 const BTW_QUESTION: &str = "BTW-SENTINEL what is going on";
 
-/// The `prompt_cache_key` of the stub's request containing `needle`.
-async fn cache_key_of(stub: &StubModel, needle: &str) -> serde_json::Value {
+/// The JSON request body of the stub's latest request containing `needle`.
+async fn request_json_of(stub: &StubModel, needle: &str) -> serde_json::Value {
     let requests = stub.requests.lock().await;
     let body = requests
         .iter()
@@ -328,12 +328,19 @@ async fn cache_key_of(stub: &StubModel, needle: &str) -> serde_json::Value {
         .unwrap_or_else(|| panic!("no request carried {needle:?}"));
     let body: serde_json::Value = serde_json::from_str(body).expect("a JSON request");
     drop(requests);
-    body["prompt_cache_key"].clone()
+    body
+}
+
+/// The `prompt_cache_key` of the stub's request containing `needle`.
+async fn cache_key_of(stub: &StubModel, needle: &str) -> serde_json::Value {
+    request_json_of(stub, needle).await["prompt_cache_key"].clone()
 }
 
 /// A suggestion, a recap and a `/btw` question ask the provider under the key
 /// the session agent's own requests carry, including when the agent was
-/// rebuilt to continue the cache epoch of the one it replaced.
+/// rebuilt to continue the cache epoch of the one it replaced. Prefix-sharing
+/// side requests (`suggest`, idle `/btw`) also preserve the agent's exact tool
+/// definitions with `tool_choice: "none"`.
 #[tokio::test]
 async fn side_requests_carry_the_session_agents_prompt_cache_key() {
     let dir = tempfile::tempdir().expect("dir");
@@ -348,10 +355,16 @@ async fn side_requests_carry_the_session_agents_prompt_cache_key() {
     session.rebuild_at_epoch(&config, 3).await;
     run_turn(&mut session.agent).await;
     let expected = serde_json::json!(format!("{}:3", session.agent.session_id().as_str()));
+    let main_turn = request_json_of(&stub, "Say hello.").await;
     assert_eq!(
-        cache_key_of(&stub, "Say hello.").await,
-        expected,
+        main_turn["prompt_cache_key"], expected,
         "the agent's own request continues the epoch"
+    );
+    assert!(
+        main_turn["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty()),
+        "the agent's own turn carries tool definitions"
     );
     state
         .db()
@@ -378,19 +391,42 @@ async fn side_requests_carry_the_session_agents_prompt_cache_key() {
 
     super::suggest::maybe_suggest(&state, SESSION);
     wait_until(async || !state.aux_tasks.is_current(SESSION, 0)).await;
-    assert_eq!(cache_key_of(&stub, SUGGESTION_PROMPT).await, expected);
+    let suggest_req = request_json_of(&stub, SUGGESTION_PROMPT).await;
+    assert_eq!(suggest_req["prompt_cache_key"], expected);
+    assert_eq!(
+        suggest_req["tools"], main_turn["tools"],
+        "suggestion preserves tool definitions to keep prompt-cache prefix parity"
+    );
+    assert_eq!(
+        suggest_req["tool_choice"],
+        serde_json::json!("none"),
+        "suggestion disables tool execution via tool_choice=none"
+    );
 
     super::recap::request_recap(&state, SESSION, super::sidecar::AuxKind::ManualRecap);
     wait_until(async || state.db().get_messages(SESSION).await.expect("rows").len() > 1).await;
     assert_eq!(cache_key_of(&stub, RECAP_PROMPT).await, expected);
 
-    // `/btw` takes its model from the same worker call.
+    // Idle `/btw` routes through the same unified `side_request` path.
     let worker = state.parked_agents.get(SESSION).expect("parked agent");
+    let request = worker
+        .side_request(vec![aither_core::llm::Message::user(BTW_QUESTION)])
+        .await
+        .expect("the side request");
     let slot = worker.side_model().await.expect("the side model");
-    let mut answer =
-        std::pin::pin!(slot.respond(vec![aither_core::llm::Message::user(BTW_QUESTION)]));
+    let mut answer = std::pin::pin!(slot.respond_request(request));
     while futures_lite::StreamExt::next(&mut answer).await.is_some() {}
-    assert_eq!(cache_key_of(&stub, BTW_QUESTION).await, expected);
+    let btw_req = request_json_of(&stub, BTW_QUESTION).await;
+    assert_eq!(btw_req["prompt_cache_key"], expected);
+    assert_eq!(
+        btw_req["tools"], main_turn["tools"],
+        "idle /btw preserves tool definitions to keep prompt-cache prefix parity"
+    );
+    assert_eq!(
+        btw_req["tool_choice"],
+        serde_json::json!("none"),
+        "idle /btw disables tool execution via tool_choice=none"
+    );
 }
 
 /// A stored recap card is read back from a freshly opened database, as after
@@ -489,5 +525,75 @@ async fn prepare_agent_never_reuses_interactive_parked_agent_for_non_interactive
     assert!(
         prepared.agent.is_non_interactive(),
         "stale interactive parked agent must be discarded for non-interactive sessions"
+    );
+}
+
+/// Prompt suggestions are automatically disabled on non-interactive sessions
+/// even when `[suggestions] enabled` is true and the prompt cache is warm.
+#[tokio::test]
+async fn suggestion_is_skipped_for_a_non_interactive_session() {
+    let dir = tempfile::tempdir().expect("dir");
+    let stub = StubModel::spawn_replying(SESSION_MODEL, aux_replies).await;
+    let config = saved_config(&stub, None);
+    let state = Arc::new(
+        Box::pin(DaemonState::for_test(dir.path(), config))
+            .await
+            .expect("test daemon state"),
+    );
+    state
+        .db()
+        .create_session(SESSION, Some("oneshot"), Some("a::gpt-4o"))
+        .await
+        .expect("session");
+    state
+        .db()
+        .set_session_non_interactive(SESSION)
+        .await
+        .expect("set non_interactive");
+
+    let request = super::ChatRequest {
+        session_id: SESSION.to_string(),
+        content: "run check".to_string(),
+        attachments: Vec::new(),
+        hidden_context_xml: None,
+        delivery_mode: crate::session::PendingUserMessageMode::default(),
+        pending_entry_id: None,
+    };
+    let fence = crate::db::RunFence {
+        session_id: SESSION.to_string(),
+        run_id: "r-noninteractive-suggest".to_string(),
+    };
+    let mut prepared = super::prepare_agent_for_request(
+        &state,
+        &request,
+        &fence,
+        false,
+        false,
+        super::TurnAttempt {
+            provider_attempt: 0,
+            turn_boundary: None,
+            retained_agent: None,
+        },
+        &super::TurnKind::Prompt,
+    )
+    .await
+    .expect("prepare agent");
+    assert!(prepared.agent.is_non_interactive());
+    run_turn(&mut prepared.agent).await;
+    state.parked_agents.park(
+        &state,
+        SESSION,
+        prepared.agent,
+        crate::session::RunReleased::already_released(),
+    );
+    assert!(
+        super::sidecar::warm_cache(&state, SESSION).is_some(),
+        "the non-interactive agent's cache is warm after a turn"
+    );
+
+    super::suggest::maybe_suggest(&state, SESSION);
+    assert!(
+        !state.aux_tasks.is_current(SESSION, 0),
+        "no prompt suggestion starts for a non-interactive session"
     );
 }

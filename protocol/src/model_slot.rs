@@ -47,4 +47,23 @@ impl<M: LanguageModel> ModelSlot<M> {
         self.llm
             .generate(LLMRequest::new(messages).with_parameters(self.parameters.clone()))
     }
+
+    /// Streams the model's answer to a pre-assembled [`LLMRequest`], keeping
+    /// its messages, tool definitions, and parameters intact.
+    pub fn respond_request(
+        &self,
+        request: LLMRequest,
+    ) -> impl Stream<Item = Result<LlmEvent, M::Error>> + Send {
+        self.llm.respond(request)
+    }
+
+    /// Generates a `T` from a pre-assembled [`LLMRequest`] through the model's
+    /// structured output, keeping its messages, tool definitions, and
+    /// parameters intact.
+    pub fn generate_request<T: schemars::JsonSchema + serde::de::DeserializeOwned + 'static>(
+        &self,
+        request: LLMRequest,
+    ) -> impl Future<Output = Result<T, GenerateError<M::Error>>> + Send {
+        self.llm.generate(request)
+    }
 }

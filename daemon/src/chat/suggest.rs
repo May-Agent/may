@@ -53,11 +53,14 @@ pub fn suggestions_allowed(state: &DaemonState) -> bool {
 }
 
 /// Schedules a suggested next prompt for `session_id` after a completed
-/// turn left it idle. No-op while `[suggestions] enabled` is off or the
-/// session's prompt cache is cold; an aux task already in flight is
-/// superseded.
+/// turn left it idle. No-op while `[suggestions] enabled` is off, the
+/// session is non-interactive, or its prompt cache is cold; an aux task
+/// already in flight is superseded.
 pub fn maybe_suggest(state: &Arc<DaemonState>, session_id: &str) {
-    if !suggestions_allowed(state) || super::sidecar::warm_cache(state, session_id).is_none() {
+    if !suggestions_allowed(state)
+        || state.parked_agents.is_non_interactive(session_id)
+        || super::sidecar::warm_cache(state, session_id).is_none()
+    {
         return;
     }
     let task_state = Arc::clone(state);
@@ -112,18 +115,10 @@ pub fn cancel(state: &Arc<DaemonState>, session_id: &str) {
 }
 
 async fn generate(state: &Arc<DaemonState>, session_id: &str) -> Option<String> {
-    let mut messages = match super::sidecar::context_messages(state, session_id).await {
-        Ok(messages) => messages,
-        Err(error) => {
-            tracing::warn!(%session_id, %error, "suggestion: reading the agent context failed");
-            return None;
-        }
-    };
-    messages.push(aither_core::llm::Message::user(PROMPT));
-    match super::sidecar::generate::<GeneratedSuggestion>(
+    match super::sidecar::generate_on_context::<GeneratedSuggestion>(
         state,
         session_id,
-        messages,
+        |_| PROMPT.to_string(),
         GENERATION_TIMEOUT,
     )
     .await

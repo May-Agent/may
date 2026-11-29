@@ -195,28 +195,6 @@ pub async fn side_context(
         .map_err(|error| AuxError::Session(error.to_string()))
 }
 
-/// The messages the session's idle agent would send next: its system
-/// prefix, compaction handoff and kept turns. Read without changing the
-/// agent, so the request shares the main agent's cached prefix and carries
-/// nothing a compaction replaced.
-pub async fn context_messages(
-    state: &Arc<DaemonState>,
-    session_id: &str,
-) -> Result<Vec<aither_core::llm::Message>, AuxError> {
-    let worker = super::hosts::idle_agent(state, session_id)
-        .await
-        .map_err(|error| AuxError::Session(error.to_string()))?;
-    let handle = worker.context_messages();
-    while let Some(event) = handle.recv().await {
-        if let crate::agent::TuiEvent::ContextMessages(result) = event {
-            return result.map_err(|error| AuxError::Session(error.to_string()));
-        }
-    }
-    Err(AuxError::Session(
-        "the agent stopped before it gave its context".to_string(),
-    ))
-}
-
 /// The languages `session_id`'s agent was configured with.
 pub async fn languages(
     state: &Arc<DaemonState>,
@@ -228,9 +206,44 @@ pub async fn languages(
     worker.languages().ok_or(AuxError::NoModel)
 }
 
-/// Generates a `T` from `messages` through the session's own model via its
-/// parked agent. The call is a side request like `/btw`: nothing enters the
-/// conversation. Fails as [`AuxError::Timeout`] after `timeout`.
+/// Generates a `T` against `session_id`'s current agent context through the
+/// unified prefix-preserving side-request path: reads the live agent's latest
+/// [`aither_agent::ForkSnapshot`] when one exists (mid-turn or idle, without
+/// touching the agent), or else builds the side request from the parked idle
+/// agent. In both cases the request carries the agent's system prompt, tool
+/// definitions, parameters, and read-only prompt-cache key with
+/// `ToolChoice::None`, and nothing enters the conversation.
+pub async fn generate_on_context<T: AuxOutput>(
+    state: &Arc<DaemonState>,
+    session_id: &str,
+    prompt: impl FnOnce(&crate::harness::language::Languages) -> String,
+    timeout: Duration,
+) -> Result<T, AuxError> {
+    let call = async {
+        if let Some(side) = side_context(state, session_id).await? {
+            let request =
+                side.side_request([aither_core::llm::Message::user(prompt(&side.languages))]);
+            return generate_request_unbounded(&side.model, request).await;
+        }
+        let worker = super::hosts::idle_agent(state, session_id)
+            .await
+            .map_err(|error| AuxError::Session(error.to_string()))?;
+        let languages = worker.languages().ok_or(AuxError::NoModel)?;
+        let request = worker
+            .side_request(vec![aither_core::llm::Message::user(prompt(&languages))])
+            .await
+            .map_err(AuxError::Session)?;
+        let slot = worker.side_model().await.map_err(AuxError::Session)?;
+        generate_request_unbounded(&slot, request).await
+    };
+    tokio::time::timeout(timeout, Box::pin(call))
+        .await
+        .unwrap_or(Err(AuxError::Timeout))
+}
+
+/// Generates a `T` from standalone `messages` (such as `/recap`'s text-only
+/// window) through the session's own model via its parked agent. Nothing enters
+/// the conversation. Fails as [`AuxError::Timeout`] after `timeout`.
 pub async fn generate<T: AuxOutput>(
     state: &Arc<DaemonState>,
     session_id: &str,
@@ -249,8 +262,8 @@ pub async fn generate<T: AuxOutput>(
         .unwrap_or(Err(AuxError::Timeout))
 }
 
-/// [`generate`] through an explicit model slot, such as the one of a
-/// [`SideContext`](crate::agent_link::SideContext).
+/// [`generate`] through an explicit model slot, used by standalone tests.
+#[cfg(test)]
 pub async fn generate_with<M: aither_core::LanguageModel, T: AuxOutput>(
     slot: &crate::agent::ModelSlot<M>,
     messages: Vec<aither_core::llm::Message>,
@@ -267,6 +280,23 @@ async fn generate_unbounded<M: aither_core::LanguageModel, T: AuxOutput>(
 ) -> Result<T, AuxError> {
     let output = slot
         .generate::<T>(messages)
+        .await
+        .map_err(|error| match error {
+            aither_core::llm::GenerateError::Provider(error) => AuxError::Model(error.to_string()),
+            error @ aither_core::llm::GenerateError::Parse { .. } => {
+                AuxError::Output(error.to_string())
+            }
+        })?;
+    check(&output)?;
+    Ok(output)
+}
+
+async fn generate_request_unbounded<M: aither_core::LanguageModel, T: AuxOutput>(
+    slot: &crate::agent::ModelSlot<M>,
+    request: aither_core::llm::LLMRequest,
+) -> Result<T, AuxError> {
+    let output = slot
+        .generate_request::<T>(request)
         .await
         .map_err(|error| match error {
             aither_core::llm::GenerateError::Provider(error) => AuxError::Model(error.to_string()),
