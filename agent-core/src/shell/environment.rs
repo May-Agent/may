@@ -205,23 +205,41 @@ fn tool_grants(tools: &PreparedTools<PathBuf>) -> heel::Result<Vec<Grant>> {
         .collect()
 }
 
-/// Toolchain executables on `PATH` whose canonical symlink target may live in
-/// a separate version-manager or alternatives tree (such as `uv`, `pyenv`,
-/// `mise`, Homebrew, or `/etc/alternatives`).
-const PATH_TOOLCHAIN_BINS: &[&str] = &[
-    "python", "python3", "pytest", "cc", "c++", "gcc", "g++", "clang", "ld", "node", "bun",
-    "cargo", "rustc", "uv",
-];
+/// Whether `path` is a broad system or user root that a symlinked executable
+/// must never grant recursively.
+fn is_broad_root(path: &Path, home: Option<&Path>) -> bool {
+    const SYSTEM_ROOTS: &[&str] = &[
+        "/",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/usr",
+        "/usr/local",
+        "/opt",
+        "/etc",
+        "/var",
+        "/tmp",
+        "/home",
+        "/Users",
+        "/private",
+        "/private/tmp",
+        "/private/var",
+    ];
+    if SYSTEM_ROOTS.iter().any(|root| path == Path::new(root)) {
+        return true;
+    }
+    home.is_some_and(|home| home == path || home.starts_with(path) || path == home.join(".local"))
+}
 
 /// The runtime prefix root containing an executable: `<prefix>` when the binary
-/// sits inside `<prefix>/bin`, else its immediate parent directory.
-fn runtime_root_for_executable(canonical_exe: &Path) -> Option<PathBuf> {
+/// sits inside `<prefix>/bin` and `<prefix>` is not a broad root, else its
+/// immediate parent directory.
+fn runtime_root_for_executable(canonical_exe: &Path, home: Option<&Path>) -> Option<PathBuf> {
     let parent = canonical_exe.parent()?;
     if parent.file_name().is_some_and(|name| name == "bin")
         && let Some(grandparent) = parent.parent()
-        && grandparent != Path::new("/")
-        && grandparent != Path::new("/usr")
-        && grandparent != Path::new("/usr/local")
+        && !is_broad_root(grandparent, home)
     {
         return Some(grandparent.to_path_buf());
     }
@@ -263,7 +281,24 @@ fn push_read_exec_grant(
     if !dir.is_absolute() || !dir.is_dir() {
         return Ok(());
     }
-    let resolved = resolved(dir)?;
+    push_read_exec_path_grant(dir, seen, grants)
+}
+
+/// Inserts a read/execute grant for an existing absolute file or directory
+/// when it has not already been added to `seen`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "synchronous canonicalization runs inside blocking::unblock in HostSession::prepare"
+)]
+fn push_read_exec_path_grant(
+    path: &Path,
+    seen: &mut HashSet<PathBuf>,
+    grants: &mut Vec<Grant>,
+) -> heel::Result<()> {
+    if !path.is_absolute() || !path.exists() {
+        return Ok(());
+    }
+    let resolved = resolved(path)?;
     if seen.insert(resolved.as_path().to_path_buf()) {
         grants.push(Grant::new(resolved, Access::READ | Access::EXEC));
     }
@@ -279,6 +314,7 @@ fn push_read_exec_grant(
 )]
 fn collect_venv_grants(
     venv_dir: &Path,
+    home: Option<&Path>,
     seen: &mut HashSet<PathBuf>,
     grants: &mut Vec<Grant>,
 ) -> heel::Result<()> {
@@ -289,26 +325,39 @@ fn collect_venv_grants(
     for bin_name in ["python", "python3"] {
         let candidate = venv_dir.join("bin").join(bin_name);
         if let Ok(canonical) = std::fs::canonicalize(&candidate)
-            && let Some(root) = runtime_root_for_executable(&canonical)
+            && let Some(root) = runtime_root_for_executable(&canonical, home)
         {
-            push_read_exec_grant(&root, seen, grants)?;
+            if is_broad_root(&root, home) {
+                push_read_exec_path_grant(&canonical, seen, grants)?;
+            } else {
+                push_read_exec_grant(&root, seen, grants)?;
+            }
         }
     }
     if let Some(home_dir) = pyvenv_home_dir(venv_dir) {
         let canonical = std::fs::canonicalize(&home_dir).unwrap_or(home_dir);
         let root = if canonical.file_name().is_some_and(|name| name == "bin")
             && let Some(parent) = canonical.parent()
-            && parent != Path::new("/")
-            && parent != Path::new("/usr")
-            && parent != Path::new("/usr/local")
+            && !is_broad_root(parent, home)
         {
             parent.to_path_buf()
         } else {
             canonical
         };
-        push_read_exec_grant(&root, seen, grants)?;
+        if !is_broad_root(&root, home) {
+            push_read_exec_grant(&root, seen, grants)?;
+        }
     }
     Ok(())
+}
+
+/// Canonical home directory for broad-root checks.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "synchronous canonicalization runs inside blocking::unblock in HostSession::prepare"
+)]
+fn canonical_home_dir() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| std::fs::canonicalize(&home).unwrap_or(home))
 }
 
 /// Read/execute grants for host read-only runtime directories (`~/.local/share/uv`,
@@ -325,7 +374,7 @@ fn runtime_toolchain_grants(
 ) -> heel::Result<Vec<Grant>> {
     let mut seen = HashSet::new();
     let mut grants = Vec::new();
-    let home = std::env::home_dir();
+    let home = canonical_home_dir();
 
     if let Some(data_local) = dirs::data_local_dir() {
         push_read_exec_grant(&data_local.join("uv"), &mut seen, &mut grants)?;
@@ -345,12 +394,17 @@ fn runtime_toolchain_grants(
         push_read_exec_grant(&pyenv_root, &mut seen, &mut grants)?;
     }
     if let Some(virtual_env) = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from) {
-        collect_venv_grants(&virtual_env, &mut seen, &mut grants)?;
+        collect_venv_grants(&virtual_env, home.as_deref(), &mut seen, &mut grants)?;
     }
 
     for root in std::iter::once(working_dir).chain(workspace_roots.iter().map(PathBuf::as_path)) {
         for venv_name in [".venv", "venv"] {
-            collect_venv_grants(&root.join(venv_name), &mut seen, &mut grants)?;
+            collect_venv_grants(
+                &root.join(venv_name),
+                home.as_deref(),
+                &mut seen,
+                &mut grants,
+            )?;
         }
     }
 
@@ -359,8 +413,10 @@ fn runtime_toolchain_grants(
 
 /// The grants that let a command run what the session's `PATH` lists: each
 /// existing absolute directory of the `PATH` in `environment`, plus canonical
-/// symlink targets of toolchain executables and parent `pyvenv.cfg` homes
-/// inside those directories — read and execute, never write.
+/// symlink targets of executables inside those directories (granting their
+/// isolated toolchain prefix when safe, or the canonical file itself when its
+/// parent is a broad system or home root) and parent `pyvenv.cfg` homes — read
+/// and execute, never write.
 #[allow(
     clippy::disallowed_methods,
     reason = "synchronous PATH symlink resolution runs inside blocking::unblock in HostSession::prepare"
@@ -369,6 +425,7 @@ fn path_directory_grants(environment: &[(String, String)]) -> heel::Result<Vec<G
     let Some((_, path)) = environment.iter().find(|(name, _)| name == "PATH") else {
         return Ok(Vec::new());
     };
+    let home = canonical_home_dir();
     let mut seen = HashSet::new();
     let mut grants = Vec::new();
     for directory in std::env::split_paths(path) {
@@ -380,15 +437,31 @@ fn path_directory_grants(environment: &[(String, String)]) -> heel::Result<Vec<G
             && let Some(parent) = directory.parent()
             && parent.join("pyvenv.cfg").is_file()
         {
-            collect_venv_grants(parent, &mut seen, &mut grants)?;
+            collect_venv_grants(parent, home.as_deref(), &mut seen, &mut grants)?;
         }
-        for bin_name in PATH_TOOLCHAIN_BINS {
-            let candidate = directory.join(bin_name);
-            if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink())
-                && let Ok(canonical) = std::fs::canonicalize(&candidate)
-                && let Some(root) = runtime_root_for_executable(&canonical)
-            {
-                push_read_exec_grant(&root, &mut seen, &mut grants)?;
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_symlink() {
+                continue;
+            }
+            let Ok(canonical) = std::fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            if !canonical.is_file() {
+                continue;
+            }
+            match runtime_root_for_executable(&canonical, home.as_deref()) {
+                Some(root) if !is_broad_root(&root, home.as_deref()) => {
+                    push_read_exec_grant(&root, &mut seen, &mut grants)?;
+                }
+                _ => {
+                    push_read_exec_path_grant(&canonical, &mut seen, &mut grants)?;
+                }
             }
         }
     }
@@ -803,6 +876,88 @@ mod tests {
         assert!(
             has_read_exec_only(&py_root),
             "parent pyvenv.cfg home root granted READ|EXEC"
+        );
+    }
+
+    #[test]
+    fn path_directory_grants_follows_arbitrary_symlinked_toolchains_such_as_zig_and_go() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("usr-local-bin");
+        let zig_root = tmp.path().join("opt/zig-linux-x86_64-0.14.0");
+        let go_root = tmp.path().join("opt/go");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(zig_root.join("lib/std")).unwrap();
+        std::fs::create_dir_all(go_root.join("bin")).unwrap();
+        std::fs::write(zig_root.join("zig"), "#!/bin/sh\n").unwrap();
+        std::fs::write(go_root.join("bin/go"), "#!/bin/sh\n").unwrap();
+        symlink(zig_root.join("zig"), bin_dir.join("zig")).unwrap();
+        symlink(go_root.join("bin/go"), bin_dir.join("go")).unwrap();
+        // Broken symlink must be ignored cleanly rather than failing preparation.
+        symlink(tmp.path().join("does-not-exist"), bin_dir.join("dangling")).unwrap();
+
+        let env = vec![("PATH".to_string(), bin_dir.display().to_string())];
+        let grants = super::path_directory_grants(&env).expect("path grants");
+        let canon = |p: &std::path::Path| {
+            dunce::simplified(&std::fs::canonicalize(p).unwrap()).to_path_buf()
+        };
+        let has_read_exec_only = |target: &std::path::Path| {
+            let expected = canon(target);
+            grants.iter().any(|grant| {
+                grant.path() == expected.as_path()
+                    && grant.access() == (heel::Access::READ | heel::Access::EXEC)
+            })
+        };
+        assert!(
+            has_read_exec_only(&zig_root),
+            "zig symlink target directory granted READ|EXEC"
+        );
+        assert!(
+            has_read_exec_only(&go_root),
+            "go symlink target prefix granted READ|EXEC"
+        );
+        assert!(
+            !has_read_exec_only(&tmp.path().join("opt")),
+            "parent opt directory must not be granted broadly"
+        );
+    }
+
+    #[test]
+    fn broad_root_guard_blocks_system_and_home_roots() {
+        let home = std::path::Path::new("/home/alice");
+        assert!(super::is_broad_root(std::path::Path::new("/"), Some(home)));
+        assert!(super::is_broad_root(
+            std::path::Path::new("/opt"),
+            Some(home)
+        ));
+        assert!(super::is_broad_root(
+            std::path::Path::new("/usr/local"),
+            Some(home)
+        ));
+        assert!(super::is_broad_root(home, Some(home)));
+        assert!(super::is_broad_root(
+            std::path::Path::new("/home"),
+            Some(home)
+        ));
+        assert!(super::is_broad_root(
+            std::path::Path::new("/home/alice/.local"),
+            Some(home)
+        ));
+        assert!(!super::is_broad_root(
+            std::path::Path::new("/opt/zig-linux-x86_64-0.14.0"),
+            Some(home)
+        ));
+        assert!(!super::is_broad_root(
+            std::path::Path::new("/home/alice/.local/share/uv/python/cpython-3.12"),
+            Some(home)
+        ));
+        assert_eq!(
+            super::runtime_root_for_executable(
+                std::path::Path::new("/home/alice/.local/bin/ruff"),
+                Some(home)
+            ),
+            Some(std::path::PathBuf::from("/home/alice/.local/bin"))
         );
     }
 }

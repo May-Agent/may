@@ -2577,6 +2577,12 @@ impl MayAgent {
         &self.provider_id
     }
 
+    /// Whether this agent was built for a non-interactive session.
+    #[must_use]
+    pub const fn is_non_interactive(&self) -> bool {
+        self.non_interactive
+    }
+
     /// The agent's model as the request log names it: `provider::model`.
     #[must_use]
     pub fn model_selector(&self) -> crate::ModelSelector {

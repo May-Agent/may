@@ -1172,6 +1172,13 @@ pub async fn patch_session(
         db.set_session_non_interactive(&id)
             .await
             .map_err(internal_error)?;
+        // Cancel any prewarm or parked agent built before the session turned
+        // non-interactive so the next turn rebuilds with non-interactive
+        // prompts, commands, and permission handlers.
+        if !session.non_interactive {
+            state.session_prewarms.cancel(&id);
+            state.parked_agents.evict_and_wait(&id).await;
+        }
     }
     if let Some(pinned) = req.pinned
         && pinned != session.pinned

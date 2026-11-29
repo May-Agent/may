@@ -436,3 +436,58 @@ async fn a_recap_card_survives_reopening_the_database() {
     assert_eq!(record.summary, RECAP_TEXT);
     assert_eq!(record.turns, 1);
 }
+
+/// A parked or prewarmed interactive agent is never reused once a session is
+/// marked non-interactive (preventing the `POST /api/sessions` prewarm vs
+/// `PATCH { non_interactive: true }` race in one-shot runs).
+#[tokio::test]
+async fn prepare_agent_never_reuses_interactive_parked_agent_for_non_interactive_session() {
+    let dir = tempfile::tempdir().expect("dir");
+    let stub = StubModel::spawn(SESSION_MODEL).await;
+    let (state, _clock, _session) = state_with_idle_agent_on(dir.path(), false, &stub).await;
+    assert!(state.parked_agents.contains(SESSION));
+
+    state
+        .db()
+        .create_session(SESSION, Some("oneshot"), Some("a::gpt-4o"))
+        .await
+        .expect("session");
+    state
+        .db()
+        .set_session_non_interactive(SESSION)
+        .await
+        .expect("set non_interactive");
+
+    let request = super::ChatRequest {
+        session_id: SESSION.to_string(),
+        content: "run check".to_string(),
+        attachments: Vec::new(),
+        hidden_context_xml: None,
+        delivery_mode: crate::session::PendingUserMessageMode::default(),
+        pending_entry_id: None,
+    };
+    let fence = crate::db::RunFence {
+        session_id: SESSION.to_string(),
+        run_id: "r-noninteractive".to_string(),
+    };
+    let prepared = super::prepare_agent_for_request(
+        &state,
+        &request,
+        &fence,
+        false,
+        false,
+        super::TurnAttempt {
+            provider_attempt: 0,
+            turn_boundary: None,
+            retained_agent: None,
+        },
+        &super::TurnKind::Prompt,
+    )
+    .await
+    .expect("prepare agent");
+
+    assert!(
+        prepared.agent.is_non_interactive(),
+        "stale interactive parked agent must be discarded for non-interactive sessions"
+    );
+}
