@@ -87,11 +87,11 @@
         "arch": "x86_64"
       },
       "url": "https://github.com/May-Agent/heel/releases/download/heel-v0.10.5/heel-x86_64-unknown-linux-gnu",
-      "sha256": "ab323996480b9ff37f53e36720f39f58df1a7e2fb37844d2471f205e96f57b8a",
+      "sha256": "ab323996480b9ff37f53e3612ccfe5bc0a55ec19d61206a55785b9abdb250bce",
       "encoding": {
         "format": "executable"
       },
-      "executable_sha256": "ab323996480b9ff37f53e36720f39f58df1a7e2fb37844d2471f205e96f57b8a",
+      "executable_sha256": "ab323996480b9ff37f53e3612ccfe5bc0a55ec19d61206a55785b9abdb250bce",
       "size": 10064864
     },
     {
