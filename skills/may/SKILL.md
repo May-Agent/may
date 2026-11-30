@@ -40,8 +40,8 @@ What the user sees and sets. Read the file for the area a question touches.
 
 Each session has `~/.may/profiles/<profile>/sessions/<id>/`, which is the sandbox and the terminal's starting directory. Session ids are petname words.
 
-- `tmp/` scratch; `files/` uploads and recalled files; `data/` session state; `outputs/` overflow and full command outputs, and `context-dump.md` after a context dump; `artifacts/` deliverables.
-- To show a user a file, write it under `artifacts/` and emit `<artifact url="path/inside/artifacts" />` on its own line.
+- `tmp/` scratch; `files/` uploads and recalled files; `data/` session state; `outputs/` overflow and full command outputs, and `context-dump.md` after a context dump; `artifacts/` deliverables (interactive sessions only).
+- In interactive sessions, to show a user a file, write it under `artifacts/` and emit `<artifact url="path/inside/artifacts" />` on its own line; non-interactive sessions do not use `artifacts/` or inject `artifacts/` prompt instructions.
 - `tasks.md` is the session's task document, at `$MAY_TASKS` in every command. A row is a short title line (the only text the sidebars show) plus optional indented detail lines. The `tasks` command, an ordinary program on the command `PATH` (not an IPC command) that edits the file directly, covers `add --title … [--detail …] [--section roots|doing|queued]`, `start <n>`, `finish <n>`, `block <n> <what>`, `unblock <n>`, `edit <n> [--title …] [--detail …] [--clear-detail]`, `note <text>`, `decide <text>` and `list`; rows are numbered from 1 over every section, as in the document shown to the model, and an edit that would break the format is refused with nothing written. The file stays editable by hand. An item waiting on an open `ask_user` question or anything else the run cannot resolve is marked `BLOCKING <request_id or reason>`; a mark naming a request that is answered or withdrawn no longer holds. When the user answers a question, the harness itself removes every `BLOCKING <request_id>` mark naming it from `tasks.md` (the rows are pending again) and the answer's reminder lists the rows it unblocked; the agent does not edit the file for this. A row's detail in the clients leaves out its `BLOCKING` line, which they show from the mark.
 - `skills/` links to the profile's skills; `.may/memories` links to the global memories directory; `repos/<slug>` holds the session's private clones of repositories.
 - Conversation state lives in the SQLite database `~/.may/history.db` (messages, transcript, context snapshots, runtime state, pending questions and permissions, issues, PRs, scheduled tasks), not in files. After compaction or a restart, recover work from `outputs/`, `data/`, `files/`, `artifacts/` and `tasks.md`.
@@ -53,7 +53,7 @@ Each session has `~/.may/profiles/<profile>/sessions/<id>/`, which is the sandbo
 - `may daemon [install|uninstall|status|stop]` manages it; `may rest` runs it API-only; `may gui` serves its web UI and needs the `ui` build feature.
 - A turn starts with `POST /api/sessions/{id}/messages` and is followed on the `/api/events` stream, which every client shares, with replay of the turn in progress for late subscribers. A client disconnecting does not stop a turn. `POST /api/chat/enqueue` takes mode `steer` (default; interrupts the current turn) or `queue` (runs after it).
 - Configuration is `~/.may/config.toml`, applied live without a restart.
-- One-shot runs mark the session non-interactive: permission prompts are refused instead of asked, interactive commands (`ask_user`, `withdraw_ask_user`, `request_workspace`) are omitted, and foreground wait windows scale 5×.
+- One-shot runs mark the session non-interactive: permission prompts are refused instead of asked, interactive commands (`ask_user`, `withdraw_ask_user`, `request_workspace`) and `artifacts/` deliverable prompt instructions are omitted, and foreground wait windows scale 5×.
 
 ## Commands
 

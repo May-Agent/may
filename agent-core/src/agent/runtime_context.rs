@@ -753,9 +753,14 @@ impl BrowserContextState {
 struct BrowserTemplate {
     state: BrowserContextState,
     cdp_endpoint: Option<String>,
+    non_interactive: bool,
 }
 
-pub fn build_browser_context(enabled: bool, cdp_endpoint: Option<&str>) -> String {
+pub fn build_browser_context(
+    enabled: bool,
+    cdp_endpoint: Option<&str>,
+    non_interactive: bool,
+) -> String {
     let state = if enabled {
         BrowserContextState::Enabled
     } else {
@@ -764,6 +769,7 @@ pub fn build_browser_context(enabled: bool, cdp_endpoint: Option<&str>) -> Strin
     BrowserTemplate {
         state,
         cdp_endpoint: cdp_endpoint.map(str::to_string),
+        non_interactive,
     }
     .render()
     .unwrap_or_else(|error| panic!("failed to render browser context: {error}"))
@@ -850,6 +856,7 @@ impl RemoteHosts {
 struct EnvironmentTemplate<'a> {
     model_id: &'a str,
     home: HomeEnvironment,
+    non_interactive: bool,
     modalities: Vec<&'static str>,
     remote: Option<RemoteHosts>,
 }
@@ -872,17 +879,20 @@ fn native_inputs(model_info: Option<&aither_models::ModelEntry>) -> Vec<&'static
 }
 
 /// The environment section: where the agent runs, the layout of the session
-/// directory and the remote hosts while any is connected. It refers to the
-/// session directory by role; [`build_session`] holds the path.
+/// directory (omitting `artifacts/` in non-interactive sessions) and the remote
+/// hosts while any is connected. It refers to the session directory by role;
+/// [`build_session`] holds the path.
 pub fn build_environment(
     model_id: &str,
     environment: &AgentEnvironment,
     model_info: Option<&aither_models::ModelEntry>,
     remote_hosts: Vec<SshServerConfig>,
+    non_interactive: bool,
 ) -> String {
     EnvironmentTemplate {
         model_id,
         home: HomeEnvironment::of(environment),
+        non_interactive,
         modalities: native_inputs(model_info),
         remote: RemoteHosts::connected(remote_hosts),
     }
@@ -1131,9 +1141,10 @@ struct WorkTemplate<'a> {
     non_interactive: bool,
 }
 
-/// The work section: issues, PRs, `tasks.md`, artifacts and (when enabled)
-/// memory. The issue repository is the session's, so the session section names
-/// it. `works_in_clone` is whether the session has a repository clone, the only
+/// The work section: issues, PRs, `tasks.md`, interactive deliverables
+/// (`artifacts/` when interactive) and (when enabled) memory. The issue
+/// repository is the session's, so the session section names it.
+/// `works_in_clone` is whether the session has a repository clone, the only
 /// place code lands through `pr`.
 pub fn build_work(
     issue_backend: &crate::issue::IssueBackendInfo,
@@ -1539,6 +1550,7 @@ pub struct RepoCloneEntry {
 #[template(path = "prompt/repo_clones.md", escape = "none")]
 struct RepoClonesTemplate {
     clones: Vec<RepoCloneTemplateEntry>,
+    non_interactive: bool,
 }
 
 struct RepoCloneTemplateEntry {
@@ -1556,6 +1568,7 @@ pub fn build_repo_clones_context(
     clones: &[RepoCloneEntry],
     environment: &AgentEnvironment,
     session_paths: &SessionPaths,
+    non_interactive: bool,
 ) -> Option<String> {
     if clones.is_empty() {
         return None;
@@ -1568,6 +1581,7 @@ pub fn build_repo_clones_context(
                 source: c.source.clone(),
             })
             .collect(),
+        non_interactive,
     };
     Some(
         template
