@@ -456,7 +456,7 @@ fn session_paths(dir: &tempfile::TempDir) -> crate::session::SessionPaths {
 
 #[test]
 fn remote_hosts_render_only_while_one_is_connected() {
-    let alone = build_environment("model", &AgentEnvironment::Local, None, Vec::new());
+    let alone = build_environment("model", &AgentEnvironment::Local, None, Vec::new(), false);
     assert!(!alone.contains("ssh"), "{alone}");
     assert!(!alone.contains("Remote hosts"), "{alone}");
 
@@ -472,6 +472,7 @@ fn remote_hosts_render_only_while_one_is_connected() {
                 arch: "x86_64".to_string(),
             },
         }],
+        false,
     );
     assert!(
         connected.contains("Remote hosts are connected"),
@@ -485,8 +486,9 @@ fn remote_hosts_render_only_while_one_is_connected() {
 
 #[test]
 fn the_environment_names_paths_relative_to_the_session_and_the_real_home() {
-    let environment = build_environment("model", &AgentEnvironment::Local, None, Vec::new());
+    let environment = build_environment("model", &AgentEnvironment::Local, None, Vec::new(), false);
     assert!(environment.contains("\n- tmp/: "), "{environment}");
+    assert!(environment.contains("\n- artifacts/: "), "{environment}");
     assert!(!environment.contains("- /tmp"), "{environment}");
     let home = crate::config::MayConfig::home_dir().expect("home should resolve");
     assert!(
@@ -548,6 +550,7 @@ fn container_repo_clones_render_under_the_workspace_mount() {
         &[clone_entry(&session_paths)],
         &container_environment(),
         &session_paths,
+        false,
     )
     .expect("a clone renders a block");
     let host_prefix = dir.path().display().to_string();
@@ -566,6 +569,7 @@ fn native_repo_clones_keep_the_host_path() {
         &[clone_entry(&session_paths)],
         &AgentEnvironment::Local,
         &session_paths,
+        false,
     )
     .expect("a clone renders a block");
     let host_path = dir.path().join("repos/may").display().to_string();
@@ -603,7 +607,8 @@ fn container_clone_outside_the_session_directory_panics() {
         clone_path: std::path::PathBuf::from("/elsewhere/may"),
         source: "x".to_string(),
     };
-    let _ = super::build_repo_clones_context(&[stray], &container_environment(), &session_paths);
+    let _ =
+        super::build_repo_clones_context(&[stray], &container_environment(), &session_paths, false);
 }
 
 #[test]
@@ -719,6 +724,50 @@ fn non_interactive_and_memory_off_omit_unsafe_approval_and_memory_instructions()
     assert!(!work.contains("MEMORY.md"), "{work}");
     assert!(!work.contains("~/.may/memories/"), "{work}");
     assert!(!work.contains("request_workspace"), "{work}");
+    assert!(!work.contains("artifacts/"), "{work}");
+    assert!(!work.contains("<artifact"), "{work}");
+
+    let interactive_work = build_work(&issues, true, false, false);
+    assert!(
+        interactive_work.contains("artifacts/"),
+        "{interactive_work}"
+    );
+    assert!(interactive_work.contains("<artifact"), "{interactive_work}");
+
+    let environment = build_environment("model", &AgentEnvironment::Local, None, Vec::new(), true);
+    assert!(!environment.contains("artifacts/"), "{environment}");
+
+    let dir = tempdir().expect("temp dir should be created");
+    let paths = session_paths(&dir);
+    let clones = super::build_repo_clones_context(
+        &[clone_entry(&paths)],
+        &AgentEnvironment::Local,
+        &paths,
+        true,
+    )
+    .expect("a clone renders a block");
+    assert!(!clones.contains("artifacts/"), "{clones}");
+    assert!(clones.contains("outputs/, data/ or files/"), "{clones}");
+
+    let interactive_clones = super::build_repo_clones_context(
+        &[clone_entry(&paths)],
+        &AgentEnvironment::Local,
+        &paths,
+        false,
+    )
+    .expect("a clone renders a block");
+    assert!(
+        interactive_clones.contains("artifacts/, outputs/, data/ or files/"),
+        "{interactive_clones}"
+    );
+
+    let browser = super::build_browser_context(true, None, true);
+    assert!(!browser.contains("artifacts/"), "{browser}");
+    let interactive_browser = super::build_browser_context(true, None, false);
+    assert!(
+        interactive_browser.contains("in artifacts/"),
+        "{interactive_browser}"
+    );
 }
 
 /// The instruction blocks of a session in prompt order, as the model reads
@@ -741,6 +790,7 @@ fn rendered_instructions(
         }],
         &AgentEnvironment::Local,
         &paths,
+        false,
     )
     .expect("a clone renders a block");
     let runtime_context = RuntimeSystemContext::new(memory_path, String::new())
@@ -749,7 +799,7 @@ fn rendered_instructions(
         .with_instruction(tag::EVIDENCE, super::build_evidence())
         .with_instruction(
             tag::ENVIRONMENT,
-            build_environment("model", &AgentEnvironment::Local, None, Vec::new()),
+            build_environment("model", &AgentEnvironment::Local, None, Vec::new(), false),
         )
         .with_instruction(
             tag::TERMINAL,

@@ -1138,6 +1138,7 @@ impl MayAgent {
                     &config.environment,
                     aither_models::lookup(config.model_id.as_str()),
                     config.ssh_servers.clone(),
+                    config.non_interactive,
                 );
                 let terminal = build_terminal(&config.environment, config.hashline);
                 let permissions_block = build_permissions(
@@ -1349,9 +1350,12 @@ impl MayAgent {
                     _ => None,
                 };
                 let works_in_clone = !repo_clones.is_empty() || clones_work;
-                if let Some(repo_clones) =
-                    build_repo_clones_context(&repo_clones, &config.environment, &session_paths)
-                {
+                if let Some(repo_clones) = build_repo_clones_context(
+                    &repo_clones,
+                    &config.environment,
+                    &session_paths,
+                    config.non_interactive,
+                ) {
                     runtime_system_context =
                         runtime_system_context.with_instruction(tag::REPO_CLONES, repo_clones);
                 }
@@ -3213,6 +3217,7 @@ impl MayAgent {
             &self.environment,
             aither_models::lookup(self.model_id.as_str()),
             servers.to_vec(),
+            self.non_interactive,
         );
         self.runtime_system_context
             .set_environment(environment_block);
@@ -3487,6 +3492,10 @@ fn apply_runtime_context(
         }
     }
 
-    let browser = build_browser_context(browser_enabled, browser_cdp_endpoint.as_deref());
+    let browser = build_browser_context(
+        browser_enabled,
+        browser_cdp_endpoint.as_deref(),
+        config.non_interactive,
+    );
     (runtime_system_context, browser)
 }

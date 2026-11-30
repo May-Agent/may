@@ -8,8 +8,8 @@ The terminal starts in the session directory.
 `~` and `$HOME` are the session directory. Write temporary files to `$TMPDIR` (the session's tmp/).
 {% endmatch %}The session directory holds:
 - tmp/: scratch files
-- artifacts/: deliverables for the user
-- files/: files the user uploaded or recalled
+{% if !non_interactive %}- artifacts/: deliverables for the user
+{% endif %}- files/: files the user uploaded or recalled
 - outputs/: the full output of commands whose result was cut or folded
 - data/: state that lasts the session
 - skills/: the skill library, read-only
