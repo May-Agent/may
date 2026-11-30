@@ -8,13 +8,14 @@ USAGE:
     +    print(f"Hi, {name}")
     PATCH
 
-Every file section starts `[PATH]`. Every line anchor `N#HH` comes from your
-latest `search` (`sed` / `cat` / `head` / `tail` / `nl` / `rg` / `sg`) or prior
-`edit` output (`N#HH|content`) and names the ORIGINAL lines — applied hunks
-never shift the numbers of later ops in the same patch. Every anchor is checked
-against live disk contents before any write lands; any mismatch refuses the
-whole patch atomically and prints live `N#HH|content` context with moved-line
-hints.
+Every file section starts `[PATH]` (relative or absolute, without `..`). Every
+line anchor `N#HH` comes from your latest `search` (`sed` / `cat` / `head` /
+`tail` / `nl` / `rg` / `sg`) or a hash-mismatch refusal (`N#HH|content`) and
+names the ORIGINAL lines — applied hunks never shift the numbers of later ops
+in the same patch. Every anchor is checked against live disk contents before
+any write lands: success prints a concise per-file summary (`Updated <path>
+(+N/-M, lines …)`), while any mismatch refuses the whole patch atomically and
+prints shifted-anchor hints with a minimal live `N#HH|content` window.
 
 OPS — headers ending in `:` take `+` body rows; the rest take none:
     PUT N#HH.=M#KK:    replace original lines N–M (inclusive) with the body
@@ -45,10 +46,10 @@ leading `-`/`+` keeps its prefix: `+- item` writes `- item`, `++ item` writes
 `+ item`.
 
 RULES:
-    - Copy `N#HH` directly from `search` or prior `edit` output; ranges cover
-      ONLY changed lines.
-    - Re-ground from the echoed `N#HH|content` lines after each edit; on a hash
-      mismatch, use the printed live anchors or re-run `search`.
+    - Copy `N#HH` directly from `search` output (or a hash-mismatch refusal);
+      ranges cover ONLY changed lines.
+    - On a hash mismatch, apply the printed shifted-anchor hint / live window
+      directly or re-run `search`.
     - Never start or end a range mid-expression or mid-block; a whole construct
       is `PUT N#HH*:`, lines inside one are `PUT N#HH.=M#KK:`.
     - Block ops anchor the OPENING line of a multi-line construct — a leading
