@@ -4,12 +4,12 @@
 //! image references, so it stays `std` + `serde_json`.
 
 /// The third-party artifacts (`ripgrep`, `ast_grep`, `jq`, `coreutils`,
-/// `xargs`, `fd`, `uv`) and the managed Python interpreters, each pinned to its
-/// upstream release.
+/// `xargs`, `fd`, `sed`, `uv`) and the managed Python interpreters, each
+/// pinned to its upstream release.
 pub const THIRD_PARTY_TOOLS: &[u8] = include_bytes!("third-party-tools.json");
 
 /// The artifacts May builds and releases itself (`bash` and `apply_patch` from
-/// `patch/v<version>`, `aither-sed` from `sed/v<version>`).
+/// `patch/v<version>`).
 pub const MAY_ARTIFACTS: &[u8] = include_bytes!("tool-artifacts.json");
 
 /// May's own host-program pins.

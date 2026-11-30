@@ -33,6 +33,7 @@ use crate::workspace::{Workspace as MayWorkspace, WorkspaceDir as MayWorkspaceDi
 
 /// The slots of the blocks May writes, and the order of the whole prompt.
 pub use may_protocol::context_tag::tag;
+use may_protocol::edit_mode::EditMode;
 
 /// Where memory lives as the shell sees it, the source label of its block.
 const MEMORY_SOURCE: &str = "~/.may/memories/MEMORY.md";
@@ -939,21 +940,20 @@ pub fn build_session(
 #[derive(Template)]
 #[template(path = "prompt/terminal.md", escape = "none")]
 struct TerminalTemplate {
-    /// Whether scripts run in the managed bash, which May's command policy
-    /// confines to `rg`, `fd` and a `sed` that writes no file.
+    /// Whether scripts run in the managed bash.
     managed_bash: bool,
-    /// `[experimental] hashline`: `search rg`/`edit` replace `rg`/`apply_patch`.
-    hashline: bool,
+    /// Active file-editing mode (`patch`, `hashline`, or `hybrid`).
+    edit_mode: EditMode,
 }
 
 /// The terminal section: how to run commands.
-pub fn build_terminal(environment: &AgentEnvironment, hashline: bool) -> String {
+pub fn build_terminal(environment: &AgentEnvironment, edit_mode: EditMode) -> String {
     TerminalTemplate {
         managed_bash: crate::command_policy::runs_managed_bash(matches!(
             environment,
             AgentEnvironment::Container { .. }
         )),
-        hashline,
+        edit_mode,
     }
     .render()
     .unwrap_or_else(|error| panic!("failed to render terminal: {error}"))
@@ -1028,23 +1028,38 @@ pub fn build_languages(languages: &crate::harness::language::Languages) -> Optio
 /// Fails when the catalog does not render.
 pub fn build_prepared_tools(
     catalog: &crate::tools::ToolCatalog,
-    hashline: bool,
+    edit_mode: EditMode,
 ) -> Result<String, MayAgentError> {
-    Ok(catalog.render(hashline)?)
+    Ok(catalog.render(edit_mode)?)
 }
 
 #[derive(Template)]
 #[template(path = "prompt/efficiency.md", escape = "none")]
 struct EfficiencyTemplate {
-    /// `[experimental] hashline`: `search rg`/`search sg`/`edit` on PATH.
-    hashline: bool,
+    /// Active file-editing mode (`patch`, `hashline`, or `hybrid`).
+    edit_mode: EditMode,
 }
 
 /// The efficiency section: concurrent calls, the cheapest search, `explore`.
-pub fn build_efficiency(hashline: bool) -> String {
-    EfficiencyTemplate { hashline }
+pub fn build_efficiency(edit_mode: EditMode) -> String {
+    EfficiencyTemplate { edit_mode }
         .render()
         .unwrap_or_else(|error| panic!("failed to render efficiency: {error}"))
+}
+
+#[derive(Template)]
+#[template(path = "prompt/editing.md", escape = "none")]
+struct EditingTemplate {
+    /// Active file-editing mode (`patch`, `hashline`, or `hybrid`).
+    edit_mode: EditMode,
+}
+
+/// The editing section: how to choose between `ast-grep`, `sed -i`, and
+/// `apply_patch`/`edit`.
+pub fn build_editing(edit_mode: EditMode) -> String {
+    EditingTemplate { edit_mode }
+        .render()
+        .unwrap_or_else(|error| panic!("failed to render editing: {error}"))
 }
 
 struct CatalogSkill {
@@ -1292,17 +1307,17 @@ pub fn build_subagent_environment(
 #[template(path = "prompt/subagent/terminal.md", escape = "none")]
 struct SubagentTerminalTemplate {
     managed_bash: bool,
-    hashline: bool,
+    edit_mode: EditMode,
 }
 
 /// The terminal section of a subagent's instructions.
-pub fn build_subagent_terminal(environment: &AgentEnvironment, hashline: bool) -> String {
+pub fn build_subagent_terminal(environment: &AgentEnvironment, edit_mode: EditMode) -> String {
     SubagentTerminalTemplate {
         managed_bash: crate::command_policy::runs_managed_bash(matches!(
             environment,
             AgentEnvironment::Container { .. }
         )),
-        hashline,
+        edit_mode,
     }
     .render()
     .unwrap_or_else(|error| panic!("failed to render subagent terminal: {error}"))
@@ -1371,8 +1386,8 @@ pub struct SubagentInstructionsInput<'a> {
     pub non_interactive: bool,
     /// Connected SSH hosts reachable via `terminal` `location`.
     pub remote_hosts: Vec<SshServerConfig>,
-    /// Whether experimental hashline mode is active.
-    pub hashline: bool,
+    /// Active file-editing mode (`patch`, `hashline`, or `hybrid`).
+    pub edit_mode: EditMode,
     /// Rendered `<prepared_tools>` block, when available.
     pub prepared_tools: Option<String>,
     /// Names of stored secrets available as environment variables.
@@ -1393,7 +1408,8 @@ pub fn build_subagent_instructions(input: SubagentInstructionsInput<'_>) -> Vec<
         build_harness(),
         build_subagent_evidence(),
         build_subagent_environment(input.environment, input.remote_hosts),
-        build_subagent_terminal(input.environment, input.hashline),
+        build_subagent_terminal(input.environment, input.edit_mode),
+        build_editing(input.edit_mode),
     ];
     if let Some(prepared_tools) = input.prepared_tools {
         blocks.push(prepared_tools);

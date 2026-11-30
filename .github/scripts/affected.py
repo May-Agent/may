@@ -8,10 +8,8 @@ with `.github/affected-rules.toml`; it supplies `merge_base`, `workspace`,
 the `scope` job forwards:
 
 - `rust` — `true` when any workspace package is in scope. `fmt`, `clippy`
-  and `test` are `true` when `rust`, `sed`, or `hashline` has work:
+  and `test` are `true` when `rust` or `hashline` has work:
   prose-only, web-ui-only and metadata-only diffs compile nothing.
-- `sed` — `true` when a non-prose, non-metadata file under `sed/` changed
-  (or the gate fell back to the whole workspace).
 - `hashline` — `true` when a non-prose, non-metadata file under `hashline/`
   changed (or the gate fell back to the whole workspace).
 - `packages` — space-separated affected package names, the literal
@@ -103,11 +101,9 @@ WEB_UI_EXTRA = frozenset(
     }
 )
 
-# `may-hashline` and `may-sed` are separate workspaces; nothing in the main
-# package graph reaches them (`hashline/` and `sed/` each run their own
-# manifest-scoped steps).
+# `may-hashline` is a separate workspace; nothing in the main package graph
+# reaches it (`hashline/` runs its own manifest-scoped steps).
 HASHLINE_PREFIX = "hashline/"
-SED_PREFIX = "sed/"
 
 # Directories compiled into a crate's build from outside every package
 # directory: `include_dir!` embeds subagents/ and skills/, askama and
@@ -176,7 +172,7 @@ def reaches_runtime(path, owner):
         return owner not in CLIENT_ONLY_PACKAGES and not is_prose(path)
     if path.startswith(EMBEDDED_PREFIXES):
         return True
-    if path.startswith((WEB_UI_PREFIX, HASHLINE_PREFIX, SED_PREFIX)):
+    if path.startswith((WEB_UI_PREFIX, HASHLINE_PREFIX)):
         return False
     if is_prose(path):
         return False
@@ -227,7 +223,6 @@ def workspace_outputs(
     ui_args,
     linux_excluded=LINUX_EXCLUDED,
     *,
-    sed="true",
     hashline="true",
     root_pkg=ROOT_PACKAGE,
 ):
@@ -241,7 +236,6 @@ def workspace_outputs(
     )
     return {
         "rust": "true",
-        "sed": sed,
         "hashline": hashline,
         "fmt": "true",
         "clippy": "true",
@@ -266,7 +260,6 @@ def empty_outputs(ui_args):
     """Nothing compiles: a prose-only, web-ui-agnostic or zero diff."""
     return {
         "rust": "false",
-        "sed": "false",
         "hashline": "false",
         "fmt": "false",
         "clippy": "false",
@@ -296,12 +289,6 @@ def compute(report, *, root_pkg, ui_crates, rev_deps=None, linux_excluded=LINUX_
     owners = report["owners"]
     paths = list(owners)
     ui_args = package_args(set(ui_crates) & members)
-    sed_changed = any(
-        path.startswith(SED_PREFIX)
-        and not is_prose(path)
-        and path.rsplit("/", 1)[-1] not in METADATA_FILES
-        for path in paths
-    )
     hashline_changed = any(
         path.startswith(HASHLINE_PREFIX)
         and not is_prose(path)
@@ -313,7 +300,6 @@ def compute(report, *, root_pkg, ui_crates, rev_deps=None, linux_excluded=LINUX_
         return workspace_outputs(
             ui_args,
             linux_excluded,
-            sed="true" if sed_changed else "false",
             hashline="true" if hashline_changed else "false",
             root_pkg=root_pkg,
         )
@@ -371,10 +357,9 @@ def compute(report, *, root_pkg, ui_crates, rev_deps=None, linux_excluded=LINUX_
         f"{package_args(linux_unit_names)} {target_kinds}".strip() if linux_unit_names else ""
     )
 
-    has_rust_work = bool(affected) or sed_changed or hashline_changed
+    has_rust_work = bool(affected) or hashline_changed
     return {
         "rust": "true" if affected else "false",
-        "sed": "true" if sed_changed else "false",
         "hashline": "true" if hashline_changed else "false",
         "fmt": "true" if has_rust_work else "false",
         "clippy": "true" if has_rust_work else "false",

@@ -25,9 +25,8 @@ release = false
 
 # may-patch ships as prebuilt executables attached to its GitHub release
 # (.github/workflows/tool-artifacts.yml), never to crates.io, so release-plz
-# reads its latest version from git tags instead of the registry. (`may-sed`
-# and `may-hashline` live in their own `sed/` and `hashline/` workspaces with
-# `sed/release-plz.toml` and `hashline/release-plz.toml`.)
+# reads its latest version from git tags instead of the registry. (`may-hashline`
+# lives in its own `hashline/` workspace with `hashline/release-plz.toml`.)
 
 [[package]]
 name = "may-patch"

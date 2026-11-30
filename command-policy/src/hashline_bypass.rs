@@ -461,15 +461,15 @@ fn is_help_or_version(args: &[String]) -> bool {
 }
 
 /// Commands unconditionally flagged as `edit` bypasses in hashline mode:
-/// `apply_patch`, `sed -i`, `perl -i`/`-pi`/`-pie`, `ruby -i`, `ed`, `ex`,
-/// `patch`, and `sponge`.
+/// `apply_patch`, `perl -i`/`-pi`/`-pie`, `ruby -i`, `ed`, `ex`, `patch`, and
+/// `sponge`. `sed -i` is handled separately by `ManagedShellCommands`, which
+/// permits whole-file global substitutions and alerts only on targeted edits.
 fn check_always_flagged_command(program: &str, args: &[String]) -> Option<EditBypassUsage> {
     if is_help_or_version(args) {
         return None;
     }
     match program {
         "apply_patch" => Some(EditBypassUsage::new("apply_patch", None)),
-        "sed" => sed_in_place_usage(args),
         "perl" => perl_or_ruby_in_place_usage("perl", args),
         "ruby" => perl_or_ruby_in_place_usage("ruby", args),
         "ed" | "ex" => Some(EditBypassUsage::new(
@@ -526,14 +526,30 @@ pub fn sed_in_place_flag(args: &[String]) -> Option<&'static str> {
     None
 }
 
-fn sed_in_place_usage(args: &[String]) -> Option<EditBypassUsage> {
-    let mechanism = sed_in_place_flag(args)?;
-    let target = sed_target_file(args);
-    Some(EditBypassUsage::new(mechanism, target))
+/// Returns `"sed -i"` or `"sed --in-place"` when `args` run an in-place
+/// `sed` script that performs a targeted, line-addressed, or non-global edit
+/// better served by `apply_patch`, `edit`, or `ast-grep`.
+///
+/// Whole-file global substitutions (`s/old/new/g`, `y/abc/ABC/`, chained
+/// with `;` or multiple `-e` flags) and external script files (`-f`) return
+/// `None` so they run silently without an alert.
+#[must_use]
+pub fn sed_in_place_suboptimal_flag(args: &[String]) -> Option<&'static str> {
+    let flag = sed_in_place_flag(args)?;
+    let (scripts, has_script_file) = sed_inline_scripts(args);
+    if has_script_file || scripts.is_empty() {
+        return None;
+    }
+    let all_whole_file = scripts
+        .iter()
+        .all(|script| is_whole_file_sed_script(script));
+    (!all_whole_file).then_some(flag)
 }
 
-fn sed_target_file(args: &[String]) -> Option<&str> {
+fn sed_inline_scripts(args: &[String]) -> (Vec<&str>, bool) {
+    let mut scripts = Vec::new();
     let mut has_explicit_script = false;
+    let mut has_script_file = false;
     let mut positionals = Vec::new();
     let mut i = 0;
     let mut after_double_dash = false;
@@ -545,18 +561,34 @@ fn sed_target_file(args: &[String]) -> Option<&str> {
             continue;
         }
         if !after_double_dash {
-            if matches!(arg, "-e" | "--expression" | "-f" | "--file") {
+            if matches!(arg, "-e" | "--expression") {
                 has_explicit_script = true;
+                if let Some(expr) = args.get(i + 1) {
+                    scripts.push(expr.as_str());
+                }
                 i += 2;
                 continue;
             }
-            if arg.starts_with("--expression=") || arg.starts_with("--file=") {
+            if let Some(expr) = arg.strip_prefix("--expression=") {
                 has_explicit_script = true;
+                scripts.push(expr);
+                i += 1;
+                continue;
+            }
+            if matches!(arg, "-f" | "--file") {
+                has_explicit_script = true;
+                has_script_file = true;
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--file=") {
+                has_explicit_script = true;
+                has_script_file = true;
                 i += 1;
                 continue;
             }
             if arg == "-i" {
-                // BSD `sed -i '' 's/a/b/' file`: skip empty backup suffix argument.
+                // BSD `sed -i '' 's/a/b/g' file`: skip empty backup suffix argument.
                 if args.get(i + 1).is_some_and(String::is_empty) {
                     i += 2;
                     continue;
@@ -564,9 +596,39 @@ fn sed_target_file(args: &[String]) -> Option<&str> {
                 i += 1;
                 continue;
             }
-            if arg.starts_with('-') && arg != "-" {
-                if arg.starts_with("-e") || arg.starts_with("-f") {
-                    has_explicit_script = true;
+            if arg == "-l" {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--") {
+                i += 1;
+                continue;
+            }
+            if let Some(cluster) = arg.strip_prefix('-').filter(|rest| !rest.is_empty()) {
+                for (offset, ch) in cluster.char_indices() {
+                    if ch == 'e' {
+                        has_explicit_script = true;
+                        let tail = &cluster[offset + ch.len_utf8()..];
+                        if !tail.is_empty() {
+                            scripts.push(tail);
+                        } else if let Some(expr) = args.get(i + 1) {
+                            scripts.push(expr.as_str());
+                            i += 1;
+                        }
+                        break;
+                    }
+                    if ch == 'f' {
+                        has_explicit_script = true;
+                        has_script_file = true;
+                        if cluster[offset + ch.len_utf8()..].is_empty() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    if ch == 'i' {
+                        // Attached backup suffix consumes the rest of the cluster.
+                        break;
+                    }
                 }
                 i += 1;
                 continue;
@@ -575,8 +637,79 @@ fn sed_target_file(args: &[String]) -> Option<&str> {
         positionals.push(arg);
         i += 1;
     }
-    let file_index = usize::from(!has_explicit_script);
-    positionals.get(file_index).copied()
+    if !has_explicit_script && let Some(&script) = positionals.first() {
+        scripts.push(script);
+    }
+    (scripts, has_script_file)
+}
+
+/// Whether every statement in `script` is an unaddressed whole-file
+/// substitution (`s<d>pat<d>repl<d>g...`) or transliteration (`y<d>a<d>b<d>`).
+fn is_whole_file_sed_script(script: &str) -> bool {
+    let mut rest = script;
+    let mut saw_statement = false;
+    loop {
+        rest = rest.trim_start_matches(|ch: char| ch.is_ascii_whitespace() || ch == ';');
+        if rest.is_empty() {
+            return saw_statement;
+        }
+        let Some((cmd, after_cmd)) = rest
+            .strip_prefix('s')
+            .map(|tail| ('s', tail))
+            .or_else(|| rest.strip_prefix('y').map(|tail| ('y', tail)))
+        else {
+            return false;
+        };
+        let Some(after_sections) = skip_two_delimited_sections(after_cmd) else {
+            return false;
+        };
+        if cmd == 's' {
+            let flags_len = after_sections
+                .find(|ch: char| ch.is_ascii_whitespace() || ch == ';')
+                .unwrap_or(after_sections.len());
+            let flags = &after_sections[..flags_len];
+            if !flags.contains('g') || flags.contains(['e', 'w', 'W']) {
+                return false;
+            }
+            rest = &after_sections[flags_len..];
+        } else {
+            if let Some(next) = after_sections.chars().next()
+                && !next.is_ascii_whitespace()
+                && next != ';'
+            {
+                return false;
+            }
+            rest = after_sections;
+        }
+        saw_statement = true;
+    }
+}
+
+fn skip_two_delimited_sections(input: &str) -> Option<&str> {
+    let mut chars = input.char_indices();
+    let (_, delim) = chars.next()?;
+    if delim.is_ascii_whitespace() || delim == '\\' {
+        return None;
+    }
+    let mut closed = 0u8;
+    let mut escaped = false;
+    for (idx, ch) in chars {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == delim {
+            closed += 1;
+            if closed == 2 {
+                return Some(&input[idx + ch.len_utf8()..]);
+            }
+        }
+    }
+    None
 }
 
 fn perl_or_ruby_in_place_usage(program: &'static str, args: &[String]) -> Option<EditBypassUsage> {

@@ -18,6 +18,8 @@ pub mod tag {
     pub const TERMINAL: InstructionSlot = InstructionSlot::new("terminal");
     /// How to work efficiently: concurrency and search.
     pub const EFFICIENCY: InstructionSlot = InstructionSlot::new("efficiency");
+    /// How to choose the right file-editing tool.
+    pub const EDITING: InstructionSlot = InstructionSlot::new("editing");
     /// The commands, skills and subagents the session can call.
     pub const CAPABILITIES: InstructionSlot = InstructionSlot::new("capabilities");
     /// Whether browser automation is available and how it is driven.
@@ -72,7 +74,7 @@ pub mod tag {
     pub const BOT_MEMORY_INDEX: ExternalSlot = ExternalSlot::new("bot_memory_index");
 
     /// The instruction slots May writes, in prompt order.
-    pub const MAY_INSTRUCTIONS: [InstructionSlot; 21] = [
+    pub const MAY_INSTRUCTIONS: [InstructionSlot; 22] = [
         IDENTITY,
         HARNESS,
         EVIDENCE,
@@ -81,6 +83,7 @@ pub mod tag {
         TERMINAL,
         PREPARED_TOOLS,
         EFFICIENCY,
+        EDITING,
         CAPABILITIES,
         COMMANDS,
         BROWSER,
@@ -101,7 +104,7 @@ pub mod tag {
     /// Sessions share the longest cached prefix. Text every session of a
     /// build has comes first: identity, harness and evidence. Text that
     /// depends on the installation and its configuration follows: persona,
-    /// environment, terminal, prepared tools, efficiency, capabilities and
+    /// environment, terminal, prepared tools, efficiency, editing, capabilities and
     /// the command table, browser, work, permissions, time and languages.
     /// Text specific to the session comes last: the session section, repo
     /// clones, plan mode, orchestrator mode, fusion mode and project rules, then the external content.
@@ -117,6 +120,7 @@ pub mod tag {
                 TERMINAL,
                 PREPARED_TOOLS,
                 EFFICIENCY,
+                EDITING,
                 CAPABILITIES,
                 COMMANDS,
                 BROWSER,

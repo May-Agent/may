@@ -14,7 +14,7 @@ pub mod image_ref;
 /// runtime's `podman` client, in the pin file the distribution reads.
 const HOST_PROGRAMS: &[u8] = include_bytes!("../../tool-dist/src/host-programs.json");
 
-/// May's own pinned tool artifacts: `apply_patch`, `aither-sed` and bash.
+/// May's own pinned tool artifacts: `apply_patch` and bash.
 const MAY_ARTIFACTS: &[u8] = include_bytes!("../../tool-dist/src/tool-artifacts.json");
 
 /// The pinned third-party tool artifacts and Python interpreters.

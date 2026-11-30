@@ -186,7 +186,7 @@ pub fn ensure_hashline_links(paths: &DaemonPaths, enabled: bool) -> std::io::Res
             std::os::unix::fs::symlink(&target, &link)?;
         } else {
             tracing::warn!(
-                "experimental.hashline is on but {command} was not built next to {}",
+                "hashline tools are enabled by edit_mode, but {command} was not built next to {}",
                 exe_dir.display()
             );
         }

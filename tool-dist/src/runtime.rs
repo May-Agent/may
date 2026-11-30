@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use aither_sandbox::{ContainerLaunch, ContainerPath, RemoteLaunch};
+use may_protocol::edit_mode::EditMode;
 
 use super::python::{PYTHON_COMMAND, unlock_tree};
 pub use super::python::{PythonPin, PythonRuntime};
@@ -31,11 +32,8 @@ pub enum ManagedTool {
     Xargs,
     /// Fast file finder.
     Fd,
-    /// `aither-sed`, the `sed` of terminal scripts, which refuses every form
-    /// that writes a file or runs a command, reached as `sed` through
-    /// [`ManagedTool::aliases`]. Its manifest id is its executable's name, as
-    /// `patch/built-tools.json` names it.
-    #[serde(rename = "aither-sed")]
+    /// Upstream uutils `sed`, providing consistent GNU-compatible `sed`
+    /// behavior across macOS and Linux.
     Sed,
     /// The `uv` Python package and project manager, which installs the
     /// managed `python3` ([`PythonRuntime`]) when the tools are prepared.
@@ -189,20 +187,17 @@ impl ManagedTool {
             Self::Coreutils => "coreutils",
             Self::Xargs => "xargs",
             Self::Fd => "fd",
-            Self::Sed => "aither-sed",
+            Self::Sed => "sed",
             Self::Uv => "uv",
         }
     }
 
     /// Commands exposed as relative symlinks `bin/<alias> -> <command>` to
-    /// this tool's executable; empty for every tool but `coreutils` and
-    /// `aither-sed`, whose `sed` alias puts May's sed ahead of the host's
-    /// on the managed `PATH`.
+    /// this tool's executable; empty for every tool except `coreutils`.
     #[must_use]
     pub const fn aliases(self) -> &'static [&'static str] {
         match self {
             Self::Coreutils => COREUTILS_ALIASES,
-            Self::Sed => &["sed"],
             _ => &[],
         }
     }
@@ -370,7 +365,7 @@ impl ToolTarget {
     }
 
     /// The tools every environment of this platform must provide: Windows
-    /// has no `bash`, `coreutils`, `xargs`, `fd`, `aither-sed` or `uv` artifacts, every other
+    /// has no `bash`, `coreutils`, `xargs`, `fd`, `sed` or `uv` artifacts, every other
     /// platform the complete set.
     #[must_use]
     pub fn required_tools(&self) -> &'static [ManagedTool] {
@@ -1561,13 +1556,9 @@ impl ToolInfo {
         }
     }
 
-    /// The name a script runs this entry under: the managed `aither-sed`
-    /// is the shell's `sed`.
+    /// The name a script runs this entry under.
     const fn listed_name(&self) -> &'static str {
-        match self.source {
-            CatalogCommand::Tool(ManagedTool::Sed) => "sed",
-            CatalogCommand::Tool(_) | CatalogCommand::Python => self.command,
-        }
+        self.command
     }
 
     fn python(python: &PythonRuntime) -> Self {
@@ -1609,8 +1600,8 @@ impl ToolInfo {
 #[template(path = "prepared_tools.txt", escape = "none")]
 struct ToolCatalogTemplate<'a> {
     tools: &'a [ToolInfo],
-    /// `[experimental] hashline`: `search`/`edit` replace `apply_patch`.
-    hashline: bool,
+    /// Active file-editing mode (`patch`, `hashline`, or `hybrid`).
+    edit_mode: EditMode,
 }
 
 impl ToolCatalogTemplate<'_> {
@@ -1624,10 +1615,10 @@ impl ToolCatalog {
     ///
     /// # Errors
     /// Returns a template rendering error.
-    pub fn render(&self, hashline: bool) -> Result<String, ToolRuntimeError> {
+    pub fn render(&self, edit_mode: EditMode) -> Result<String, ToolRuntimeError> {
         Ok(ToolCatalogTemplate {
             tools: &self.tools,
-            hashline,
+            edit_mode,
         }
         .render()?)
     }
@@ -2290,7 +2281,7 @@ printf '%s\n' 'uv @VERSION@'
                 "5.3.20",
             ),
             (ManagedTool::Fd, "fd 10.5.0\n", "10.5.0"),
-            (ManagedTool::Sed, "aither-sed 0.13.0\n", "0.13.0"),
+            (ManagedTool::Sed, "sed 0.3.0 (uutils)\n", "0.3.0"),
             (
                 ManagedTool::Ripgrep,
                 "ripgrep 15.2.0\nfeatures:+pcre2\n",
@@ -2350,17 +2341,15 @@ printf '%s\n' 'uv @VERSION@'
         }
     }
 
-    /// `sed` leads the managed `PATH` as a link to `aither-sed`, so the host's
-    /// `sed` never runs in a script.
+    /// `sed` leads the managed `PATH` as a standalone binary (upstream uutils `sed`).
     #[cfg(unix)]
     #[tokio::test]
-    async fn sed_is_a_relative_link_to_aither_sed() {
+    async fn sed_is_staged_directly_on_managed_path() {
         let cache = unlocking_tempdir();
         let prepared = bundle().prepare_local(cache.path()).await.unwrap();
-        assert_eq!(
-            std::fs::read_link(alias_path(&prepared, "sed")).unwrap(),
-            Path::new("aither-sed")
-        );
+        let sed = alias_path(&prepared, "sed");
+        assert!(sed.is_file(), "{}", sed.display());
+        assert!(!sed.is_symlink(), "{}", sed.display());
     }
 
     #[cfg(unix)]
@@ -3045,15 +3034,13 @@ printf '%s\n' 'uv @VERSION@'
     #[test]
     fn prompt_catalog_is_operational_and_stable() {
         let catalog = bundle().catalog();
-        let first = catalog.render(false).unwrap();
-        assert_eq!(first, catalog.render(false).unwrap());
+        let first = catalog.render(EditMode::Patch).unwrap();
+        assert_eq!(first, catalog.render(EditMode::Patch).unwrap());
         for command in native_tools() {
-            let listed = if *command == ManagedTool::Sed {
-                "sed"
-            } else {
-                command.command()
-            };
-            assert!(first.contains(&format!("- {listed}\n")), "{command:?}");
+            assert!(
+                first.contains(&format!("- {}\n", command.command())),
+                "{command:?}"
+            );
         }
         assert!(!first.contains("aither-sed"), "{first}");
         if ToolTarget::native().unwrap().provides_python() {
@@ -3062,6 +3049,7 @@ printf '%s\n' 'uv @VERSION@'
             assert!(first.contains("`.python-version`"));
         }
         assert!(first.contains("ast-grep run"));
+        assert!(first.contains("--rewrite"));
         assert!(first.contains("*** Begin Patch"));
         assert!(first.contains("--help"));
         assert!(!first.contains("command -v"));
@@ -3076,16 +3064,19 @@ printf '%s\n' 'uv @VERSION@'
         ] {
             assert!(
                 !first.contains(hashline_only),
-                "non-hashline catalog must not contain `{hashline_only}`:\n{first}"
+                "patch catalog must not contain `{hashline_only}`:\n{first}"
             );
         }
     }
 
     #[test]
-    fn hashline_prompt_catalog_injects_compact_search_and_edit_syntax() {
-        let catalog = bundle().without(ManagedTool::ApplyPatch).catalog();
-        let rendered = catalog.render(true).unwrap();
-        assert_eq!(rendered, catalog.render(true).unwrap());
+    fn hashline_and_hybrid_prompt_catalogs_render_expected_editors() {
+        let hashline_catalog = bundle().without(ManagedTool::ApplyPatch).catalog();
+        let hashline = hashline_catalog.render(EditMode::Hashline).unwrap();
+        assert_eq!(
+            hashline,
+            hashline_catalog.render(EditMode::Hashline).unwrap()
+        );
 
         for expected in [
             "search sed",
@@ -3114,13 +3105,19 @@ printf '%s\n' 'uv @VERSION@'
             "edit --help",
         ] {
             assert!(
-                rendered.contains(expected),
-                "hashline catalog missing `{expected}`:\n{rendered}"
+                hashline.contains(expected),
+                "hashline catalog missing `{expected}`:\n{hashline}"
             );
         }
         assert!(
-            !rendered.contains("*** Begin Patch"),
-            "hashline catalog must not show apply_patch syntax:\n{rendered}"
+            !hashline.contains("*** Begin Patch"),
+            "hashline catalog must not show apply_patch syntax:\n{hashline}"
+        );
+
+        let hybrid = bundle().catalog().render(EditMode::Hybrid).unwrap();
+        assert!(
+            hybrid.contains("edit <<'PATCH'") && hybrid.contains("*** Begin Patch"),
+            "hybrid catalog must show both edit and apply_patch syntax:\n{hybrid}"
         );
     }
 

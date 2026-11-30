@@ -1558,9 +1558,10 @@ impl DefaultExecutionMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExperimentalConfig {
-    /// Hashline search and editing: `search`/`edit` binaries on PATH,
-    /// `apply_patch` absent, and semantic search answered by `rag`.
-    pub hashline: bool,
+    /// File-editing mode for sessions: `patch` (default `apply_patch`),
+    /// `hashline` (`search`/`edit` only, `apply_patch` omitted), or `hybrid`
+    /// (both `apply_patch` and hashline `search`/`edit`).
+    pub edit_mode: may_protocol::edit_mode::EditMode,
     /// Default execution mode for newly created sessions (`standard`, `orchestrator`, or `fusion`).
     #[serde(default)]
     pub execution_mode: DefaultExecutionMode,
@@ -1616,7 +1617,7 @@ impl ExperimentalConfig {
 impl Default for ExperimentalConfig {
     fn default() -> Self {
         Self {
-            hashline: false,
+            edit_mode: may_protocol::edit_mode::EditMode::default(),
             execution_mode: DefaultExecutionMode::Standard,
             fusion_sidekick_model: None,
             fusion_keep_warm_grace: default_fusion_keep_warm_grace(),

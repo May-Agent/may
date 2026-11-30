@@ -33,14 +33,15 @@ case $banner in
     *) echo "bash on PATH is not the running managed bash: $banner ($BASH_VERSION)" >&2; exit 1 ;;
 esac
 case $BASH_VERSION in 5.3.*) ;; *) echo "not bash 5.3: $BASH_VERSION" >&2; exit 1 ;; esac
-# `sed` on PATH is the managed aither-sed: it runs every script that writes
-# no file and refuses the write forms.
-sed --version | rg -q '^aither-sed [0-9]'
+# `sed` on PATH is the managed uutils sed: GNU options (including `-i`) work
+# identically on macOS and Linux.
+sed --version | rg -q '^sed [0-9].*\(uutils\)'
 [ "$(printf 'a\nb\nc\n' | sed -n '2,3p')" = "$(printf 'b\nc')" ]
 [ "$(printf 'x\nstart\nb\nend\ny\n' | sed -n '/start/,/end/p')" = "$(printf 'start\nb\nend')" ]
 [ "$(printf 'a\n' | sed 's/a/b/')" = b ]
-if sed -i s/a/b/ /dev/null 2>/dev/null; then exit 1; fi
-if printf 'a\n' | sed 'w out.txt' 2>/dev/null; then exit 1; fi
+printf 'old one\nold two\n' >sed-in-place.txt
+sed -i 's/old/new/g' sed-in-place.txt
+[ "$(cat sed-in-place.txt)" = "$(printf 'new one\nnew two')" ]
 # Managed uutils tools win over the host's BSD or GNU ones, so GNU options
 # behave identically on macOS and Linux.
 date --version | rg -q 'uutils coreutils'

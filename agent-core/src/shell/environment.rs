@@ -472,18 +472,33 @@ fn path_directory_grants(environment: &[(String, String)]) -> heel::Result<Vec<G
 /// hooks and config, shell startup files, `PATH` directories and the rest),
 /// where a write runs as code outside the sandbox later.
 ///
-/// Three places are exempt, because the table forbids creating a `.git` at
+/// Four places are exempt, because the table forbids creating a `.git` at
 /// all: cargo's git cache, `$CARGO_HOME/git`, where cargo clones git
 /// dependencies; the session directory `working_dir`, where `git clone` and
-/// `git init` make the session's own repositories; and the prepared
-/// runtime's `uv` cache, whose buckets `uv` marks with a `.git` entry.
+/// `git init` make the session's own repositories; the prepared runtime's
+/// `uv` cache, whose buckets `uv` marks with a `.git` entry; and the OS temp
+/// directory (`/tmp` / `std::env::temp_dir()`), where tests and build scripts
+/// initialize throwaway git repositories (`except` does not grant writes, it
+/// only lifts the `.git` persistence denylist).
 #[allow(
     clippy::disallowed_methods,
     reason = "synchronous canonicalization runs inside blocking::unblock in HostSession::prepare"
 )]
 fn write_denylist(working_dir: &Path, tools: &PreparedTools<PathBuf>) -> heel::WriteDenylist {
     let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let denylist = heel::WriteDenylist::persistence().except(resolved(working_dir));
+    let temp_dir = resolved(&std::env::temp_dir());
+    let denylist = heel::WriteDenylist::persistence()
+        .except(resolved(working_dir))
+        .except(temp_dir.clone());
+    #[cfg(unix)]
+    let denylist = {
+        let unix_tmp = resolved(Path::new("/tmp"));
+        if unix_tmp == temp_dir {
+            denylist
+        } else {
+            denylist.except(unix_tmp)
+        }
+    };
     let denylist = match host_toolchain_homes().find(|(name, _)| *name == "CARGO_HOME") {
         Some((_, cargo_home)) => denylist.except(resolved(&cargo_home).join("git")),
         None => denylist,
@@ -959,5 +974,36 @@ mod tests {
             ),
             Some(std::path::PathBuf::from("/home/alice/.local/bin"))
         );
+    }
+
+    #[test]
+    fn write_denylist_exempts_system_temp_dir_for_throwaway_git_repos() {
+        let work = tempfile::tempdir().unwrap();
+        let tools = crate::tools::PreparedTools {
+            bin_dir: work.path().to_path_buf(),
+            uv_dir: None,
+            heel: None,
+            catalog: crate::tools::ToolCatalog::empty(),
+        };
+        let denylist = super::write_denylist(work.path(), &tools);
+        let temp_dir =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        assert!(
+            denylist.exempt().iter().any(|path| path == &temp_dir),
+            "write_denylist must exempt system temp dir {}: {:?}",
+            temp_dir.display(),
+            denylist.exempt()
+        );
+        #[cfg(unix)]
+        {
+            let unix_tmp = std::fs::canonicalize(std::path::Path::new("/tmp"))
+                .unwrap_or_else(|_| std::path::PathBuf::from("/tmp"));
+            assert!(
+                denylist.exempt().iter().any(|path| path == &unix_tmp),
+                "write_denylist must exempt /tmp {}: {:?}",
+                unix_tmp.display(),
+                denylist.exempt()
+            );
+        }
     }
 }

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use futures_lite::io::AsyncReadExt;
+use may_protocol::edit_mode::EditMode;
 use serde::{Deserialize, Serialize};
 use url::Url;
 use zenwave::Client;
@@ -411,10 +412,10 @@ impl ToolDistribution {
         &self,
         target: &ToolTarget,
         cache_root: &Path,
-        hashline: bool,
+        edit_mode: EditMode,
     ) -> Result<PreparedTools<PathBuf>, ToolRuntimeError> {
         let mut selected = self.select_artifacts(target)?;
-        if hashline {
+        if edit_mode.strips_apply_patch() {
             selected.retain(|artifact| artifact.tool != ManagedTool::ApplyPatch);
         }
         selected.sort_by_key(|artifact| artifact.tool);
@@ -437,7 +438,7 @@ impl ToolDistribution {
 
         let artifacts = cache_root.join("artifacts");
         let bundle = self.load(target, &artifacts).await?;
-        let bundle = if hashline {
+        let bundle = if edit_mode.strips_apply_patch() {
             bundle.without(ManagedTool::ApplyPatch)
         } else {
             bundle
@@ -1578,7 +1579,7 @@ pub mod tests {
         let distribution = script_distribution(&target, "1.0.0", files.path(), file_artifact);
 
         let first = distribution
-            .prepare_local_bundle(&target, cache.path(), false)
+            .prepare_local_bundle(&target, cache.path(), EditMode::Patch)
             .await
             .unwrap();
         assert!(first.bin_dir().is_dir());
@@ -1593,7 +1594,7 @@ pub mod tests {
             }
         }
         let second = distribution
-            .prepare_local_bundle(&target, cache.path(), false)
+            .prepare_local_bundle(&target, cache.path(), EditMode::Patch)
             .await
             .unwrap();
         assert_eq!(second.bin_dir(), first.bin_dir());
@@ -1614,7 +1615,7 @@ pub mod tests {
 
         assert!(
             distribution
-                .prepare_local_bundle(&target, cache.path(), false)
+                .prepare_local_bundle(&target, cache.path(), EditMode::Patch)
                 .await
                 .is_err()
         );
@@ -1849,8 +1850,8 @@ pub mod tests {
             .unwrap();
         assert_eq!(bundle.catalog(), baseline.catalog());
         assert_eq!(
-            bundle.catalog().render(false).unwrap(),
-            baseline.catalog().render(false).unwrap()
+            bundle.catalog().render(EditMode::Patch).unwrap(),
+            baseline.catalog().render(EditMode::Patch).unwrap()
         );
         let local = bundle
             .prepare_local(&fixture.directory.path().join("local"))

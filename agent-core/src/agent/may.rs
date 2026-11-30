@@ -27,12 +27,12 @@ use super::permission::PermissionApprover;
 use super::provider::{ModelSlot, ProviderLlm, resolve_provider_runtime};
 use super::runtime_context::{
     RepoCloneEntry, RuntimeSystemContext, SubagentInstructionsInput, build_agents_md_blocks,
-    build_browser_context, build_capabilities, build_commands, build_efficiency, build_environment,
-    build_evidence, build_fusion_lead_context, build_fusion_sidekick_context, build_harness,
-    build_identity, build_languages, build_orchestrator_mode_context, build_permissions,
-    build_plan_mode_context, build_prepared_tools, build_profile_memories, build_profile_persona,
-    build_repo_clones_context, build_session, build_subagent_instructions, build_terminal,
-    build_time, build_work, build_workspace_workdirs_context, tag,
+    build_browser_context, build_capabilities, build_commands, build_editing, build_efficiency,
+    build_environment, build_evidence, build_fusion_lead_context, build_fusion_sidekick_context,
+    build_harness, build_identity, build_languages, build_orchestrator_mode_context,
+    build_permissions, build_plan_mode_context, build_prepared_tools, build_profile_memories,
+    build_profile_persona, build_repo_clones_context, build_session, build_subagent_instructions,
+    build_terminal, build_time, build_work, build_workspace_workdirs_context, tag,
 };
 use crate::agent::browser_tool::BrowserBroker;
 use crate::agent::register_tool::RegisterBroker;
@@ -269,8 +269,8 @@ pub struct MayAgentConfig {
     pub agent_messaging: Option<crate::agent_link::AgentMessaging>,
     /// Execution environment (local heel sandbox or container).
     pub environment: AgentEnvironment,
-    /// `[experimental] hashline`: `search`/`edit` on PATH, no `apply_patch`.
-    pub hashline: bool,
+    /// Active file-editing mode (`patch`, `hashline`, or `hybrid`).
+    pub edit_mode: may_protocol::edit_mode::EditMode,
     /// Optional profile persona overlay injected into the agent context.
     pub profile_persona: Option<String>,
     /// Optional profile memories (preference + recency) injected as read-only context.
@@ -647,17 +647,17 @@ pub async fn prewarm_host_tools(
     may_dir: &Path,
     tool_distribution: &crate::tools::ToolDistribution,
     tool_environments: &ToolEnvironmentCache,
-    hashline: bool,
+    edit_mode: may_protocol::edit_mode::EditMode,
 ) {
     let session_id = SessionId::from_string("__daemon_prewarm__".to_string());
     let tools_dir = crate::session::MayHomePaths::new(may_dir.to_path_buf()).tools_dir();
     match tool_environments
-        .acquire(&session_id, HomeBackend::Local, hashline)
+        .acquire(&session_id, HomeBackend::Local, edit_mode)
         .await
     {
         Ok(Acquired::Ready(_)) => {}
         Ok(Acquired::Prepare(lease)) => {
-            match ToolEnvironments::prepare_host(tool_distribution, &tools_dir, hashline).await {
+            match ToolEnvironments::prepare_host(tool_distribution, &tools_dir, edit_mode).await {
                 Ok(tools) => lease.complete(tools),
                 Err(error) => {
                     tracing::warn!(%error, "failed to pre-warm host tool environments");
@@ -680,7 +680,7 @@ async fn session_tools(
     let tools_dir = crate::session::MayHomePaths::new(config.may_dir.clone()).tools_dir();
     let (tools, outcome) = match config
         .tool_environments
-        .acquire(&config.session_id, backend, config.hashline)
+        .acquire(&config.session_id, backend, config.edit_mode)
         .await?
     {
         Acquired::Ready(tools) => (*tools, "adopted"),
@@ -690,7 +690,7 @@ async fn session_tools(
                     ToolEnvironments::prepare_host(
                         &config.tool_distribution,
                         &tools_dir,
-                        config.hashline,
+                        config.edit_mode,
                     )
                     .await
                 }
@@ -704,7 +704,7 @@ async fn session_tools(
                         container_id,
                         &config.tool_distribution,
                         &tools_dir,
-                        config.hashline,
+                        config.edit_mode,
                     )
                     .await
                 }
@@ -1016,7 +1016,7 @@ impl MayAgent {
             config.limits.shell()
         };
         let host_command_notices = HostCommandNotices::default();
-        let edit_bypass_notices = config.hashline.then(|| {
+        let edit_bypass_notices = config.edit_mode.enforces_hashline_only().then(|| {
             EditBypassNotices::with_sandbox_dir(&config.sandbox_dir).with_grants(grants.clone())
         });
         let assembly = ShellAssembly {
@@ -1075,6 +1075,7 @@ impl MayAgent {
                     session_id: config.session_id.as_str().to_string(),
                 }),
                 write_lease,
+                edit_mode: config.edit_mode,
                 edit_bypass_notices: edit_bypass_notices.clone(),
             },
             slot: ShellSlot::new(),
@@ -1140,7 +1141,7 @@ impl MayAgent {
                     config.ssh_servers.clone(),
                     config.non_interactive,
                 );
-                let terminal = build_terminal(&config.environment, config.hashline);
+                let terminal = build_terminal(&config.environment, config.edit_mode);
                 let permissions_block = build_permissions(
                     &config.environment,
                     config.non_interactive,
@@ -1152,13 +1153,13 @@ impl MayAgent {
                     &config.timezone,
                     config.location.as_ref(),
                 );
-                let prepared_tools = build_prepared_tools(&catalog, config.hashline)?;
+                let prepared_tools = build_prepared_tools(&catalog, config.edit_mode)?;
                 let subagent_instructions =
                     build_subagent_instructions(SubagentInstructionsInput {
                         environment: &config.environment,
                         non_interactive: config.non_interactive,
                         remote_hosts: config.ssh_servers.clone(),
-                        hashline: config.hashline,
+                        edit_mode: config.edit_mode,
                         prepared_tools: Some(prepared_tools.clone()),
                         secret_names: config.secrets.names(),
                         network_policy: config.network_policy.as_ref(),
@@ -1518,7 +1519,11 @@ impl MayAgent {
                 let indexed_search_command = if let Some(ref wt) = worktree
                     && config.services.repo_search.worktree_index_ready(wt).await
                 {
-                    Some(if config.hashline { "rag" } else { "search" })
+                    Some(if config.edit_mode.uses_hashline() {
+                        "rag"
+                    } else {
+                        "search"
+                    })
                 } else {
                     None
                 };
@@ -1601,7 +1606,8 @@ impl MayAgent {
         .await?;
         let issue_backend = crate::issue::IssueStore::info(&issue_store);
         runtime_system_context = runtime_system_context
-            .with_instruction(tag::EFFICIENCY, build_efficiency(config.hashline))
+            .with_instruction(tag::EFFICIENCY, build_efficiency(config.edit_mode))
+            .with_instruction(tag::EDITING, build_editing(config.edit_mode))
             .with_instruction(tag::CAPABILITIES, capabilities)
             .with_instruction(
                 tag::COMMANDS,
@@ -2148,7 +2154,7 @@ impl MayAgent {
             live_config,
             agent_messaging,
             environment,
-            hashline: may_config.experimental.hashline,
+            edit_mode: may_config.experimental.edit_mode,
             profile_persona,
             profile_memories,
             memory_off,

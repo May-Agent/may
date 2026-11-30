@@ -19,8 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import affected
 
-# The workspace as it stands: the root package plus the member crates (`sed/`
-# is its own standalone workspace, like `hashline/`).
+# The workspace as it stands: the root package plus the member crates
+# (`hashline/` is its own standalone workspace).
 MEMBERS = ["may-agent", "may-container-image", "may-patch", "may-tasks"]
 
 # …and the near-future shape once the subsystem crates land.
@@ -70,7 +70,7 @@ def compute(r, **kwargs):
 
 class HelperTests(unittest.TestCase):
     def test_package_args_sorts(self):
-        self.assertEqual(affected.package_args({"may-sed", "may-agent"}), "-p may-agent -p may-sed")
+        self.assertEqual(affected.package_args({"may-patch", "may-agent"}), "-p may-agent -p may-patch")
         self.assertEqual(affected.package_args([]), "")
 
     def test_reverse_closure(self):
@@ -145,7 +145,6 @@ class HelperTests(unittest.TestCase):
             "docs/guide.md",
             ".github/ISSUE_TEMPLATE/bug.md",
             "patch/README.md",  # a crate's own prose
-            "sed/LICENSE",
             "hashline/README.md",
             "tasks/notes.md",
         ]:
@@ -180,7 +179,6 @@ class HelperTests(unittest.TestCase):
         self.assertFalse(affected.reaches_runtime("README.md", None))
         self.assertFalse(affected.reaches_runtime("web-ui/src/app.tsx", None))
         self.assertFalse(affected.reaches_runtime("hashline/src/lib.rs", None))
-        self.assertFalse(affected.reaches_runtime("sed/src/main.rs", None))
         self.assertFalse(affected.reaches_runtime("patch/.gitignore", None))
 
     def test_release_only_bump(self):
@@ -214,8 +212,7 @@ class ComputeTests(unittest.TestCase):
     def test_workspace_scope_runs_everything(self):
         out = compute(report(workspace=True, affected=MEMBERS, owners={"x": None}))
         self.assertEqual(out["rust"], "true")
-        # A main-workspace gate change does not touch the standalone sed/ or hashline/ workspaces.
-        self.assertEqual(out["sed"], "false")
+        # A main-workspace gate change does not touch the standalone hashline/ workspace.
         self.assertEqual(out["hashline"], "false")
         self.assertEqual(out["packages"], "workspace")
         self.assertEqual(out["package-args"], "--workspace")
@@ -254,7 +251,6 @@ class ComputeTests(unittest.TestCase):
     def test_empty_diff_runs_nothing(self):
         out = compute(report(owners={}))
         self.assertEqual(out["rust"], "false")
-        self.assertEqual(out["sed"], "false")
         self.assertEqual(out["hashline"], "false")
         self.assertEqual(out["packages"], "")
         self.assertEqual(out["unit-cargo-flags"], "")
@@ -283,26 +279,6 @@ class ComputeTests(unittest.TestCase):
         self.assertEqual(out["cargo-flags"], "-p may-patch --lib --bins")
         self.assertEqual(out["ui-clippy"], "false")
 
-    def test_standalone_sed_workspace_runs_sed_only(self):
-        # `sed/` is a standalone workspace: editing it runs `sed`'s own fmt,
-        # clippy, and test steps without building or testing `may-agent`.
-        out = compute(report(owners={"sed/src/main.rs": None}))
-        self.assertEqual(out["rust"], "false")
-        self.assertEqual(out["sed"], "true")
-        self.assertEqual(out["hashline"], "false")
-        self.assertEqual(out["fmt"], "true")
-        self.assertEqual(out["clippy"], "true")
-        self.assertEqual(out["test"], "true")
-        self.assertEqual(out["packages"], "")
-        self.assertEqual(out["package-args"], "")
-        self.assertEqual(out["e2e"], "false")
-        self.assertEqual(out["acceptance"], "false")
-        self.assertEqual(out["unit-test"], "false")
-        self.assertEqual(out["unit-cargo-flags"], "")
-        self.assertEqual(out["linux-unit-cargo-flags"], "")
-        self.assertEqual(out["ui-clippy"], "false")
-        self.assertEqual(out["web_ui"], "false")
-
     def test_standalone_hashline_workspace_runs_hashline_only(self):
         # `hashline/` is a standalone workspace: editing it runs `hashline`'s
         # own fmt, clippy, and test steps without building or testing `may-agent`.
@@ -310,7 +286,6 @@ class ComputeTests(unittest.TestCase):
             report(owners={"hashline/src/lib.rs": None, "hashline/Cargo.toml": None})
         )
         self.assertEqual(out["rust"], "false")
-        self.assertEqual(out["sed"], "false")
         self.assertEqual(out["hashline"], "true")
         self.assertEqual(out["fmt"], "true")
         self.assertEqual(out["clippy"], "true")
@@ -331,7 +306,6 @@ class ComputeTests(unittest.TestCase):
             report(owners={"hashline/README.md": None, "hashline/.gitignore": None})
         )
         self.assertEqual(out["rust"], "false")
-        self.assertEqual(out["sed"], "false")
         self.assertEqual(out["hashline"], "false")
         self.assertEqual(out["fmt"], "false")
         self.assertEqual(out["clippy"], "false")
@@ -348,19 +322,7 @@ class ComputeTests(unittest.TestCase):
             )
         )
         self.assertEqual(out["rust"], "true")
-        self.assertEqual(out["sed"], "false")
         self.assertEqual(out["hashline"], "true")
-
-    def test_standalone_hashline_and_sed_together_skip_main_workspace(self):
-        out = compute(
-            report(owners={"hashline/src/bin/search.rs": None, "sed/src/main.rs": None})
-        )
-        self.assertEqual(out["rust"], "false")
-        self.assertEqual(out["sed"], "true")
-        self.assertEqual(out["hashline"], "true")
-        self.assertEqual(out["fmt"], "true")
-        self.assertEqual(out["e2e"], "false")
-        self.assertEqual(out["unit-test"], "false")
 
     def test_hashline_plus_main_workspace_crate_runs_both(self):
         out = compute(
@@ -371,7 +333,6 @@ class ComputeTests(unittest.TestCase):
         )
         self.assertEqual(out["rust"], "true")
         self.assertEqual(out["hashline"], "true")
-        self.assertEqual(out["sed"], "false")
         self.assertEqual(out["e2e"], "true")
         self.assertEqual(out["packages"], "may-tasks")
 
@@ -380,7 +341,6 @@ class ComputeTests(unittest.TestCase):
         # reach the runtime, so the e2e and container gates stay on and the
         # root package joins the build set for the `may` and e2e binaries.
         out = compute(report(affected=["may-tasks"], owners={"tasks/src/main.rs": "may-tasks"}))
-        self.assertEqual(out["sed"], "false")
         self.assertEqual(out["hashline"], "false")
         self.assertEqual(out["packages"], "may-tasks")
         self.assertEqual(out["package-args"], "-p may-tasks")
@@ -627,7 +587,6 @@ class MainTests(unittest.TestCase):
         outputs, _, _ = self.run_main(["--base", "", "--report-file", "/nonexistent"])
         self.assertEqual(outputs["packages"], "workspace")
         self.assertEqual(outputs["e2e"], "true")
-        self.assertEqual(outputs["sed"], "true")
         self.assertEqual(outputs["hashline"], "true")
 
     def test_missing_report_widens_to_workspace(self):
@@ -635,7 +594,6 @@ class MainTests(unittest.TestCase):
             ["--base", "abc123", "--report-file", "/nonexistent/report.json"]
         )
         self.assertEqual(outputs["packages"], "workspace")
-        self.assertEqual(outputs["sed"], "true")
         self.assertEqual(outputs["hashline"], "true")
         self.assertIn("fell back", stderr)
 
@@ -657,7 +615,6 @@ class MainTests(unittest.TestCase):
         with mock.patch.object(affected, "workspace_facts", return_value=(ROOT, UI, {})):
             outputs, _, _ = self.run_main(["--base", "abc123", "--report-file", path])
         self.assertEqual(outputs["packages"], "may-tasks")
-        self.assertEqual(outputs["sed"], "false")
         self.assertEqual(outputs["hashline"], "false")
         self.assertEqual(outputs["cargo-flags"], "-p may-agent -p may-tasks --all-targets")
 
@@ -667,7 +624,6 @@ class MainTests(unittest.TestCase):
         with mock.patch.object(affected, "workspace_facts", return_value=(ROOT, UI, {})):
             outputs, _, _ = self.run_main(["--base", "abc123", "--report-file", path])
         self.assertEqual(outputs["rust"], "false")
-        self.assertEqual(outputs["sed"], "false")
         self.assertEqual(outputs["hashline"], "true")
         self.assertEqual(outputs["fmt"], "true")
         self.assertEqual(outputs["e2e"], "false")

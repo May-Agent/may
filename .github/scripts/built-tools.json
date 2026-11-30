@@ -13,17 +13,6 @@
       ]
     },
     {
-      "tool": "aither-sed",
-      "package": "may-sed",
-      "manifest": "sed/Cargo.toml",
-      "bin": "aither-sed",
-      "targets": [
-        "aarch64-apple-darwin",
-        "x86_64-unknown-linux-musl",
-        "aarch64-unknown-linux-musl"
-      ]
-    },
-    {
       "tool": "search",
       "package": "may-hashline",
       "manifest": "hashline/Cargo.toml",

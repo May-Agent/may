@@ -391,7 +391,7 @@ async fn build_exec_shell(
                         container_id,
                         &tool_distribution,
                         &tools_dir,
-                        may_config.experimental.hashline,
+                        may_config.experimental.edit_mode,
                     )
                     .await
                 }
@@ -399,7 +399,7 @@ async fn build_exec_shell(
                     may_agent::tools::ToolEnvironments::prepare_host(
                         &tool_distribution,
                         &tools_dir,
-                        may_config.experimental.hashline,
+                        may_config.experimental.edit_mode,
                     )
                     .await
                 }
@@ -472,6 +472,7 @@ async fn build_exec_shell(
             read_epochs: may_agent::command_policy::FileReadEpochs::default(),
             checkout_reads: None,
             write_lease: None,
+            edit_mode: may_config.experimental.edit_mode,
             edit_bypass_notices: None,
         },
         slot: ShellSlot::new(),

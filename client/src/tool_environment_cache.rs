@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use aither_sandbox::HostRoute;
 use tokio::sync::{mpsc, oneshot};
 
+use may_protocol::edit_mode::EditMode;
 use may_protocol::session_summary::SessionId;
 use may_tool_dist::ToolEnvironments;
 
@@ -114,7 +115,7 @@ impl Drop for PreparationLease {
 
 /// Handle to the prepared tool environment cache.
 ///
-/// Local host environments are shared across sessions with the same `hashline`
+/// Local host environments are shared across sessions with the same `edit_mode`
 /// setting; container environments are scoped to their owning session. Clones
 /// share one cache, and the owning actor stops once every handle and lease is
 /// dropped.
@@ -135,7 +136,7 @@ impl ToolEnvironmentCache {
         Self { requests }
     }
 
-    /// The cached environment when it was prepared for `(key, hashline)`,
+    /// The cached environment when it was prepared for `(key, edit_mode)`,
     /// otherwise a lease to prepare it.
     ///
     /// Waits while another requester prepares the same slot.
@@ -146,12 +147,12 @@ impl ToolEnvironmentCache {
         &self,
         session: &SessionId,
         key: HomeBackend,
-        hashline: bool,
+        edit_mode: EditMode,
     ) -> Result<Acquired, ToolEnvironmentCacheError> {
         let (reply, response) = oneshot::channel();
         self.send(Request::Acquire(Waiter {
             session: session.clone(),
-            slot_key: SlotKey::of(session, key, hashline),
+            slot_key: SlotKey::of(session, key, edit_mode),
             reply,
         }));
         response.await.map_err(|oneshot::error::RecvError { .. }| {
@@ -180,20 +181,20 @@ impl ToolEnvironmentCache {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SlotKey {
     Local {
-        hashline: bool,
+        edit_mode: EditMode,
     },
     Container {
         session: SessionId,
         container_id: String,
         route: HostRoute,
-        hashline: bool,
+        edit_mode: EditMode,
     },
 }
 
 impl SlotKey {
-    fn of(session: &SessionId, backend: HomeBackend, hashline: bool) -> Self {
+    fn of(session: &SessionId, backend: HomeBackend, edit_mode: EditMode) -> Self {
         match backend {
-            HomeBackend::Local => Self::Local { hashline },
+            HomeBackend::Local => Self::Local { edit_mode },
             HomeBackend::Container {
                 container_id,
                 route,
@@ -201,7 +202,7 @@ impl SlotKey {
                 session: session.clone(),
                 container_id,
                 route,
-                hashline,
+                edit_mode,
             },
         }
     }
@@ -429,18 +430,18 @@ mod tests {
         session: &SessionId,
         key: HomeBackend,
     ) -> Acquired {
-        acquire_with_hashline(cache, session, key, false).await
+        acquire_with_mode(cache, session, key, EditMode::Patch).await
     }
 
-    async fn acquire_with_hashline(
+    async fn acquire_with_mode(
         cache: &ToolEnvironmentCache,
         session: &SessionId,
         key: HomeBackend,
-        hashline: bool,
+        edit_mode: EditMode,
     ) -> Acquired {
         tokio::time::timeout(
             Duration::from_secs(5),
-            cache.acquire(session, key, hashline),
+            cache.acquire(session, key, edit_mode),
         )
         .await
         .expect("acquire should answer")
@@ -452,16 +453,16 @@ mod tests {
         session: &SessionId,
         key: HomeBackend,
     ) -> PreparationLease {
-        lease_with_hashline(cache, session, key, false).await
+        lease_with_mode(cache, session, key, EditMode::Patch).await
     }
 
-    async fn lease_with_hashline(
+    async fn lease_with_mode(
         cache: &ToolEnvironmentCache,
         session: &SessionId,
         key: HomeBackend,
-        hashline: bool,
+        edit_mode: EditMode,
     ) -> PreparationLease {
-        match acquire_with_hashline(cache, session, key, hashline).await {
+        match acquire_with_mode(cache, session, key, edit_mode).await {
             Acquired::Prepare(lease) => lease,
             Acquired::Ready(_) => panic!("expected a preparation lease"),
         }
@@ -472,16 +473,16 @@ mod tests {
         session: &SessionId,
         key: HomeBackend,
     ) -> ToolEnvironments {
-        ready_with_hashline(cache, session, key, false).await
+        ready_with_mode(cache, session, key, EditMode::Patch).await
     }
 
-    async fn ready_with_hashline(
+    async fn ready_with_mode(
         cache: &ToolEnvironmentCache,
         session: &SessionId,
         key: HomeBackend,
-        hashline: bool,
+        edit_mode: EditMode,
     ) -> ToolEnvironments {
-        match acquire_with_hashline(cache, session, key, hashline).await {
+        match acquire_with_mode(cache, session, key, edit_mode).await {
             Acquired::Ready(registry) => *registry,
             Acquired::Prepare(_) => panic!("expected the cached registry"),
         }
@@ -611,20 +612,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_environment_is_shared_across_sessions_and_hashline_isolated() {
+    async fn local_environment_is_shared_across_sessions_and_edit_mode_isolated() {
         let cache = ToolEnvironmentCache::spawn();
         let one = SessionId::from_string("one");
         let two = SessionId::from_string("two");
 
-        lease_with_hashline(&cache, &one, HomeBackend::Local, false)
+        lease_with_mode(&cache, &one, HomeBackend::Local, EditMode::Patch)
             .await
             .complete(registry());
-        ready_with_hashline(&cache, &two, HomeBackend::Local, false).await;
+        ready_with_mode(&cache, &two, HomeBackend::Local, EditMode::Patch).await;
 
-        lease_with_hashline(&cache, &two, HomeBackend::Local, true)
+        lease_with_mode(&cache, &two, HomeBackend::Local, EditMode::Hashline)
             .await
             .complete(registry());
-        ready_with_hashline(&cache, &one, HomeBackend::Local, true).await;
+        ready_with_mode(&cache, &one, HomeBackend::Local, EditMode::Hashline).await;
+
+        lease_with_mode(&cache, &one, HomeBackend::Local, EditMode::Hybrid)
+            .await
+            .complete(registry());
+        ready_with_mode(&cache, &two, HomeBackend::Local, EditMode::Hybrid).await;
     }
 
     #[tokio::test]
@@ -668,7 +674,7 @@ mod tests {
             let cache = cache.clone();
             let session = session.clone();
             let key = key.clone();
-            async move { cache.acquire(&session, key, false).await }
+            async move { cache.acquire(&session, key, EditMode::Patch).await }
         });
         let mut waiter = waiter;
         assert_pending(&mut waiter).await;

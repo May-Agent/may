@@ -9,9 +9,9 @@ done
 {% endif %}scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
 set --
-{% for tool in tools %}heel run --network deny --working-dir "$scratch" --executable "$directory/bin" -- "$directory/bin/{{ tool.command }}" --version >"$scratch/{{ loop.index0 }}" &
+{% for tool in tools %}heel run --process-isolation subreaper --network deny --working-dir "$scratch" --executable "$directory/bin" -- "$directory/bin/{{ tool.command }}" --version >"$scratch/{{ loop.index0 }}" &
 set -- "$@" "$!"
-{% endfor %}{% if python.is_some() %}heel run --network deny --working-dir "$scratch" --executable "$directory/bin" -- "$directory/bin/python3" --version >"$scratch/python" &
+{% endfor %}{% if python.is_some() %}heel run --process-isolation subreaper --network deny --working-dir "$scratch" --executable "$directory/bin" -- "$directory/bin/python3" --version >"$scratch/python" &
 set -- "$@" "$!"
 {% endif %}for child in "$@"; do wait "$child"; done
 {% for tool in tools %}printf '%s\0' "$(cat "$scratch/{{ loop.index0 }}")"

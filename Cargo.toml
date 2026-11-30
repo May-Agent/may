@@ -17,8 +17,8 @@ dist = true
 
 [workspace]
 members = [".", "agent-core", "daemon", "tasks", "patch", "container-image", "protocol", "tool-dist", "config", "command-policy", "media", "harness", "db", "providers", "client", "tui", "repo-search", "git-forge"]
-# `cargo build` also builds the `tasks` and `apply_patch` binaries (`may-sed`
-# lives in its own `sed/` workspace so main-workspace edits never compile it).
+# `cargo build` also builds the `tasks` and `apply_patch` binaries (`may-hashline`
+# lives in its own `hashline/` workspace so main-workspace edits never compile it).
 default-members = [".", "agent-core", "daemon", "tasks", "patch", "container-image", "protocol", "tool-dist", "config", "command-policy", "media", "harness", "db", "providers", "client", "tui", "repo-search", "git-forge"]
 
 [features]
@@ -188,7 +188,7 @@ opt-level = 3
 opt-level = 3
 
 # Only used by `cargo build --profile artifact`, which builds the prebuilt
-# `apply_patch` and `aither-sed` executables (`.github/scripts/build-artifact.sh`);
+# `apply_patch` executables (`.github/scripts/build-artifact.sh`);
 # panic stays `unwind` here so the profile works with the default build-std
 # crates, and the script passes the panic strategy through the build.
 [profile.artifact]
