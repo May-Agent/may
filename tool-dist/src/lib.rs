@@ -56,7 +56,7 @@ const MAY_ARTIFACTS_SHA256: &str =
 /// SHA-256 of `host-programs.json`, so an accidental edit fails a test.
 #[cfg(test)]
 const HOST_PROGRAMS_SHA256: &str =
-    "e1b7dda3c25f2343fe97da0e21faca456e16fa21a6765f039e477021c26f9745";
+    "a9b1dc33756afea47987dbd4827f75d4baa0350525cbb3efb0775378997f13c8";
 
 /// Loads the distribution: May's embedded, hash-pinned tools, assembled from
 /// `third-party-tools.json`, `tool-artifacts.json` (`bash` and `apply_patch`)

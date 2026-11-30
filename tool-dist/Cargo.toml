@@ -21,7 +21,7 @@ may-container-image = { path = "../container-image" }
 # Shared wire types such as EditMode.
 may-protocol = { path = "../protocol" }
 # The sandbox the distribution's `heel` binary is verified against.
-heel = { version = "0.10.5", default-features = false }
+heel = { version = "0.10.6", default-features = false }
 aither-sandbox = { version = "0.31.0", default-features = false }
 async-channel = { version = "2", default-features = false, features = ["std"] }
 async-fs = { version = "2.1", default-features = false }

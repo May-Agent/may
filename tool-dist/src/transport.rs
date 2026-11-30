@@ -435,8 +435,7 @@ mod tests {
 
     /// The `heel run` wrapper the verify script puts around each version probe.
     /// Host runs drop it: the staged binaries are the host's own scripts.
-    const HEEL_RUN_PREFIX: &str =
-        "heel run --network deny --working-dir \"$scratch\" --executable \"$directory/bin\" -- ";
+    const HEEL_RUN_PREFIX: &str = "heel run --process-isolation subreaper --network deny --working-dir \"$scratch\" --executable \"$directory/bin\" -- ";
 
     /// Runs the verify script on the host as a container would inside the
     /// image: the image's `/opt/aither/tools` root is replaced by a directory
