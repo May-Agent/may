@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 //! The `edit` executable: reads a stateless per-line hashline patch on standard
-//! input and applies it to files relative to the current directory.
+//! input and applies it to relative or absolute file paths.
 //!
 //! It is an ordinary sandbox-executed binary — parsing, per-line hash
 //! verification, block resolution, and writes all happen in this process under
@@ -9,7 +9,7 @@
 use std::io::{self, Read};
 use std::process::ExitCode;
 
-use may_hashline::{AstResolver, FileOutcome, apply_patch, format_hunk_echo, report_header};
+use may_hashline::{AstResolver, apply_patch};
 
 const VERSION: &str = concat!("edit ", env!("CARGO_PKG_VERSION"));
 const HELP: &str = include_str!("../../templates/edit_help.txt");
@@ -57,25 +57,7 @@ fn run() -> ExitCode {
     match apply_patch(&base, &patch, &AstResolver) {
         Ok(report) => {
             for section in &report.sections {
-                println!("{}", report_header(section));
-                match &section.outcome {
-                    FileOutcome::Removed => {}
-                    FileOutcome::Unchanged => println!("(unchanged)"),
-                    FileOutcome::Modified | FileOutcome::Moved { .. } => {
-                        let path = match &section.outcome {
-                            FileOutcome::Moved { dest } => dest.as_path(),
-                            _ => section.path.as_path(),
-                        };
-                        if let Ok(text) = std::fs::read_to_string(path) {
-                            if text.is_empty() {
-                                println!("(empty file)");
-                            } else {
-                                let echo = format_hunk_echo(&text, &section.hunks);
-                                print!("{echo}");
-                            }
-                        }
-                    }
-                }
+                println!("{}", section.summary());
             }
             ExitCode::SUCCESS
         }

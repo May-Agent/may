@@ -21,9 +21,7 @@ mod sg;
 
 use std::path::Path;
 
-pub use apply::{
-    ApplyReport, FileOutcome, SectionReport, apply_patch, format_hunk_echo, report_header,
-};
+pub use apply::{ApplyReport, FileOutcome, SectionReport, apply_patch};
 pub use block::{AstResolver, BlockResolver};
 pub use error::Error;
 pub use parse::{AnchorRange, LineAnchor, Op, PasteTarget, Range, Section, parse};
@@ -288,12 +286,75 @@ mod tests {
         .unwrap();
         assert_eq!(read(&dir, "sub/b.txt"), "one\nTWO\n");
         assert!(!dir.path().join("a.txt").exists());
-        assert_eq!(report_header(&report.sections[0]), "[sub/b.txt]");
+        assert_eq!(
+            report.sections[0].summary(),
+            "Moved a.txt -> sub/b.txt (+1/-1, line 2)"
+        );
 
         write(&dir, "c.txt", "gone\n");
         let rem_report = apply(&dir, "[c.txt]\nREM\n").unwrap();
         assert!(!dir.path().join("c.txt").exists());
-        assert_eq!(report_header(&rem_report.sections[0]), "[c.txt] (removed)");
+        assert_eq!(rem_report.sections[0].summary(), "Removed c.txt");
+    }
+
+    #[test]
+    fn absolute_paths_succeed_and_parent_traversal_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        write(&other, "sub/target.rs", "let a = 1;\nlet b = 2;\n");
+        let abs_target = other.path().join("sub/target.rs");
+        let abs_dest = other.path().join("moved/target.rs");
+
+        // Absolute section header resolves directly even when `base` is another dir.
+        let report = apply(
+            &dir,
+            &format!(
+                "[{}]\nPUT {}:\n+let b = 42;\n",
+                abs_target.display(),
+                anchor(2, "let b = 2;")
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&abs_target).unwrap(),
+            "let a = 1;\nlet b = 42;\n"
+        );
+        assert_eq!(
+            report.sections[0].summary(),
+            format!("Updated {} (+1/-1, line 2)", abs_target.display())
+        );
+
+        // Absolute `MV` destination also works seamlessly.
+        let mv_report = apply(
+            &dir,
+            &format!("[{}]\nMV {}\n", abs_target.display(), abs_dest.display()),
+        )
+        .unwrap();
+        assert!(!abs_target.exists());
+        assert_eq!(
+            std::fs::read_to_string(&abs_dest).unwrap(),
+            "let a = 1;\nlet b = 42;\n"
+        );
+        assert_eq!(
+            mv_report.sections[0].summary(),
+            format!("Moved {} -> {}", abs_target.display(), abs_dest.display())
+        );
+
+        // `..` parent traversal segments remain refused for relative, absolute, and `MV` paths.
+        for bad_header in [
+            "[../escape.rs]",
+            "[sub/../escape.rs]",
+            "[/app/../escape.rs]",
+        ] {
+            let err = parse(&format!("{bad_header}\nPUT <1:\n+x\n")).unwrap_err();
+            assert!(err.to_string().contains(".."), "err: {err}");
+        }
+        write(&dir, "stay.txt", "keep\n");
+        for bad_dest in ["../escape.txt", "sub/../escape.txt", "/tmp/../escape.txt"] {
+            let err = apply(&dir, &format!("[stay.txt]\nMV {bad_dest}\n")).unwrap_err();
+            assert!(err.to_string().contains(".."), "err: {err}");
+        }
+        assert_eq!(read(&dir, "stay.txt"), "keep\n");
     }
 
     #[test]
@@ -332,22 +393,28 @@ mod tests {
         for i in 1..=30 {
             lines.push(format!("unique_line_{i}"));
         }
-        // Duplicate a distinct line twice (at 20 and 28) and four blank lines (22..=25).
-        lines[19] = "dup_two_times".to_string();
-        lines[27] = "dup_two_times".to_string();
+        // Duplicate a distinct line twice (at 10 and 28 — both >5 lines from 19),
+        // two nearby duplicates (at 24 and 27 — both within ±5 of 26),
+        // and four blank lines (20..=23).
+        lines[9] = "dup_global_two".to_string();
+        lines[27] = "dup_global_two".to_string();
+        lines[23] = "dup_nearby_two".to_string();
+        lines[26] = "dup_nearby_two".to_string();
+        lines[19] = String::new();
+        lines[20] = String::new();
         lines[21] = String::new();
         lines[22] = String::new();
-        lines[23] = String::new();
-        lines[24] = String::new();
         let b_text = format!("{}\n", lines.join("\n"));
         write(&dir, "b.txt", &b_text);
 
-        // 1. Unique move hint: `unique_line_15` is at line 15, addressed wrongly at line 5.
-        // 2. Multi-match hint (2 matches at 20 and 28): addressed wrongly at line 26 -> closest is 28, then 20.
-        // 3. >3 matches (blank lines at 22..=25): addressed wrongly at line 1 -> NO hint!
-        // 4. Out-of-bounds line 99 -> reports total lines.
+        // 1. Unique distant move (>5 lines): `unique_line_15` is at line 15, addressed at line 5.
+        // 2. Global multi-match (outside ±5): `dup_global_two` at 10 and 28, addressed at line 18 -> 10 (dist 8), 28 (dist 10).
+        // 3. Ambiguous nearby multi-match (inside ±5): `dup_nearby_two` at 24 and 27, addressed at line 26 -> 27, 24.
+        // 4. >3 matches (blank lines at 20..=23): addressed at line 1 -> NO hint!
+        // 5. Out-of-bounds line 99 -> reports total lines.
         let h_moved = line_hash_str("unique_line_15");
-        let h_dup = line_hash_str("dup_two_times");
+        let h_dup_global = line_hash_str("dup_global_two");
+        let h_dup_nearby = line_hash_str("dup_nearby_two");
         let h_blank = line_hash_str("");
         let h_oob = wrong_hash("anything");
 
@@ -355,7 +422,8 @@ mod tests {
             "[a.txt]\n\
              PUT {}:\n+CHANGED_A\n\
              [b.txt]\n\
-             PUT 5#{h_moved}.=26#{h_dup}:\n+x\n\
+             PUT 5#{h_moved}.=18#{h_dup_global}:\n+x\n\
+             PUT 26#{h_dup_nearby}:\n+w\n\
              PUT 1#{h_blank}:\n+y\n\
              PUT 99#{h_oob}:\n+z\n",
             anchor(1, "ok_a"),
@@ -368,17 +436,24 @@ mod tests {
         assert_eq!(read(&dir, "a.txt"), "ok_a\n");
         assert_eq!(read(&dir, "b.txt"), b_text);
 
-        // Check all 4 mismatches reported together.
+        // Check all 5 mismatches reported together with exact N#HH anchors.
         assert!(
             msg.contains(&format!(
-                "expected 5#{h_moved}, found 5#{} (hint: #{h_moved} is at line 15)",
+                "expected 5#{h_moved}, found 5#{} (hint: moved to 15#{h_moved})",
                 line_hash_str("unique_line_5")
             )),
             "msg:\n{msg}"
         );
         assert!(
             msg.contains(&format!(
-                "expected 26#{h_dup}, found 26#{} (hint: #{h_dup} matches lines 28, 20)",
+                "expected 18#{h_dup_global}, found 18#{} (hint: #{h_dup_global} matches 10#{h_dup_global}, 28#{h_dup_global})",
+                line_hash_str("unique_line_18")
+            )),
+            "msg:\n{msg}"
+        );
+        assert!(
+            msg.contains(&format!(
+                "expected 26#{h_dup_nearby}, found 26#{} (hint: #{h_dup_nearby} matches nearby 27#{h_dup_nearby}, 24#{h_dup_nearby})",
                 line_hash_str("unique_line_26")
             )),
             "msg:\n{msg}"
@@ -399,7 +474,7 @@ mod tests {
             "msg:\n{msg}"
         );
 
-        // Context displays [b.txt] + live ±3 around mismatched lines and ±2 around hinted moved lines.
+        // Context displays [b.txt] + live ±3 around mismatched lines and hinted lines.
         assert!(msg.contains("[b.txt]\n"), "msg:\n{msg}");
         assert!(
             msg.contains(&hashed_line(15, "unique_line_15")),
@@ -410,8 +485,41 @@ mod tests {
             "±2 around hinted line 15 must appear:\n{msg}"
         );
         assert!(
-            msg.contains(&hashed_line(28, "dup_two_times")),
-            "closest multi-match line 28 must appear:\n{msg}"
+            msg.contains(&hashed_line(27, "dup_nearby_two"))
+                && msg.contains(&hashed_line(24, "dup_nearby_two")),
+            "both ambiguous nearby matches must appear in context:\n{msg}"
+        );
+    }
+
+    #[test]
+    fn nearby_shift_hint_pinpoints_unique_match_in_large_file_with_global_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines: Vec<String> = (1..=400).map(|i| format!("row_{i}")).collect();
+        // Repeat the same content 6 times across the file (>3 global cutoff),
+        // with only ONE copy within ±5 of line 300 (shifted +3 to line 303).
+        let target = "    return compute_value(ctx);";
+        for idx in [20, 80, 140, 200, 303, 380] {
+            lines[idx - 1] = target.to_string();
+        }
+        write(&dir, "big.rs", &format!("{}\n", lines.join("\n")));
+
+        let target_hash = line_hash_str(target);
+        let err = apply(
+            &dir,
+            &format!("[big.rs]\nPUT 300#{target_hash}:\n+    return 0;\n"),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!(
+                "expected 300#{target_hash}, found 300#{} (hint: shifted to 303#{target_hash})",
+                line_hash_str("row_300")
+            )),
+            "expected unique ±5 shift hint even with 6 global copies:\n{msg}"
+        );
+        assert!(
+            msg.contains(&hashed_line(303, target)),
+            "shifted line 303 must be shown in live context:\n{msg}"
         );
     }
 

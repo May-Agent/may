@@ -10,21 +10,21 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::block::BlockResolver;
 use crate::error::Error;
 use crate::parse::{self, LineAnchor, Op, PasteTarget, Range, Section};
 use crate::{format_hash, hashed_line, line_hash, section_header, split_display_lines};
 
-/// Surrounding hashed context lines echoed around each edited hunk.
-const ECHO_CONTEXT: usize = 2;
-/// Maximum lines echoed in full for a single merged hunk window before eliding.
-const ECHO_LIMIT: usize = 40;
-/// Head lines shown when a single merged hunk window exceeds [`ECHO_LIMIT`].
-const ECHO_HEAD: usize = 25;
-/// Tail lines shown when a single merged hunk window exceeds [`ECHO_LIMIT`].
-const ECHO_TAIL: usize = 10;
+/// Tight window (`±` lines) scanned first for a shifted anchor before falling
+/// back to a whole-file scan. Even in large files where a 2-character hash
+/// recurs globally, a unique match within `±5` lines pinpoints an edit-induced
+/// line shift cleanly.
+const NEARBY_SHIFT_WINDOW: usize = 5;
+/// Maximum individual hunk ranges listed inline in a receipt before collapsing
+/// to the overall span.
+const MAX_SUMMARY_HUNKS: usize = 8;
 /// Surrounding live context lines shown around each mismatched anchor.
 const MISMATCH_CONTEXT: usize = 3;
 /// Surrounding live context lines shown around each hinted moved line.
@@ -42,7 +42,7 @@ pub struct ApplyReport {
 /// What one section's file became.
 #[derive(Debug)]
 pub struct SectionReport {
-    /// The section's path relative to the base directory.
+    /// The section's path (relative to the base directory, or absolute).
     pub path: PathBuf,
     /// What happened to the file.
     pub outcome: FileOutcome,
@@ -52,6 +52,10 @@ pub struct SectionReport {
     /// Individual 1-indexed inclusive new-numbering ranges for each distinct
     /// edited hunk.
     pub hunks: Vec<Range>,
+    /// Number of lines added or replaced in the new file.
+    pub lines_added: usize,
+    /// Number of lines removed or replaced from the old file.
+    pub lines_removed: usize,
     /// Net line-count change (`new_lines.len() as isize - old_lines.len() as isize`).
     pub line_delta: isize,
 }
@@ -67,7 +71,7 @@ pub enum FileOutcome {
     Removed,
     /// `MV` moved the file; edits landed on the source first.
     Moved {
-        /// The destination path relative to the base directory.
+        /// The destination path (relative to the base directory, or absolute).
         dest: PathBuf,
     },
 }
@@ -256,25 +260,30 @@ impl FileState {
     }
 
     /// Computes individual 1-indexed inclusive new-numbering ranges for each
-    /// distinct edited hunk directly from the compiled edit map.
-    fn changed_hunks(&self, new_text: &str) -> Vec<Range> {
+    /// distinct edited hunk along with `(lines_added, lines_removed)` counts
+    /// directly from the compiled edit map.
+    fn changed_hunks(&self, new_text: &str) -> (Vec<Range>, usize, usize) {
         if new_text == self.text {
-            return Vec::new();
+            return (Vec::new(), 0, 0);
         }
         let new_lines = split_display_lines(new_text);
         let total_new = new_lines.len();
         if total_new == 0 {
-            return Vec::new();
+            return (Vec::new(), 0, self.lines.len());
         }
         let old_lines = &self.lines;
         let old_len = old_lines.len();
         let mut hunks = Vec::new();
+        let mut lines_added = 0usize;
+        let mut lines_removed = 0usize;
         let mut in_change = false;
         let mut old_start = 0usize;
         let mut new_start = 0usize;
         let mut emitted_new = 0usize;
 
         let flush = |hunks: &mut Vec<Range>,
+                     lines_added: &mut usize,
+                     lines_removed: &mut usize,
                      old_start: usize,
                      old_end: usize,
                      new_start: usize,
@@ -294,6 +303,8 @@ impl FileState {
             if os == oe && ns == ne {
                 return;
             }
+            *lines_removed += oe - os;
+            *lines_added += ne - ns;
             if ns < ne {
                 hunks.push(Range {
                     start: ns + 1,
@@ -324,7 +335,15 @@ impl FileState {
                 }
             } else {
                 if in_change {
-                    flush(&mut hunks, old_start, index, new_start, emitted_new);
+                    flush(
+                        &mut hunks,
+                        &mut lines_added,
+                        &mut lines_removed,
+                        old_start,
+                        index,
+                        new_start,
+                        emitted_new,
+                    );
                     in_change = false;
                 }
                 emitted_new += 1;
@@ -341,9 +360,17 @@ impl FileState {
             emitted_new += inserted.len();
         }
         if in_change {
-            flush(&mut hunks, old_start, old_len, new_start, emitted_new);
+            flush(
+                &mut hunks,
+                &mut lines_added,
+                &mut lines_removed,
+                old_start,
+                old_len,
+                new_start,
+                emitted_new,
+            );
         }
-        hunks
+        (hunks, lines_added, lines_removed)
     }
 }
 
@@ -365,9 +392,9 @@ fn delete_anchor(new_index: usize, total_new: usize) -> Range {
 
 /// Parses `patch` and applies it atomically to files under `base`.
 ///
-/// Relative section paths resolve against `base`; absolute paths and `..`
-/// segments are refused by the parser. Every `LineAnchor` across every section
-/// is validated against live disk contents before any write lands.
+/// Relative section paths resolve against `base`, while absolute paths resolve
+/// directly; `..` segments are refused by the parser. Every `LineAnchor` across
+/// every section is validated against live disk contents before any write lands.
 ///
 /// # Errors
 /// Returns [`Error`] when the patch does not parse, a file is missing or
@@ -523,30 +550,65 @@ fn validate_file_anchors(
             )
         };
 
-        // Scan all live lines for moved-line hints.
-        let mut matches: Vec<usize> = live_hashes
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &h)| (h == anchor.hash).then_some(idx + 1))
-            .collect();
-        let hinted_line = match matches.len() {
+        // 1. Check a tight ±5 window first for a nearby line shift so large
+        // files (where a 2-char hash recurs globally) still get a crisp hint.
+        let nearby_lo = anchor.line.saturating_sub(NEARBY_SHIFT_WINDOW).max(1);
+        let nearby_hi = anchor.line.saturating_add(NEARBY_SHIFT_WINDOW).min(total);
+        let mut nearby_matches: Vec<usize> = if total > 0 && nearby_lo <= nearby_hi {
+            (nearby_lo..=nearby_hi)
+                .filter(|&line_no| {
+                    line_no != anchor.line && live_hashes[line_no - 1] == anchor.hash
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut hinted_lines: Vec<usize> = Vec::new();
+        match nearby_matches.len() {
             1 => {
-                let moved_line = matches[0];
-                let _ = write!(line_msg, " (hint: #{expected_hh} is at line {moved_line})");
-                Some(moved_line)
+                let moved_line = nearby_matches[0];
+                let _ = write!(line_msg, " (hint: shifted to {moved_line}#{expected_hh})");
+                hinted_lines.push(moved_line);
             }
             2..=3 => {
-                matches.sort_unstable_by_key(|&m| (m.abs_diff(anchor.line), m));
-                let list = matches
+                nearby_matches.sort_unstable_by_key(|&m| (m.abs_diff(anchor.line), m));
+                let list = nearby_matches
                     .iter()
-                    .map(usize::to_string)
+                    .map(|m| format!("{m}#{expected_hh}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let _ = write!(line_msg, " (hint: #{expected_hh} matches lines {list})");
-                Some(matches[0])
+                let _ = write!(line_msg, " (hint: #{expected_hh} matches nearby {list})");
+                hinted_lines.extend(nearby_matches);
             }
-            _ => None,
-        };
+            n if n > 3 => {}
+            _ => {
+                // 2. No nearby match: fall back to a whole-file scan.
+                let mut matches: Vec<usize> = live_hashes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, &h)| (h == anchor.hash).then_some(idx + 1))
+                    .collect();
+                match matches.len() {
+                    1 => {
+                        let moved_line = matches[0];
+                        let _ = write!(line_msg, " (hint: moved to {moved_line}#{expected_hh})");
+                        hinted_lines.push(moved_line);
+                    }
+                    2..=3 => {
+                        matches.sort_unstable_by_key(|&m| (m.abs_diff(anchor.line), m));
+                        let list = matches
+                            .iter()
+                            .map(|m| format!("{m}#{expected_hh}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let _ = write!(line_msg, " (hint: #{expected_hh} matches {list})");
+                        hinted_lines.push(matches[0]);
+                    }
+                    _ => {}
+                }
+            }
+        }
         details.push(line_msg);
 
         if total > 0 {
@@ -554,10 +616,14 @@ fn validate_file_anchors(
             let lo = center.saturating_sub(MISMATCH_CONTEXT).max(1);
             let hi = center.saturating_add(MISMATCH_CONTEXT).min(total);
             context_lines.extend(lo..=hi);
-            if let Some(moved) = hinted_line {
-                let lo = moved.saturating_sub(MOVED_HINT_CONTEXT).max(1);
-                let hi = moved.saturating_add(MOVED_HINT_CONTEXT).min(total);
-                context_lines.extend(lo..=hi);
+            for (idx, moved) in hinted_lines.into_iter().enumerate() {
+                if idx == 0 {
+                    let lo = moved.saturating_sub(MOVED_HINT_CONTEXT).max(1);
+                    let hi = moved.saturating_add(MOVED_HINT_CONTEXT).min(total);
+                    context_lines.extend(lo..=hi);
+                } else {
+                    context_lines.insert(moved);
+                }
             }
         }
     }
@@ -720,10 +786,15 @@ fn compile_op(
                     detail: "only one `MV` per section".to_string(),
                 });
             }
-            if Path::new(dest).is_absolute() || dest.split('/').any(|s| s == "..") {
+            if dest.is_empty()
+                || Path::new(dest)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
                 return Err(Error::Anchoring {
                     path: PathBuf::from(path),
-                    detail: "`MV` destinations are relative, without `..` segments".to_string(),
+                    detail: "`MV` destinations must be non-empty and cannot contain `..` segments"
+                        .to_string(),
                 });
             }
             state.edits.move_to = Some(dest.clone());
@@ -763,6 +834,8 @@ fn write_section(base: &Path, path: &str, state: &FileState) -> Result<SectionRe
             outcome: FileOutcome::Removed,
             changed: None,
             hunks: Vec::new(),
+            lines_added: 0,
+            lines_removed: state.lines.len(),
             line_delta: -(state.lines.len() as isize),
         });
     }
@@ -781,7 +854,7 @@ fn write_section(base: &Path, path: &str, state: &FileState) -> Result<SectionRe
         })?;
     }
 
-    let hunks = state.changed_hunks(&new_text);
+    let (hunks, lines_added, lines_removed) = state.changed_hunks(&new_text);
     let changed = (!hunks.is_empty()).then(|| Range {
         start: hunks[0].start,
         end: hunks[hunks.len() - 1].end,
@@ -803,6 +876,8 @@ fn write_section(base: &Path, path: &str, state: &FileState) -> Result<SectionRe
         outcome,
         changed,
         hunks,
+        lines_added,
+        lines_removed,
         line_delta,
     })
 }
@@ -850,85 +925,65 @@ fn write_atomic(
     Ok(())
 }
 
-/// Formats per-hunk `±2` hashed context windows (`N#HH|content`) for `hunks`,
-/// merging overlapping/adjacent windows, separating disjoint windows with `--`,
-/// and eliding any single window > 40 lines with head(25) + `... (N lines omitted)`
-/// + tail(10) without hiding subsequent hunks.
-#[must_use]
-pub fn format_hunk_echo(text: &str, hunks: &[Range]) -> String {
-    let lines = split_display_lines(text);
-    if lines.is_empty() || hunks.is_empty() {
-        return String::new();
-    }
-    let total = lines.len();
-    let mut windows: Vec<(usize, usize)> = hunks
-        .iter()
-        .filter_map(|range| {
-            let start = range.start.saturating_sub(ECHO_CONTEXT).max(1).min(total);
-            let end = range.end.saturating_add(ECHO_CONTEXT).min(total);
-            (start <= end).then_some((start, end))
-        })
-        .collect();
-    if windows.is_empty() {
-        return String::new();
-    }
-    windows.sort_unstable_by_key(|&(start, _)| start);
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(windows.len());
-    for (start, end) in windows {
-        match merged.last_mut() {
-            Some((_, prev_end)) if start <= *prev_end + 1 => {
-                *prev_end = (*prev_end).max(end);
+/// Formats affected 1-indexed line ranges concisely for a receipt.
+fn format_hunk_ranges(hunks: &[Range]) -> Option<String> {
+    match hunks {
+        [] => None,
+        [only] if only.start == only.end => Some(format!("line {}", only.start)),
+        [only] => Some(format!("lines {}..{}", only.start, only.end)),
+        many if many.len() <= MAX_SUMMARY_HUNKS => {
+            let mut out = String::from("lines ");
+            for (idx, range) in many.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                if range.start == range.end {
+                    let _ = write!(out, "{}", range.start);
+                } else {
+                    let _ = write!(out, "{}..{}", range.start, range.end);
+                }
             }
-            _ => merged.push((start, end)),
+            Some(out)
+        }
+        many => {
+            let first = many[0].start;
+            let last = many[many.len() - 1].end;
+            Some(format!("lines {first}..{last} ({} hunks)", many.len()))
         }
     }
-
-    let mut out = String::new();
-    for (win_idx, (start, end)) in merged.into_iter().enumerate() {
-        if win_idx > 0 {
-            let _ = writeln!(out, "--");
-        }
-        let count = end - start + 1;
-        if count <= ECHO_LIMIT {
-            for line_no in start..=end {
-                let _ = writeln!(out, "{}", hashed_line(line_no, lines[line_no - 1]));
-            }
-        } else {
-            for line_no in start..start + ECHO_HEAD {
-                let _ = writeln!(out, "{}", hashed_line(line_no, lines[line_no - 1]));
-            }
-            let omitted = count - ECHO_HEAD - ECHO_TAIL;
-            let _ = writeln!(out, "... ({omitted} lines omitted)");
-            let tail_start = end - ECHO_TAIL + 1;
-            for line_no in tail_start..=end {
-                let _ = writeln!(out, "{}", hashed_line(line_no, lines[line_no - 1]));
-            }
-        }
-    }
-    out
 }
 
-/// The `[path]` header a report's file gets in the edit response, annotated
-/// with `(+N lines)` / `(-N lines)` when the line count changed.
-#[must_use]
-pub fn report_header(report: &SectionReport) -> String {
-    let display = match &report.outcome {
-        FileOutcome::Moved { dest } => dest.to_string_lossy(),
-        _ => report.path.to_string_lossy(),
-    };
-    let base = section_header(&display);
-    if matches!(report.outcome, FileOutcome::Removed) {
-        return format!("{base} (removed)");
-    }
-    if report.line_delta == 0 {
-        return base;
-    }
-    let abs_delta = report.line_delta.unsigned_abs();
-    let unit = if abs_delta == 1 { "line" } else { "lines" };
-    if report.line_delta > 0 {
-        format!("{base} (+{abs_delta} {unit})")
-    } else {
-        format!("{base} (-{abs_delta} {unit})")
+impl SectionReport {
+    /// Formats a concise one-line receipt summarizing this file's change without
+    /// echoing surrounding unchanged lines.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let path = self.path.display();
+        let added = self.lines_added;
+        let removed = self.lines_removed;
+        match &self.outcome {
+            FileOutcome::Removed => format!("Removed {path}"),
+            FileOutcome::Unchanged => format!("Unchanged {path}"),
+            FileOutcome::Modified => match format_hunk_ranges(&self.hunks) {
+                Some(ranges) => format!("Updated {path} (+{added}/-{removed}, {ranges})"),
+                None if added == 0 && removed > 0 => {
+                    format!("Updated {path} (+0/-{removed}, empty)")
+                }
+                None => format!("Updated {path} (+{added}/-{removed})"),
+            },
+            FileOutcome::Moved { dest } => {
+                let dest = dest.display();
+                if added == 0 && removed == 0 && self.hunks.is_empty() {
+                    format!("Moved {path} -> {dest}")
+                } else if let Some(ranges) = format_hunk_ranges(&self.hunks) {
+                    format!("Moved {path} -> {dest} (+{added}/-{removed}, {ranges})")
+                } else if added == 0 && removed > 0 {
+                    format!("Moved {path} -> {dest} (+0/-{removed}, empty)")
+                } else {
+                    format!("Moved {path} -> {dest} (+{added}/-{removed})")
+                }
+            }
+        }
     }
 }
 
@@ -937,96 +992,118 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_hunk_echo_elides_giant_hunk_with_25_and_10_without_hiding_next_hunk() {
-        let mut lines = Vec::new();
-        for i in 1..=140 {
-            lines.push(format!("line_{i}"));
-        }
-        let text = format!("{}\n", lines.join("\n"));
-
-        // Giant hunk spanning 10..=70 (expanded 8..=72 = 65 lines > 40) plus disjoint hunk at 130.
-        let echo = format_hunk_echo(
-            &text,
-            &[
-                Range { start: 10, end: 70 },
-                Range {
-                    start: 130,
-                    end: 130,
-                },
-            ],
-        );
-
-        // Head(25): 8..=32, omitted: 65 - 25 - 10 = 30, tail(10): 63..=72.
-        assert!(
-            echo.contains(&format!("{}\n", hashed_line(8, "line_8"))),
-            "echo:\n{echo}"
-        );
-        assert!(
-            echo.contains(&format!("{}\n", hashed_line(32, "line_32"))),
-            "echo:\n{echo}"
-        );
-        assert!(
-            !echo.contains(&format!("{}\n", hashed_line(33, "line_33"))),
-            "echo:\n{echo}"
-        );
-        assert!(echo.contains("... (30 lines omitted)\n"), "echo:\n{echo}");
-        assert!(
-            !echo.contains(&format!("{}\n", hashed_line(62, "line_62"))),
-            "echo:\n{echo}"
-        );
-        assert!(
-            echo.contains(&format!("{}\n", hashed_line(63, "line_63"))),
-            "echo:\n{echo}"
-        );
-        assert!(
-            echo.contains(&format!("{}\n", hashed_line(72, "line_72"))),
-            "echo:\n{echo}"
-        );
-        // Separate disjoint hunk at 130 (expanded 128..=132) is NEVER hidden!
-        assert!(
-            echo.contains(&format!("\n--\n{}\n", hashed_line(128, "line_128"))),
-            "echo:\n{echo}"
-        );
-        assert!(
-            echo.contains(&format!("{}\n", hashed_line(132, "line_132"))),
-            "echo:\n{echo}"
-        );
-    }
-
-    #[test]
-    fn report_header_formats_positive_negative_zero_and_removed() {
-        let base = SectionReport {
-            path: PathBuf::from("a.rs"),
+    fn section_report_summary_covers_all_outcomes_and_range_shapes() {
+        let modified_one = SectionReport {
+            path: PathBuf::from("src/a.rs"),
             outcome: FileOutcome::Modified,
-            changed: None,
-            hunks: Vec::new(),
+            changed: Some(Range { start: 10, end: 10 }),
+            hunks: vec![Range { start: 10, end: 10 }],
+            lines_added: 1,
+            lines_removed: 1,
             line_delta: 0,
         };
-        assert_eq!(report_header(&base), "[a.rs]");
+        assert_eq!(modified_one.summary(), "Updated src/a.rs (+1/-1, line 10)");
 
-        let added = SectionReport {
-            line_delta: 11,
-            ..base
+        let modified_span = SectionReport {
+            hunks: vec![Range { start: 10, end: 12 }],
+            lines_added: 3,
+            lines_removed: 1,
+            line_delta: 2,
+            ..modified_one
         };
-        assert_eq!(report_header(&added), "[a.rs] (+11 lines)");
+        assert_eq!(
+            modified_span.summary(),
+            "Updated src/a.rs (+3/-1, lines 10..12)"
+        );
+
+        let modified_multi = SectionReport {
+            hunks: vec![
+                Range { start: 10, end: 12 },
+                Range {
+                    start: 102,
+                    end: 102,
+                },
+                Range {
+                    start: 192,
+                    end: 194,
+                },
+            ],
+            lines_added: 7,
+            lines_removed: 3,
+            line_delta: 4,
+            ..modified_span
+        };
+        assert_eq!(
+            modified_multi.summary(),
+            "Updated src/a.rs (+7/-3, lines 10..12, 102, 192..194)"
+        );
+
+        let many_hunks = SectionReport {
+            hunks: (1..=10)
+                .map(|i| Range {
+                    start: i * 10,
+                    end: i * 10,
+                })
+                .collect(),
+            lines_added: 10,
+            lines_removed: 10,
+            line_delta: 0,
+            ..modified_multi
+        };
+        assert_eq!(
+            many_hunks.summary(),
+            "Updated src/a.rs (+10/-10, lines 10..100 (10 hunks))"
+        );
+
+        let emptied = SectionReport {
+            hunks: Vec::new(),
+            lines_added: 0,
+            lines_removed: 4,
+            line_delta: -4,
+            ..many_hunks
+        };
+        assert_eq!(emptied.summary(), "Updated src/a.rs (+0/-4, empty)");
+
+        let unchanged = SectionReport {
+            outcome: FileOutcome::Unchanged,
+            lines_removed: 0,
+            line_delta: 0,
+            ..emptied
+        };
+        assert_eq!(unchanged.summary(), "Unchanged src/a.rs");
 
         let removed = SectionReport {
-            line_delta: -3,
-            ..added
+            outcome: FileOutcome::Removed,
+            lines_removed: 10,
+            line_delta: -10,
+            ..unchanged
         };
-        assert_eq!(report_header(&removed), "[a.rs] (-3 lines)");
+        assert_eq!(removed.summary(), "Removed src/a.rs");
 
-        let one = SectionReport {
-            line_delta: 1,
+        let moved_plain = SectionReport {
+            outcome: FileOutcome::Moved {
+                dest: PathBuf::from("src/b.rs"),
+            },
+            lines_added: 0,
+            lines_removed: 0,
+            line_delta: 0,
             ..removed
         };
-        assert_eq!(report_header(&one), "[a.rs] (+1 line)");
+        assert_eq!(moved_plain.summary(), "Moved src/a.rs -> src/b.rs");
 
-        let deleted_file = SectionReport {
-            outcome: FileOutcome::Removed,
-            line_delta: -10,
-            ..one
+        let moved_edited = SectionReport {
+            outcome: FileOutcome::Moved {
+                dest: PathBuf::from("/abs/b.rs"),
+            },
+            hunks: vec![Range { start: 2, end: 3 }],
+            lines_added: 2,
+            lines_removed: 1,
+            line_delta: 1,
+            ..moved_plain
         };
-        assert_eq!(report_header(&deleted_file), "[a.rs] (removed)");
+        assert_eq!(
+            moved_edited.summary(),
+            "Moved src/a.rs -> /abs/b.rs (+2/-1, lines 2..3)"
+        );
     }
 }

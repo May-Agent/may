@@ -24,6 +24,7 @@
 //! ```
 
 use std::fmt;
+use std::path::{Component, Path};
 
 use crate::LINE_HASH_ALPHABET;
 use crate::error::Error;
@@ -199,7 +200,7 @@ pub enum Op {
     Remove,
     /// `MV DEST` — write the result at DEST and remove the source.
     Move {
-        /// Destination path relative to the working directory.
+        /// Destination path (relative to the working directory, or absolute).
         dest: String,
     },
 }
@@ -207,7 +208,7 @@ pub enum Op {
 /// One `[path]` section: a file and the ops that address its lines.
 #[derive(Debug, Clone)]
 pub struct Section {
-    /// The path as the header named it, relative to the working directory.
+    /// The path as the header named it (relative to the working directory, or absolute).
     pub path: String,
     /// The ops in patch order.
     pub ops: Vec<Op>,
@@ -387,10 +388,14 @@ fn parse_header(raw: &str, line: usize) -> Result<Option<Section>, Error> {
     while let Some(rest) = path.strip_prefix("./") {
         path = rest;
     }
-    if path.is_empty() || path.starts_with('/') || path.split('/').any(|segment| segment == "..") {
+    if path.is_empty()
+        || Path::new(path)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
         return Err(Error::Parse {
             line,
-            detail: "section paths are relative, without `..` segments".to_string(),
+            detail: "section paths must be non-empty and cannot contain `..` segments".to_string(),
         });
     }
     Ok(Some(Section {

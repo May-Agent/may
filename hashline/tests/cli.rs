@@ -348,7 +348,7 @@ fn search_cat_head_tail_nl_and_invalid_flag_refusals() {
 }
 
 #[test]
-fn edit_merges_sections_echoes_per_hunk_context_and_reports_mismatches() {
+fn edit_merges_sections_prints_concise_receipt_and_reports_mismatches() {
     let dir = tempfile::tempdir().unwrap();
 
     let mut lines = Vec::new();
@@ -358,8 +358,8 @@ fn edit_merges_sections_echoes_per_hunk_context_and_reports_mismatches() {
     let text = format!("{}\n", lines.join("\n"));
     std::fs::write(dir.path().join("many.rs"), &text).unwrap();
 
-    // 1. Repeated `[many.rs]` and `[./many.rs]` sections merge atomically, echo all
-    // 3 disjoint hunks with `±2` hashed context separated by `--`, and report `(+2 lines)`.
+    // 1. Repeated `[many.rs]` and `[./many.rs]` sections merge atomically and print
+    // a single concise receipt without re-dumping surrounding unchanged code.
     let multi_patch = format!(
         "[many.rs]\n\
          PUT {}:\n\
@@ -375,20 +375,7 @@ fn edit_merges_sections_echoes_per_hunk_context_and_reports_mismatches() {
         anchor(100, "fn func_100() -> i32 { 100 }"),
         anchor(190, "fn func_190() -> i32 { 190 }"),
     );
-    let mut child = Command::new(edit_bin())
-        .current_dir(dir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn edit");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(multi_patch.as_bytes())
-        .unwrap();
-    let ok = child.wait_with_output().unwrap();
+    let ok = run_edit(dir.path(), &multi_patch);
     assert!(
         ok.status.success(),
         "stderr: {}",
@@ -396,27 +383,17 @@ fn edit_merges_sections_echoes_per_hunk_context_and_reports_mismatches() {
     );
 
     let stdout = String::from_utf8_lossy(&ok.stdout);
-    assert_eq!(stdout.matches("[many.rs]").count(), 1, "stdout:\n{stdout}");
-    assert!(
-        stdout.contains("[many.rs] (+2 lines)\n"),
+    assert_eq!(
+        stdout, "Updated many.rs (+5/-3, lines 10..12, 102, 192)\n",
         "stdout:\n{stdout}"
     );
     assert!(
-        stdout.contains(&hashed_line(10, "fn func_10() -> i32 { 100 }")),
-        "stdout:\n{stdout}"
+        !stdout.contains("fn func_10"),
+        "success receipt must not echo code lines:\n{stdout}"
     );
-    assert!(
-        stdout.contains(&hashed_line(102, "fn func_100() -> i32 { 1000 }")),
-        "stdout:\n{stdout}"
-    );
-    assert!(
-        stdout.contains(&hashed_line(192, "fn func_190() -> i32 { 1900 }")),
-        "stdout:\n{stdout}"
-    );
-    assert_eq!(stdout.matches("\n--\n").count(), 2, "stdout:\n{stdout}");
 
     // 2. Stale line number (line 150 moved to line 152 after +2 insertion) refuses with
-    // a crisp moved-line hint and live `N#HH|content` context.
+    // a crisp shifted-anchor hint pointing directly to `152#HH` and live context.
     let stale_hash = line_hash_str("fn func_150() -> i32 { 150 }");
     let stale = run_edit(
         dir.path(),
@@ -425,7 +402,7 @@ fn edit_merges_sections_echoes_per_hunk_context_and_reports_mismatches() {
     assert!(!stale.status.success());
     let stderr = String::from_utf8_lossy(&stale.stderr);
     assert!(
-        stderr.contains(&format!("(hint: #{stale_hash} is at line 152)")),
+        stderr.contains(&format!("(hint: shifted to 152#{stale_hash})")),
         "stderr:\n{stderr}"
     );
     assert!(
@@ -433,7 +410,43 @@ fn edit_merges_sections_echoes_per_hunk_context_and_reports_mismatches() {
         "stderr:\n{stderr}"
     );
 
-    // 3. Empty section probe refused cleanly.
+    // 3. Absolute paths emitted by `search` round-trip directly into `edit`.
+    let abs_file = dir.path().join("many.rs");
+    let abs_str = abs_file.to_string_lossy().into_owned();
+    let search_out = run_search(dir.path(), &["sed", "-n", "1,2p", &abs_str]);
+    assert!(search_out.status.success());
+    let search_stdout = String::from_utf8_lossy(&search_out.stdout);
+    assert!(
+        search_stdout.starts_with(&format!("[{abs_str}]\n")),
+        "search stdout:\n{search_stdout}"
+    );
+
+    let other_cwd = tempfile::tempdir().unwrap();
+    let abs_edit = run_edit(
+        other_cwd.path(),
+        &format!(
+            "[{abs_str}]\nPUT {}:\n+fn func_1() -> i32 {{ 11 }}\n",
+            anchor(1, "fn func_1() -> i32 { 1 }")
+        ),
+    );
+    assert!(
+        abs_edit.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&abs_edit.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&abs_edit.stdout),
+        format!("Updated {abs_str} (+1/-1, line 1)\n")
+    );
+    let updated_first = std::fs::read_to_string(&abs_file)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(updated_first, "fn func_1() -> i32 { 11 }");
+
+    // 4. Empty section probe refused cleanly.
     let empty = run_edit(dir.path(), "[many.rs]\n");
     assert!(!empty.status.success());
     assert!(
