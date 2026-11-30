@@ -152,7 +152,7 @@ where
             .tools(shell_tool_settings(&self.budgets))
             .policy(ServerApproval::new(sessions.clone()))
             .ipc(CommandBridge::new(commands, self.slot.clone()));
-        if self.policies.edit_bypass_notices.is_some() {
+        if self.policies.edit_mode.uses_hashline() {
             builder = builder.rewrite_script(HashlineReadRewriter::with_outputs_dir(outputs_dir));
         }
         if let Some(jobs) = self.jobs {

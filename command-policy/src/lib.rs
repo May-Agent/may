@@ -4,14 +4,13 @@
 //! Every script of a shell built with a [`PolicySet`] is put to them before it
 //! runs: one that kills processes by name or pattern, or is not valid shell
 //! and so cannot be checked for that; a foreground `sleep`; a script that
-//! only repeats a read of files unchanged since; `sed -i` / `sed --in-place`
-//! in-place edits; and an `apply_patch` hunk that
+//! only repeats a read of files unchanged since; and an `apply_patch` hunk that
 //! only changes whitespace where it carries no meaning. In the managed bash,
-//! scripts that invoke host `grep`, `awk` or `find` still run and record a
-//! [`HostCommandUsage`] notice so the agent receives a one-shot system alert
-//! naming the preferred tool. None of them approves a script that
-//! leaves the sandbox: each [passes](ScriptDecision::Pass) one it has no
-//! objection to.
+//! scripts that invoke host `grep`, `awk`, `find`, or targeted `sed -i` edits
+//! still run and record a [`HostCommandUsage`] notice so the agent receives a
+//! one-shot system alert naming the preferred tool. None of them approves a
+//! script that leaves the sandbox: each [passes](ScriptDecision::Pass) one it
+//! has no objection to.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,6 +29,7 @@ use syntect::parsing::{ParseState, Scope, ScopeStack, ScopeStackOp, SyntaxRefere
 use may_protocol::command_reading::{
     CommandReading, DiffLine, DiffOp, FileChange, Hunk, Intent, Link, SearchTool,
 };
+use may_protocol::edit_mode::EditMode;
 
 /// Whether the scripts of a session run in the managed bash: always inside a
 /// container, and on the host everywhere but Windows, where `cmd.exe` runs
@@ -363,8 +363,10 @@ pub struct PolicySet {
     pub checkout_reads: Option<CheckoutReadTracker>,
     /// Optional exclusive workspace write lease held while an async Fusion `sidekick` runs.
     pub write_lease: Option<WorkspaceWriteLease>,
+    /// Active file-editing mode (`patch`, `hashline`, or `hybrid`).
+    pub edit_mode: EditMode,
     /// Optional hashline `edit`-bypass notice store; `Some` only when
-    /// `[experimental] hashline` is enabled so there is zero overhead otherwise.
+    /// `edit_mode` enforces hashline-only edits so there is zero overhead otherwise.
     pub edit_bypass_notices: Option<EditBypassNotices>,
 }
 
@@ -427,18 +429,15 @@ impl PolicySet {
         } else {
             builder
         };
-        let hashline = self.edit_bypass_notices.is_some();
         let builder = if let Some(notices) = self.edit_bypass_notices {
-            builder
-                .policy(SedInPlace::new(true))
-                .policy(HashlineEditBypassPolicy::new(notices))
+            builder.policy(HashlineEditBypassPolicy::new(notices))
         } else {
             builder
         };
         if self.managed_bash {
-            builder.policy(ManagedShellCommands::with_hashline(
+            builder.policy(ManagedShellCommands::with_edit_mode(
                 self.host_command_notices,
-                hashline,
+                self.edit_mode,
             ))
         } else {
             builder
@@ -835,60 +834,6 @@ impl ScriptPolicy for UnchangedFileReads {
         }
         drop(inner);
         std::future::ready(())
-    }
-}
-
-#[derive(Template)]
-#[template(path = "refused_sed_in_place.txt", escape = "none")]
-struct SedInPlaceRefused<'a> {
-    command: &'a str,
-    hashline: bool,
-}
-
-/// Refuses `sed -i` / `sed --in-place` before `aither-sed` runs, directing the
-/// model to `edit` when hashline mode is enabled and to `apply_patch`
-/// otherwise.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SedInPlace {
-    hashline: bool,
-}
-
-impl SedInPlace {
-    /// Creates a policy naming `edit` when `hashline` is `true` and
-    /// `apply_patch` when `false`.
-    #[must_use]
-    pub const fn new(hashline: bool) -> Self {
-        Self { hashline }
-    }
-}
-
-impl ScriptPolicy for SedInPlace {
-    type State = ();
-
-    fn check(
-        &self,
-        script: &ScriptCheck<'_>,
-        (): &(),
-    ) -> impl Future<Output = ScriptDecision> + Send {
-        let decision = if script.origin == ScriptOrigin::Run {
-            ScriptDecision::Pass
-        } else {
-            parsed(script)
-                .and_then(|shell| {
-                    shell.commands().iter().find_map(|command| {
-                        (command.program() == "sed")
-                            .then(|| hashline_bypass::sed_in_place_flag(command.arguments()))
-                            .flatten()
-                    })
-                })
-                .map_or(ScriptDecision::Pass, |command| {
-                    refuse(&SedInPlaceRefused {
-                        command,
-                        hashline: self.hashline,
-                    })
-                })
-        };
-        std::future::ready(decision)
     }
 }
 
@@ -1329,8 +1274,9 @@ const HASHLINE_HOST_COMMANDS: [HostCommandUsage; 6] = [
     },
 ];
 
-/// Observes a script whose own shell runs `grep`, `awk` or `find`, allowing the
-/// script to run while queueing a one-shot reminder notice for the agent.
+/// Observes a script whose own shell runs `grep`, `awk`, `find`, native
+/// debuggers, or targeted `sed -i` edits, allowing the script to run while
+/// queueing a one-shot reminder notice for the agent.
 ///
 /// The rule binds the script's own shell, the way shell functions would: a
 /// command it runs by name, through `time` or `eval` included. A program
@@ -1339,20 +1285,20 @@ const HASHLINE_HOST_COMMANDS: [HostCommandUsage; 6] = [
 #[derive(Debug, Clone, Default)]
 pub struct ManagedShellCommands {
     notices: HostCommandNotices,
-    hashline: bool,
+    edit_mode: EditMode,
 }
 
 impl ManagedShellCommands {
     /// Policy instance that records observed host-command usages into `notices`.
     #[must_use]
     pub const fn new(notices: HostCommandNotices) -> Self {
-        Self::with_hashline(notices, false)
+        Self::with_edit_mode(notices, EditMode::Patch)
     }
 
-    /// Policy instance parameterized by whether hashline mode is active.
+    /// Policy instance parameterized by the active [`EditMode`].
     #[must_use]
-    pub const fn with_hashline(notices: HostCommandNotices, hashline: bool) -> Self {
-        Self { notices, hashline }
+    pub const fn with_edit_mode(notices: HostCommandNotices, edit_mode: EditMode) -> Self {
+        Self { notices, edit_mode }
     }
 }
 
@@ -1372,9 +1318,24 @@ fn run_by_own_shell(script: &ShellScript, command: &ShellCommand) -> bool {
     }
 }
 
-/// Records every `grep`, `awk`, or `find` command `script`'s own shell invokes.
-fn record_host_commands(script: &ShellScript, notices: &HostCommandNotices, hashline: bool) {
-    let table = if hashline {
+const fn sed_in_place_replacement(edit_mode: EditMode) -> &'static str {
+    match edit_mode {
+        EditMode::Patch => {
+            "`apply_patch` or `ast-grep --rewrite --update-all` (reserve `sed -i` for whole-file `s/.../.../g` replacements)"
+        }
+        EditMode::Hashline => {
+            "`edit` or `ast-grep --rewrite --update-all` (reserve `sed -i` for whole-file `s/.../.../g` replacements)"
+        }
+        EditMode::Hybrid => {
+            "`apply_patch`/`edit` or `ast-grep --rewrite --update-all` (reserve `sed -i` for whole-file `s/.../.../g` replacements)"
+        }
+    }
+}
+
+/// Records every `grep`, `awk`, `find`, debugger, or targeted `sed -i` command
+/// `script`'s own shell invokes.
+fn record_host_commands(script: &ShellScript, notices: &HostCommandNotices, edit_mode: EditMode) {
+    let table = if edit_mode.uses_hashline() {
         &HASHLINE_HOST_COMMANDS
     } else {
         &HOST_COMMANDS
@@ -1384,6 +1345,15 @@ fn record_host_commands(script: &ShellScript, notices: &HostCommandNotices, hash
             continue;
         };
         if !run_by_own_shell(script, command) {
+            continue;
+        }
+        if name == "sed" {
+            if let Some(flag) = hashline_bypass::sed_in_place_suboptimal_flag(command.arguments()) {
+                notices.record(HostCommandUsage {
+                    name: flag,
+                    replacement: sed_in_place_replacement(edit_mode),
+                });
+            }
             continue;
         }
         if let Some(usage) = table.iter().find(|entry| entry.name == name) {
@@ -1400,8 +1370,10 @@ impl ScriptPolicy for ManagedShellCommands {
         script: &ScriptCheck<'_>,
         (): &(),
     ) -> impl Future<Output = ScriptDecision> + Send {
-        if let Some(shell) = parsed(script) {
-            record_host_commands(shell, &self.notices, self.hashline);
+        if script.origin != ScriptOrigin::Run
+            && let Some(shell) = parsed(script)
+        {
+            record_host_commands(shell, &self.notices, self.edit_mode);
         }
         std::future::ready(ScriptDecision::Pass)
     }

@@ -90,6 +90,21 @@
       }
     },
     {
+      "tool": "sed",
+      "version": "0.3.0",
+      "target": {
+        "os": "macos",
+        "arch": "aarch64"
+      },
+      "url": "https://github.com/uutils/sed/releases/download/0.3.0/sed-aarch64-apple-darwin.tar.xz",
+      "sha256": "96b97d41b294667549961ef6971bb87c01d1a7530a87cc289e4c6bf6c63dfb5f",
+      "size": 715660,
+      "encoding": {
+        "format": "tar_xz",
+        "executable": "sed-aarch64-apple-darwin/sed"
+      }
+    },
+    {
       "tool": "uv",
       "version": "0.13.7",
       "target": {
@@ -194,6 +209,21 @@
       }
     },
     {
+      "tool": "sed",
+      "version": "0.3.0",
+      "target": {
+        "os": "linux",
+        "arch": "aarch64"
+      },
+      "url": "https://github.com/uutils/sed/releases/download/0.3.0/sed-aarch64-unknown-linux-gnu.tar.xz",
+      "sha256": "576d4bb583eced1ea73feddba8c7855baf5b541bbd29eb2e8028b380f7f82e55",
+      "size": 797216,
+      "encoding": {
+        "format": "tar_xz",
+        "executable": "sed-aarch64-unknown-linux-gnu/sed"
+      }
+    },
+    {
       "tool": "uv",
       "version": "0.13.7",
       "target": {
@@ -295,6 +325,21 @@
       "encoding": {
         "format": "tar_gzip",
         "executable": "fd-v10.5.0-x86_64-unknown-linux-musl/fd"
+      }
+    },
+    {
+      "tool": "sed",
+      "version": "0.3.0",
+      "target": {
+        "os": "linux",
+        "arch": "x86_64"
+      },
+      "url": "https://github.com/uutils/sed/releases/download/0.3.0/sed-x86_64-unknown-linux-musl.tar.xz",
+      "sha256": "0b08c68d81e1b06ab5569596ec1d2a5baaf8f0db26c6fa137552aee5f519b208",
+      "size": 949792,
+      "encoding": {
+        "format": "tar_xz",
+        "executable": "sed-x86_64-unknown-linux-musl/sed"
       }
     },
     {

@@ -46,21 +46,21 @@ use manifest::{HOST_PROGRAMS, MAY_ARTIFACTS, THIRD_PARTY_TOOLS};
 /// SHA-256 of `third-party-tools.json`, so an accidental edit fails a test.
 #[cfg(test)]
 const THIRD_PARTY_TOOLS_SHA256: &str =
-    "2c8092f520fb3e8d5d7bcd30151e4755c1bd3cdc05d143fb162a61397ccac795";
+    "fea96b978f3c31f8d5297bdce2a64bfe161f853959a91baa3a758cbde6802939";
 
 /// SHA-256 of `tool-artifacts.json`, so an accidental edit fails a test.
 #[cfg(test)]
 const MAY_ARTIFACTS_SHA256: &str =
-    "4f7a5cb418ab7f02bc009199ea8e86388d78297010224c098dce57edec735642";
+    "680a647d2b66d989b5aa98b8d778ca542737deffbdd59cefd8f698be6de8ffc5";
 
 /// SHA-256 of `host-programs.json`, so an accidental edit fails a test.
 #[cfg(test)]
 const HOST_PROGRAMS_SHA256: &str =
-    "319ba5ad1f768fd22dca750d2b77bf22d626bc1ef367542c10b61ece42d90fb7";
+    "97569209bb57a1d6d0f0f0b9043daed0855d5ac69df160791e7f305a80632fa0";
 
 /// Loads the distribution: May's embedded, hash-pinned tools, assembled from
-/// `third-party-tools.json`, `tool-artifacts.json` (`bash`, `apply_patch` and
-/// `aither-sed`) and `host-programs.json`.
+/// `third-party-tools.json`, `tool-artifacts.json` (`bash` and `apply_patch`)
+/// and `host-programs.json`.
 ///
 /// Artifacts are downloaded on first use and verified against the manifest's
 /// SHA-256 digests before anything executes them.
@@ -124,53 +124,41 @@ mod tests {
         );
     }
 
-    /// `apply_patch` and `aither-sed` come from May's own releases, for the
-    /// platforms they serve; Intel macOS is never a target.
+    /// `apply_patch` comes from May's own releases, for the platforms it
+    /// serves; Intel macOS is never a target.
     #[test]
-    fn patch_and_sed_come_from_mays_releases() {
+    fn apply_patch_comes_from_mays_releases() {
         let manifest = super::combined_manifest().unwrap();
-        for (tool, release, expected) in [
-            (
-                "apply_patch",
-                "patch",
-                &[
-                    "linux-aarch64",
-                    "linux-x86_64",
-                    "macos-aarch64",
-                    "windows-aarch64",
-                    "windows-x86_64",
-                ][..],
-            ),
-            (
-                "aither-sed",
-                "sed",
-                &["linux-aarch64", "linux-x86_64", "macos-aarch64"][..],
-            ),
-        ] {
-            let mut targets = manifest["artifacts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|artifact| artifact["tool"] == tool)
-                .map(|artifact| {
-                    let version = artifact["version"].as_str().unwrap();
-                    let url = artifact["url"].as_str().unwrap();
-                    assert!(
-                        url.starts_with(&format!(
-                            "https://github.com/May-Agent/may/releases/download/{release}/v{version}/"
-                        )),
-                        "{url}"
-                    );
-                    format!(
-                        "{}-{}",
-                        artifact["target"]["os"].as_str().unwrap(),
-                        artifact["target"]["arch"].as_str().unwrap()
-                    )
-                })
-                .collect::<Vec<_>>();
-            targets.sort();
-            assert_eq!(targets, expected, "{tool}");
-        }
+        let expected = [
+            "linux-aarch64",
+            "linux-x86_64",
+            "macos-aarch64",
+            "windows-aarch64",
+            "windows-x86_64",
+        ];
+        let mut targets = manifest["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|artifact| artifact["tool"] == "apply_patch")
+            .map(|artifact| {
+                let version = artifact["version"].as_str().unwrap();
+                let url = artifact["url"].as_str().unwrap();
+                assert!(
+                    url.starts_with(&format!(
+                        "https://github.com/May-Agent/may/releases/download/patch/v{version}/"
+                    )),
+                    "{url}"
+                );
+                format!(
+                    "{}-{}",
+                    artifact["target"]["os"].as_str().unwrap(),
+                    artifact["target"]["arch"].as_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>();
+        targets.sort();
+        assert_eq!(targets, expected, "apply_patch");
     }
 
     #[test]

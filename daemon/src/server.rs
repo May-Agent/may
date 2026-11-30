@@ -477,13 +477,13 @@ pub async fn start(
         let may_dir = state.may_dir.clone();
         let tool_distribution = state.tool_distribution.clone();
         let tool_environments = state.tool_environments.clone();
-        let hashline = state.config_snapshot().experimental.hashline;
+        let edit_mode = state.config_snapshot().experimental.edit_mode;
         state.tokio_handle.spawn(async move {
             crate::agent::prewarm_host_tools(
                 &may_dir,
                 &tool_distribution,
                 &tool_environments,
-                hashline,
+                edit_mode,
             )
             .await;
         });

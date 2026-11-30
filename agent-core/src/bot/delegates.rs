@@ -414,7 +414,7 @@ where
             let tools = match crate::tools::ToolEnvironments::prepare_host(
                 &tool_distribution,
                 &tools_dir,
-                false,
+                may_protocol::edit_mode::EditMode::Patch,
             )
             .await
             {
@@ -504,6 +504,7 @@ where
                     read_epochs: crate::command_policy::FileReadEpochs::default(),
                     checkout_reads: None,
                     write_lease: None,
+                    edit_mode: may_protocol::edit_mode::EditMode::Patch,
                     edit_bypass_notices: None,
                 },
                 slot: crate::ipc::ShellSlot::new(),

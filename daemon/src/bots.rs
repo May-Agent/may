@@ -165,9 +165,13 @@ impl CuratorFactory for DaemonCuratorFactory {
                 .await
                 .map_err(|e| crate::bot::BotMemoryError::Curation(e.to_string()))?;
             let tools_dir = MayHomePaths::new(self.may_dir.clone()).tools_dir();
-            let tools = ToolEnvironments::prepare_host(&self.tool_distribution, &tools_dir, false)
-                .await
-                .map_err(|e| crate::bot::BotMemoryError::Curation(e.to_string()))?;
+            let tools = ToolEnvironments::prepare_host(
+                &self.tool_distribution,
+                &tools_dir,
+                may_protocol::edit_mode::EditMode::Patch,
+            )
+            .await
+            .map_err(|e| crate::bot::BotMemoryError::Curation(e.to_string()))?;
             let session =
                 ConfinedShellCuratorSession::build(llm, params, staging_dir, tools).await?;
             Ok(Box::new(session) as Box<dyn CuratorSession>)

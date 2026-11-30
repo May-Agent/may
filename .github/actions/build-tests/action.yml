@@ -56,6 +56,15 @@ runs:
         sudo sysctl -w kern.maxfiles=200000 kern.maxfilesperproc=65536 >/dev/null 2>&1 || true
         sudo launchctl limit maxfiles 65536 200000 >/dev/null 2>&1 || true
     - uses: dtolnay/rust-toolchain@stable
+    - name: Install Linux musl target for static heel-unix-runner
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        if [ "${{ runner.arch }}" = "ARM64" ]; then
+          rustup target add aarch64-unknown-linux-musl
+        else
+          rustup target add x86_64-unknown-linux-musl
+        fi
     - uses: water-rs/stow@main
       with:
         shared-key: ci-build

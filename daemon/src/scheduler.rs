@@ -1350,7 +1350,7 @@ impl TaskRuntime {
                         crate::tools::ToolEnvironments::prepare_host(
                             &self.tool_distribution,
                             &tools_dir,
-                            config.experimental.hashline,
+                            config.experimental.edit_mode,
                         )
                         .await
                     }
@@ -1360,7 +1360,7 @@ impl TaskRuntime {
                             id,
                             &self.tool_distribution,
                             &tools_dir,
-                            config.experimental.hashline,
+                            config.experimental.edit_mode,
                         )
                         .await
                     }
@@ -1427,6 +1427,7 @@ impl TaskRuntime {
                 read_epochs: crate::command_policy::FileReadEpochs::default(),
                 checkout_reads: None,
                 write_lease: None,
+                edit_mode: config.experimental.edit_mode,
                 edit_bypass_notices: None,
             },
             slot: crate::ipc::ShellSlot::new(),

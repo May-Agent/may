@@ -1419,6 +1419,7 @@ impl<LLM: LanguageModel + 'static> ConfinedShellCuratorSession<LLM> {
                 read_epochs: crate::command_policy::FileReadEpochs::default(),
                 checkout_reads: None,
                 write_lease: None,
+                edit_mode: may_protocol::edit_mode::EditMode::Patch,
                 edit_bypass_notices: None,
             },
             slot: crate::ipc::ShellSlot::new(),

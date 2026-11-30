@@ -5,7 +5,7 @@
 use super::idle_compaction_tests::{SESSION_MODEL, Session, StubModel, saved_config};
 
 /// The instruction sections of a fresh local session, in prompt order.
-const SECTIONS: [&str; 15] = [
+const SECTIONS: [&str; 16] = [
     "identity",
     "harness",
     "evidence",
@@ -13,6 +13,7 @@ const SECTIONS: [&str; 15] = [
     "terminal",
     "prepared_tools",
     "efficiency",
+    "editing",
     "capabilities",
     "commands",
     "browser",
@@ -374,15 +375,22 @@ async fn hashline_mode_injects_syntax_and_alerts_on_edit_bypass_only_when_enable
         }
     };
 
-    // 1. When `hashline == false`, hashline syntax is absent and bypass policy is inactive.
+    // 1. In `Patch` mode, hashline syntax is absent and bypass policy is inactive.
     let stub = StubModel::spawn(SESSION_MODEL).await;
     let mut standard_config = saved_config(&stub, None);
-    standard_config.experimental.hashline = false;
+    standard_config.experimental.edit_mode = may_protocol::edit_mode::EditMode::Patch;
     let mut standard = Box::pin(Session::start_with_runtime(&standard_config)).await;
     let standard_prefix = system_prefix(&mut standard).await;
     assert!(
         !standard_prefix.contains("PUT N#HH.=M#KK:"),
         "{standard_prefix}"
+    );
+    assert!(
+        standard_prefix.contains("<editing>")
+            && standard_prefix.contains("ast-grep run")
+            && standard_prefix.contains("sed -i")
+            && standard_prefix.contains("`apply_patch`"),
+        "patch mode must render <editing> guidance:\n{standard_prefix}"
     );
     std::fs::write(standard.agent.sandbox_dir().join("existing.py"), "x = 1\n")
         .expect("write existing.py");
@@ -399,13 +407,13 @@ async fn hashline_mode_injects_syntax_and_alerts_on_edit_bypass_only_when_enable
                     .content()
                     .contains("attempted to modify an existing file")
         }),
-        "bypass alert must not fire when hashline is disabled: {standard_messages:?}"
+        "bypass alert must not fire in Patch mode: {standard_messages:?}"
     );
 
-    // 2. When `hashline == true`, complete syntax is injected and bypassing `edit`
+    // 2. In `Hashline` mode, complete syntax is injected and bypassing `edit`
     //    queues a one-shot system alert for the next request.
     let mut hashline_config = saved_config(&stub, None);
-    hashline_config.experimental.hashline = true;
+    hashline_config.experimental.edit_mode = may_protocol::edit_mode::EditMode::Hashline;
     let mut hashline = Box::pin(Session::start_with_runtime(&hashline_config)).await;
     let hashline_prefix = system_prefix(&mut hashline).await;
     for expected in [
@@ -479,5 +487,42 @@ async fn hashline_mode_injects_syntax_and_alerts_on_edit_bypass_only_when_enable
             && alert_msg.content().contains("N#HH"),
         "{}",
         alert_msg.content()
+    );
+
+    // 3. In `Hybrid` mode, both `apply_patch` and `edit` syntax appear in the
+    //    prompt and `<editing>` names both, while hashline-only edit-bypass
+    //    enforcement stays off so `apply_patch` is first-class.
+    let mut hybrid_config = saved_config(&stub, None);
+    hybrid_config.experimental.edit_mode = may_protocol::edit_mode::EditMode::Hybrid;
+    let mut hybrid = Box::pin(Session::start_with_runtime(&hybrid_config)).await;
+    let hybrid_prefix = system_prefix(&mut hybrid).await;
+    for expected in [
+        "<editing>",
+        "ast-grep run",
+        "sed -i",
+        "edit <<'PATCH'",
+        "*** Begin Patch",
+    ] {
+        assert!(
+            hybrid_prefix.contains(expected),
+            "hybrid session prompt missing `{expected}`:\n{hybrid_prefix}"
+        );
+    }
+    std::fs::write(hybrid.agent.sandbox_dir().join("existing.py"), "x = 1\n")
+        .expect("write existing.py");
+    run_terminal(&hybrid, "cat <<'EOF' > existing.py\nx = 2\nEOF\n").await;
+    let hybrid_messages = hybrid
+        .agent
+        .preview_request_messages("continue", [])
+        .await
+        .expect("preview renders");
+    assert!(
+        !hybrid_messages.iter().any(|msg| {
+            msg.role() == aither_core::llm::Role::System
+                && msg
+                    .content()
+                    .contains("attempted to modify an existing file")
+        }),
+        "hashline-only edit-bypass alert must stay off in Hybrid mode: {hybrid_messages:?}"
     );
 }

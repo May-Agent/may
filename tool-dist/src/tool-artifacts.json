@@ -119,51 +119,6 @@
         "format": "tar_gzip",
         "executable": "apply_patch"
       }
-    },
-    {
-      "tool": "aither-sed",
-      "version": "0.2.0",
-      "target": {
-        "os": "macos",
-        "arch": "aarch64"
-      },
-      "url": "https://github.com/May-Agent/may/releases/download/sed/v0.2.0/aither-sed-0.2.0-aarch64-apple-darwin.tar.gz",
-      "sha256": "bd74950c08377087df0b7df480e1c45bf72bba4aca5c7da6aa8c7cb1c3eb305c",
-      "size": 562824,
-      "encoding": {
-        "format": "tar_gzip",
-        "executable": "aither-sed"
-      }
-    },
-    {
-      "tool": "aither-sed",
-      "version": "0.2.0",
-      "target": {
-        "os": "linux",
-        "arch": "aarch64"
-      },
-      "url": "https://github.com/May-Agent/may/releases/download/sed/v0.2.0/aither-sed-0.2.0-aarch64-unknown-linux-musl.tar.gz",
-      "sha256": "62a5a6d354066c65ecc8c7c83ed4a2c80eeb0686ccf42ea45e6c272a8fa9c53f",
-      "size": 650062,
-      "encoding": {
-        "format": "tar_gzip",
-        "executable": "aither-sed"
-      }
-    },
-    {
-      "tool": "aither-sed",
-      "version": "0.2.0",
-      "target": {
-        "os": "linux",
-        "arch": "x86_64"
-      },
-      "url": "https://github.com/May-Agent/may/releases/download/sed/v0.2.0/aither-sed-0.2.0-x86_64-unknown-linux-musl.tar.gz",
-      "sha256": "8e94c0482c36ad0da51ef8be6fc8acb08b128602b816b9077d4935465b0547f8",
-      "size": 698116,
-      "encoding": {
-        "format": "tar_gzip",
-        "executable": "aither-sed"
-      }
     }
   ]
 }

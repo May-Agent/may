@@ -367,17 +367,19 @@ async fn the_scripts_own_shell_allows_host_grep_awk_or_find_and_records_notices(
         );
         assert_eq!(recorded[0].name, name);
     }
-    // In hashline mode, `grep` steers toward `search rg` so results carry `N#HH` anchors.
-    let notices = HostCommandNotices::default();
-    let policy = ManagedShellCommands::with_hashline(notices.clone(), true);
-    assert_eq!(
-        decide(&policy, &(), "grep x file", ScriptOrigin::Foreground).await,
-        ScriptDecision::Pass
-    );
-    let recorded = notices.take_all();
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].name, "grep");
-    assert_eq!(recorded[0].replacement, "`search rg`");
+    // In hashline and hybrid modes, `grep` steers toward `search rg` so results carry `N#HH` anchors.
+    for mode in [EditMode::Hashline, EditMode::Hybrid] {
+        let notices = HostCommandNotices::default();
+        let policy = ManagedShellCommands::with_edit_mode(notices.clone(), mode);
+        assert_eq!(
+            decide(&policy, &(), "grep x file", ScriptOrigin::Foreground).await,
+            ScriptDecision::Pass
+        );
+        let recorded = notices.take_all();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].name, "grep");
+        assert_eq!(recorded[0].replacement, "`search rg`");
+    }
     for script in [
         "rg x file",
         "/usr/bin/grep x file",
@@ -418,7 +420,7 @@ async fn the_session_find_subcommand_runs_in_the_managed_bash() {
 }
 
 #[tokio::test]
-async fn sed_in_every_form_is_left_to_the_managed_sed() {
+async fn sed_read_only_and_whole_file_substitutions_pass_silently() {
     for script in [
         "sed -n '2,3p' file",
         "sed -n '/start/,/end/p' file",
@@ -426,16 +428,29 @@ async fn sed_in_every_form_is_left_to_the_managed_sed() {
         "sed -n '/start/,+3p' file",
         "sed -E 's/(a)b/\\1/' file",
         "rg -n x | sed '/x/d'",
-        "sed -i 's/a/b/' file",
+        "sed -i 's/old/new/g' file",
+        "sed -i '' 's/old/new/g' file",
+        "sed -i.bak 's|http://a|https://b|g' a.txt b.txt",
+        "sed -i -E 's/foo([0-9]+)/bar\\1/gi' a.txt",
+        "sed -i -e 's/a/b/g' -e 's/c/d/g' file",
+        "sed -i 's/a;b/c;d/g; s/x/y/g' file",
+        "sed -i 'y/abc/ABC/' file",
+        "sed -i -f script.sed file",
     ] {
-        let notices = HostCommandNotices::default();
-        let policy = ManagedShellCommands::new(notices.clone());
-        assert_eq!(
-            decide(&policy, &(), script, ScriptOrigin::Foreground).await,
-            ScriptDecision::Pass,
-            "`{script}` reaches the managed sed, which refuses what writes"
-        );
-        assert_eq!(notices.take_all(), [] as [HostCommandUsage; 0]);
+        for mode in [EditMode::Patch, EditMode::Hashline, EditMode::Hybrid] {
+            let notices = HostCommandNotices::default();
+            let policy = ManagedShellCommands::with_edit_mode(notices.clone(), mode);
+            assert_eq!(
+                decide(&policy, &(), script, ScriptOrigin::Foreground).await,
+                ScriptDecision::Pass,
+                "`{script}` passes silently under {mode}"
+            );
+            assert_eq!(
+                notices.take_all(),
+                [] as [HostCommandUsage; 0],
+                "`{script}` must not alert under {mode}"
+            );
+        }
     }
 }
 
@@ -873,9 +888,6 @@ async fn hashline_edit_bypass_flags_bypasses_and_allows_legitimate_commands() {
 
     // Flagged bypasses.
     for (script, expected_mechanism) in [
-        ("sed -i 's/1/2/' existing.py", "sed -i"),
-        ("sed -i '' 's/1/2/' existing.py", "sed -i"),
-        ("sed --in-place 's/1/2/' existing.py", "sed --in-place"),
         ("perl -i -pe 's/1/2/' existing.py", "perl -i"),
         ("perl -pi -e 's/1/2/' existing.py", "perl -i"),
         ("perl -pie 's/1/2/' existing.py", "perl -i"),
@@ -994,6 +1006,7 @@ async fn hashline_edit_bypass_flags_bypasses_and_allows_legitimate_commands() {
         "cd repo && python3 - <<'EOF'\nfrom pathlib import Path\nPath(\"tmp/scratch.txt\").write_text(\"ok\")\nEOF",
         "sed -n '1,10p' existing.py",
         "sed -e '-i' existing.py",
+        "sed -i 's/1/2/g' existing.py",
         "rustfmt existing.rs",
         "prettier --write existing.json",
         "ruff format existing.py",
@@ -1046,7 +1059,7 @@ async fn hashline_edit_bypass_isolates_notices_by_agent_path() {
     );
     let sub_path = AgentPath::of(sub_call.agent());
 
-    let script = "sed -i 's/1/2/' existing.py";
+    let script = "perl -i -pe 's/1/2/' existing.py";
     let parsed = ShellScript::parse(script);
     let mut sub_check = check_with(
         aither_sandbox::LaunchLease::fresh().id(),
@@ -1061,7 +1074,7 @@ async fn hashline_edit_bypass_isolates_notices_by_agent_path() {
     assert!(notices.take_all().is_empty(), "main queue stays empty");
     let sub_recorded = notices.take_all_for(&sub_path);
     assert_eq!(sub_recorded.len(), 1);
-    assert_eq!(sub_recorded[0].mechanism, "sed -i");
+    assert_eq!(sub_recorded[0].mechanism, "perl -i");
     assert_eq!(
         notices.take_all_for(&sub_path),
         [] as [hashline_bypass::EditBypassUsage; 0]
@@ -1328,47 +1341,46 @@ async fn hashline_edit_bypass_catches_cd_python_heredoc_and_edge_cases() {
 }
 
 #[tokio::test]
-async fn sed_in_place_refuses_with_mode_appropriate_editor_and_avoids_false_positives() {
-    for script in [
-        "sed -i 's/a/b/' file.py",
-        "sed -i '' 's/a/b/' file.py",
-        "sed -i.bak 's/a/b/' file.py",
-        "sed -Ei 's/a/b/' file.py",
-        "sed --in-place 's/a/b/' file.py",
-        "sed --in-place=.bak 's/a/b/' file.py",
-        "sed 's/a/b/' -i file.py",
-        "cd repo && sed -i 's/a/b/' src/app.py",
+async fn targeted_sed_in_place_emits_mode_appropriate_alert_and_never_hard_refuses() {
+    for (script, expected_flag) in [
+        ("sed -i 's/a/b/' file.py", "sed -i"),
+        ("sed -i '' 's/a/b/' file.py", "sed -i"),
+        ("sed -i.bak '42s/a/b/g' file.py", "sed -i"),
+        ("sed -Ei '10,20s/a/b/g' file.py", "sed -i"),
+        ("sed --in-place '10,20d' file.py", "sed --in-place"),
+        ("sed --in-place=.bak '5i\\new' file.py", "sed --in-place"),
+        ("sed '5a\\added' -i file.py", "sed -i"),
+        ("cd repo && sed -i '/foo/s/a/b/g' src/app.py", "sed -i"),
+        ("sed -i -e 's/a/b/g' -e '10d' file.py", "sed -i"),
     ] {
-        let hashline_decision = decide(
-            &SedInPlace::new(true),
-            &(),
-            script,
-            ScriptOrigin::Foreground,
-        )
-        .await;
-        let hashline_text = refusal(&hashline_decision)
-            .unwrap_or_else(|| panic!("hashline SedInPlace must refuse `{script}`"));
-        assert!(
-            hashline_text.contains("`edit`") && !hashline_text.contains("`apply_patch`"),
-            "hashline refusal should name `edit` for `{script}`: {hashline_text}"
-        );
-
-        let standard_decision = decide(
-            &SedInPlace::new(false),
-            &(),
-            script,
-            ScriptOrigin::Foreground,
-        )
-        .await;
-        let standard_text = refusal(&standard_decision)
-            .unwrap_or_else(|| panic!("standard SedInPlace must refuse `{script}`"));
-        assert!(
-            standard_text.contains("`apply_patch`") && !standard_text.contains("`edit`"),
-            "standard refusal should name `apply_patch` for `{script}`: {standard_text}"
-        );
+        for (mode, expected_editor) in [
+            (EditMode::Patch, "`apply_patch`"),
+            (EditMode::Hashline, "`edit`"),
+            (EditMode::Hybrid, "`apply_patch`/`edit`"),
+        ] {
+            let notices = HostCommandNotices::default();
+            let policy = ManagedShellCommands::with_edit_mode(notices.clone(), mode);
+            assert_eq!(
+                decide(&policy, &(), script, ScriptOrigin::Foreground).await,
+                ScriptDecision::Pass,
+                "targeted sed -i must pass (alert, not hard-refuse) for `{script}` under {mode}"
+            );
+            let recorded = notices.take_all();
+            assert_eq!(
+                recorded.len(),
+                1,
+                "expected 1 alert for `{script}` under {mode}, got {recorded:?}"
+            );
+            assert_eq!(recorded[0].name, expected_flag, "{script}");
+            assert!(
+                recorded[0].replacement.contains(expected_editor),
+                "alert for `{script}` under {mode} should name {expected_editor}: {}",
+                recorded[0].replacement
+            );
+        }
     }
 
-    for allowed in [
+    for silent in [
         "search sed -n '1,50p' file.py",
         "search sed -i 's/a/b/' file.py",
         "sed -n '1,50p' file.py",
@@ -1380,31 +1392,31 @@ async fn sed_in_place_refuses_with_mode_appropriate_editor_and_avoids_false_posi
         "sed -- -i file.py",
         "echo \"sed -i 's/a/b/' file.py\"",
         "rg -i 'sed -i' file.py",
+        "sed -i 's/old/new/g' file.py",
+        "sed -i '' 's/old/new/g' file.py",
+        "sed --in-place 's/old/new/gi' file.py",
     ] {
-        for hashline in [false, true] {
+        for mode in [EditMode::Patch, EditMode::Hashline, EditMode::Hybrid] {
+            let notices = HostCommandNotices::default();
+            let policy = ManagedShellCommands::with_edit_mode(notices.clone(), mode);
             assert_eq!(
-                decide(
-                    &SedInPlace::new(hashline),
-                    &(),
-                    allowed,
-                    ScriptOrigin::Foreground
-                )
-                .await,
-                ScriptDecision::Pass,
-                "SedInPlace(hashline={hashline}) must not false-positive on `{allowed}`"
+                decide(&policy, &(), silent, ScriptOrigin::Foreground).await,
+                ScriptDecision::Pass
+            );
+            assert_eq!(
+                notices.take_all(),
+                [] as [HostCommandUsage; 0],
+                "ManagedShellCommands({mode}) must stay silent on `{silent}`"
             );
         }
     }
 
-    // Internal `ScriptOrigin::Run` scripts pass.
+    // Internal `ScriptOrigin::Run` scripts never queue model alerts.
+    let notices = HostCommandNotices::default();
+    let policy = ManagedShellCommands::with_edit_mode(notices.clone(), EditMode::Hashline);
     assert_eq!(
-        decide(
-            &SedInPlace::new(true),
-            &(),
-            "sed -i 's/a/b/' file.py",
-            ScriptOrigin::Run
-        )
-        .await,
+        decide(&policy, &(), "sed -i 's/a/b/' file.py", ScriptOrigin::Run).await,
         ScriptDecision::Pass
     );
+    assert_eq!(notices.take_all(), [] as [HostCommandUsage; 0]);
 }

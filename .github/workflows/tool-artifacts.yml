@@ -1,12 +1,11 @@
 name: Tool Artifacts
 
-# Builds the prebuilt `apply_patch` (may-patch), `aither-sed` (may-sed), and
-# `search`/`edit` (may-hashline) executables listed in
-# .github/scripts/built-tools.json, and GNU bash (patch/bash), and attaches
-# them to the `patch/v<version>` (apply_patch and bash), `sed/v<version>`, and
-# `hashline/v<version>` releases. release-plz creates those tags with
-# GITHUB_TOKEN, which starts no workflow, so release-plz.yml calls this
-# workflow with the tags its run released.
+# Builds the prebuilt `apply_patch` (may-patch) and `search`/`edit`
+# (may-hashline) executables listed in .github/scripts/built-tools.json, and
+# GNU bash (patch/bash), and attaches them to the `patch/v<version>`
+# (apply_patch and bash) and `hashline/v<version>` releases. release-plz
+# creates those tags with GITHUB_TOKEN, which starts no workflow, so
+# release-plz.yml calls this workflow with the tags its run released.
 
 on:
   workflow_call:
@@ -27,7 +26,7 @@ permissions:
   contents: read
 
 jobs:
-  # Routes release tags (`patch/v*`, `sed/v*`, `hashline/v*`) to only the
+  # Routes release tags (`patch/v*`, `hashline/v*`) to only the
   # packages, target runners, and bash job they need. A manual dispatch (empty
   # `tags`) builds every tool and runner.
   scope:
@@ -64,9 +63,8 @@ jobs:
               crate="${TAG%%/*}"
               case "${crate}" in
                 patch) bash=true; pkgs+=("may-patch") ;;
-                sed) pkgs+=("may-sed") ;;
                 hashline) pkgs+=("may-hashline") ;;
-                *) echo "::error::${TAG} is not a patch/v, sed/v or hashline/v tag"; exit 1 ;;
+                *) echo "::error::${TAG} is not a patch/v or hashline/v tag"; exit 1 ;;
               esac
             done
             packages="$(printf '%s\n' "${pkgs[@]}" | jq -R . | jq -c -s 'unique')"
@@ -192,22 +190,6 @@ jobs:
         env:
           APPLY_PATCH_TEST_BIN: ${{ runner.temp }}/tool-artifacts/build/${{ matrix.target }}/artifact/apply_patch${{ matrix.suffix }}
         run: cargo +stable test --locked -p may-patch --test e2e
-      - name: Verify the packaged aither-sed
-        if: contains(fromJSON(steps.tools.outputs.tools), 'aither-sed')
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          check="${RUNNER_TEMP}/aither-sed-check"
-          mkdir -p "${check}"
-          tar -xzf "${RUNNER_TEMP}"/tool-artifacts/aither-sed-*-"${{ matrix.target }}".tar.gz -C "${check}"
-          version="$(cargo metadata --locked --no-deps --format-version 1 --manifest-path sed/Cargo.toml \
-            | jq -r '.packages[] | select(.name == "may-sed") | .version')"
-          [ "$("${check}/aither-sed" --version)" = "aither-sed ${version}" ]
-          [ "$(printf 'a\nb\nc\nd\n' | "${check}/aither-sed" -n '2,3p;$p')" = "$(printf 'b\nc\nd')" ]
-          status=0
-          [ "$(printf 'a\n' | "${check}/aither-sed" 's/a/b/')" = b ]
-          "${check}/aither-sed" 'w out' </dev/null 2>/dev/null || status=$?
-          [ "${status}" = 1 ]
       - name: Verify the packaged hashline tools
         if: contains(fromJSON(steps.tools.outputs.tools), 'search') || contains(fromJSON(steps.tools.outputs.tools), 'edit')
         timeout-minutes: 10
@@ -275,9 +257,9 @@ jobs:
             ${{ runner.temp }}/tool-artifacts/*.sha256
             ${{ runner.temp }}/tool-artifacts/*.json
 
-  # A `patch/v<version>` tag attaches the apply_patch and bash archives, a
-  # `sed/v<version>` tag the aither-sed archives, and a `hashline/v<version>`
-  # tag the search and edit archives, to the release of that tag.
+  # A `patch/v<version>` tag attaches the apply_patch and bash archives, and a
+  # `hashline/v<version>` tag attaches the search and edit archives, to the
+  # release of that tag.
   release:
     name: Attach to the release
     needs: [scope, artifact, bash]
@@ -317,9 +299,8 @@ jobs:
             version="${TAG#*/v}"
             case "${crate}" in
               patch) tools=(apply_patch); package=may-patch; manifest=Cargo.toml ;;
-              sed) tools=(aither-sed); package=may-sed; manifest=sed/Cargo.toml ;;
               hashline) tools=(search edit); package=may-hashline; manifest=hashline/Cargo.toml ;;
-              *) echo "::error::${TAG} is not a patch/v, sed/v or hashline/v tag"; exit 1 ;;
+              *) echo "::error::${TAG} is not a patch/v or hashline/v tag"; exit 1 ;;
             esac
             [ "$(cargo metadata --locked --no-deps --format-version 1 --manifest-path "${manifest}" \
               | jq -r --arg package "${package}" '.packages[] | select(.name == $package) | .version')" = "${version}" ] \

@@ -457,7 +457,7 @@ where
             ),
             config.workspace_config.clone(),
         )
-        .named(if may_config.experimental.hashline {
+        .named(if may_config.experimental.edit_mode.uses_hashline() {
             "rag"
         } else {
             "search"
@@ -966,7 +966,7 @@ where
         timeout_cap: config.timeout_cap.clone(),
         edit_bypass_notices,
         repo_search: Some(config.services.repo_search.clone()),
-        indexed_search_command: if may_config.experimental.hashline {
+        indexed_search_command: if may_config.experimental.edit_mode.uses_hashline() {
             "rag"
         } else {
             "search"

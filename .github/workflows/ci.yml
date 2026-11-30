@@ -31,7 +31,6 @@ jobs:
     timeout-minutes: 10
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
-      sed: ${{ steps.scope.outputs.sed }}
       hashline: ${{ steps.scope.outputs.hashline }}
       fmt: ${{ steps.scope.outputs.fmt }}
       clippy: ${{ steps.scope.outputs.clippy }}
@@ -129,16 +128,13 @@ jobs:
           elif [ -n "${{ needs.scope.outputs.linux-package-args }}" ]; then
             cargo fmt --check ${{ needs.scope.outputs.linux-package-args }}
           fi
-          if [ "${{ needs.scope.outputs.sed }}" = "true" ] || [ "${{ needs.scope.result }}" != "success" ]; then
-            cargo fmt --manifest-path sed/Cargo.toml -- --check
-          fi
           if [ "${{ needs.scope.outputs.hashline }}" = "true" ] || [ "${{ needs.scope.result }}" != "success" ]; then
             cargo fmt --manifest-path hashline/Cargo.toml -- --check
           fi
 
   # Default and `--features ui` clippy share one runner so the second pass
-  # reuses `target/` and compiled build scripts from the first. `sed/` and
-  # `hashline/` stay separate as their own standalone workspaces.
+  # reuses `target/` and compiled build scripts from the first. `hashline/`
+  # stays separate as its own standalone workspace.
   clippy:
     name: clippy
     needs: scope
@@ -193,84 +189,6 @@ jobs:
         with:
           name: cargo-timings-clippy
           path: target/cargo-timings/
-      - name: Report stow cache stats
-        if: always()
-        run: stow stats || true
-
-  clippy-sed:
-    name: clippy (sed)
-    needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.sed == 'true') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      actions: write
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: water-rs/stow@main
-        with:
-          shared-key: ci-sed
-          workspaces: sed
-      - name: cargo clippy (sed)
-        run: cargo clippy --locked --manifest-path sed/Cargo.toml --profile ci-check --all-targets -- -D warnings
-      - name: Report stow cache stats
-        if: always()
-        run: stow stats || true
-
-  test-sed-ubuntu:
-    name: test-sed (ubuntu-latest)
-    needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.sed == 'true') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      actions: write
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      CARGO_INCREMENTAL: '0'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: water-rs/stow@main
-        with:
-          shared-key: ci-sed
-          workspaces: sed
-      - uses: taiki-e/install-action@nextest
-      - name: cargo nextest (sed)
-        run: cargo nextest run --locked --manifest-path sed/Cargo.toml --all-targets
-      - name: Report stow cache stats
-        if: always()
-        run: stow stats || true
-
-  test-sed-macos:
-    name: test-sed (macos-latest)
-    needs: scope
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && (needs.scope.result != 'success' || needs.scope.outputs.sed == 'true') }}
-    runs-on: macos-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      actions: write
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      CARGO_INCREMENTAL: '0'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: water-rs/stow@main
-        with:
-          shared-key: ci-sed
-          workspaces: sed
-      - uses: taiki-e/install-action@nextest
-      - name: cargo nextest (sed)
-        run: cargo nextest run --locked --manifest-path sed/Cargo.toml --all-targets
       - name: Report stow cache stats
         if: always()
         run: stow stats || true
@@ -592,9 +510,6 @@ jobs:
     needs:
       - fmt
       - clippy
-      - clippy-sed
-      - test-sed-ubuntu
-      - test-sed-macos
       - clippy-hashline
       - test-hashline-ubuntu
       - test-hashline-macos

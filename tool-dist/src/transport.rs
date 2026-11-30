@@ -864,7 +864,7 @@ mod tests {
         assert!(
             tools
                 .catalog()
-                .render(false)
+                .render(may_protocol::edit_mode::EditMode::Patch)
                 .unwrap()
                 .contains("\n- python3\n")
         );

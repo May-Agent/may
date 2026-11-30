@@ -111,9 +111,13 @@ impl TestTerminal {
         let cache = may_tool_dist::test_tool_cache();
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::create_dir_all(session_root).unwrap();
-        let tools = may_tool_dist::ToolEnvironments::prepare_host(&distribution, &cache, false)
-            .await
-            .expect("the baseline tools prepare");
+        let tools = may_tool_dist::ToolEnvironments::prepare_host(
+            &distribution,
+            &cache,
+            may_protocol::edit_mode::EditMode::Patch,
+        )
+        .await
+        .expect("the baseline tools prepare");
         let audit = tempfile::tempdir().expect("an audit directory");
         let audit_log = aither_sandbox::open_network_audit_log(audit.path(), 1)
             .await
@@ -141,6 +145,7 @@ impl TestTerminal {
                 read_epochs: may_command_policy::FileReadEpochs::default(),
                 checkout_reads: None,
                 write_lease: None,
+                edit_mode: may_protocol::edit_mode::EditMode::Patch,
                 edit_bypass_notices: None,
             },
             slot: may_harness::ipc::ShellSlot::new(),

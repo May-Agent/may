@@ -38,6 +38,8 @@ pub mod daemon_api;
 pub mod decode_meter;
 /// Disk-exhaustion classification shared by the database, shells and daemon.
 pub mod disk_exhaustion;
+/// File-editing mode for a session's managed shell, policies and prompts.
+pub mod edit_mode;
 /// Session-scoped execution mode, orthogonal to plan mode.
 pub mod execution_mode;
 /// Per-session file-change tracking backed by detached git trees.

@@ -15,6 +15,7 @@ use aither_sandbox::{
     AnyContainerExec, ContainerLaunch, ContainerPath, HostLaunch, PrepareSsh, PreparedSsh,
     SshServer,
 };
+use may_protocol::edit_mode::EditMode;
 
 use super::distribution::ToolDistribution;
 use super::runtime::{
@@ -64,13 +65,13 @@ pub struct ToolEnvironments {
     home: PreparedHome,
     catalog: ToolCatalog,
     source: Arc<ToolSource>,
-    /// `[experimental] hashline`: `apply_patch` stays out of every backend.
-    hashline: bool,
+    /// Active file-editing mode: `EditMode::Hashline` omits `apply_patch`.
+    edit_mode: EditMode,
 }
 
-/// The bundle a backend gets: `apply_patch` stripped under hashline mode.
-fn strip_for_hashline(bundle: ToolBundle, hashline: bool) -> ToolBundle {
-    if hashline {
+/// The bundle a backend gets: `apply_patch` stripped only under `EditMode::Hashline`.
+fn strip_for_edit_mode(bundle: ToolBundle, edit_mode: EditMode) -> ToolBundle {
+    if edit_mode.strips_apply_patch() {
         bundle.without(ManagedTool::ApplyPatch)
     } else {
         bundle
@@ -86,12 +87,12 @@ impl ToolEnvironments {
     pub async fn prepare_host(
         distribution: &ToolDistribution,
         cache_root: &Path,
-        hashline: bool,
+        edit_mode: EditMode,
     ) -> Result<Self, ToolRuntimeError> {
         let target = ToolTarget::native()?;
         let ((), tools, (heel, verified_heel)) = futures::try_join!(
             ensure_command_line_tools(&LocalToolTransport, &target),
-            distribution.prepare_local_bundle(&target, cache_root, hashline),
+            distribution.prepare_local_bundle(&target, cache_root, edit_mode),
             async {
                 let heel = distribution
                     .prepare_host_program(HostProgram::Heel, &target, cache_root)
@@ -111,7 +112,7 @@ impl ToolEnvironments {
             },
             distribution,
             cache_root,
-            hashline,
+            edit_mode,
         ))
     }
 
@@ -126,12 +127,12 @@ impl ToolEnvironments {
         container_id: &str,
         distribution: &ToolDistribution,
         cache_root: &Path,
-        hashline: bool,
+        edit_mode: EditMode,
     ) -> Result<Self, ToolRuntimeError> {
         let transport = ContainerToolTransport::new(exec, container_id);
         let info = probe_tool_environment(&transport).await?;
         let image_tools = distribution.image_tools(&info.target)?;
-        let image_tools = if hashline {
+        let image_tools = if edit_mode.strips_apply_patch() {
             image_tools.without(ManagedTool::ApplyPatch)
         } else {
             image_tools
@@ -144,7 +145,7 @@ impl ToolEnvironments {
             },
             distribution,
             cache_root,
-            hashline,
+            edit_mode,
         ))
     }
 
@@ -152,7 +153,7 @@ impl ToolEnvironments {
         home: PreparedHome,
         distribution: &ToolDistribution,
         cache_root: &Path,
-        hashline: bool,
+        edit_mode: EditMode,
     ) -> Self {
         Self {
             catalog: home.catalog().clone(),
@@ -161,7 +162,7 @@ impl ToolEnvironments {
                 distribution: distribution.clone(),
                 cache_root: cache_root.to_path_buf(),
             }),
-            hashline,
+            edit_mode,
         }
     }
 
@@ -233,7 +234,7 @@ impl ToolEnvironments {
         if let PreparedHome::Local { tools, .. } = &self.home {
             return Ok(tools.clone());
         }
-        strip_for_hashline(
+        strip_for_edit_mode(
             self.source
                 .distribution
                 .load(
@@ -241,7 +242,7 @@ impl ToolEnvironments {
                     &self.source.cache_root.join("artifacts"),
                 )
                 .await?,
-            self.hashline,
+            self.edit_mode,
         )
         .prepare_local(&self.source.cache_root.join("runtimes"))
         .await
@@ -263,12 +264,12 @@ impl ToolEnvironments {
         let transport = SshToolTransport::new(server.clone());
         let info = probe_tool_environment(&transport).await?;
         ensure_command_line_tools(&transport, &info.target).await?;
-        let bundle = strip_for_hashline(
+        let bundle = strip_for_edit_mode(
             self.source
                 .distribution
                 .load(&info.target, &self.source.cache_root.join("artifacts"))
                 .await?,
-            self.hashline,
+            self.edit_mode,
         );
         let (tools, heel) = futures::try_join!(
             bundle.prepare_remote(&transport, &info.cache_root),
@@ -295,7 +296,7 @@ impl ToolEnvironments {
             },
             distribution,
             cache_root,
-            false,
+            EditMode::Patch,
         )
     }
 }

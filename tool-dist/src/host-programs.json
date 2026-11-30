@@ -51,78 +51,78 @@
     },
     {
       "tool": "heel",
-      "version": "0.10.1",
+      "version": "0.10.5",
       "target": {
         "os": "macos",
         "arch": "aarch64"
       },
-      "url": "https://github.com/May-Agent/heel/releases/download/heel-v0.10.1/heel-aarch64-apple-darwin",
-      "sha256": "74be3a57e6b597aef483a5223246d0dd173dcf599d5312c10d9ee2e13adce63c",
+      "url": "https://github.com/May-Agent/heel/releases/download/heel-v0.10.5/heel-aarch64-apple-darwin",
+      "sha256": "b04ee67fbb99aa061a6e3678dc5e9da94bee8501d52ccf3cf8f754ce5184157a",
       "encoding": {
         "format": "executable"
       },
-      "executable_sha256": "74be3a57e6b597aef483a5223246d0dd173dcf599d5312c10d9ee2e13adce63c",
-      "size": 4130928
+      "executable_sha256": "b04ee67fbb99aa061a6e3678dc5e9da94bee8501d52ccf3cf8f754ce5184157a",
+      "size": 4775328
     },
     {
       "tool": "heel",
-      "version": "0.10.1",
+      "version": "0.10.5",
       "target": {
         "os": "linux",
         "arch": "aarch64"
       },
-      "url": "https://github.com/May-Agent/heel/releases/download/heel-v0.10.1/heel-aarch64-unknown-linux-gnu",
-      "sha256": "75667a4d8cb988c016494b4ca5c24ae776d58918fbd16a94ff7f42ffdae02094",
+      "url": "https://github.com/May-Agent/heel/releases/download/heel-v0.10.5/heel-aarch64-unknown-linux-gnu",
+      "sha256": "361235d987657a5d545a996916e6191fae812c86de415883886159351ba2cf7f",
       "encoding": {
         "format": "executable"
       },
-      "executable_sha256": "75667a4d8cb988c016494b4ca5c24ae776d58918fbd16a94ff7f42ffdae02094",
-      "size": 4596960
+      "executable_sha256": "361235d987657a5d545a996916e6191fae812c86de415883886159351ba2cf7f",
+      "size": 9643304
     },
     {
       "tool": "heel",
-      "version": "0.10.1",
+      "version": "0.10.5",
       "target": {
         "os": "linux",
         "arch": "x86_64"
       },
-      "url": "https://github.com/May-Agent/heel/releases/download/heel-v0.10.1/heel-x86_64-unknown-linux-gnu",
-      "sha256": "022684b48d70d7e986ecb8f058c791271a945b9c263968f46b0907e6cd021849",
+      "url": "https://github.com/May-Agent/heel/releases/download/heel-v0.10.5/heel-x86_64-unknown-linux-gnu",
+      "sha256": "ab323996480b9ff37f53e36720f39f58df1a7e2fb37844d2471f205e96f57b8a",
       "encoding": {
         "format": "executable"
       },
-      "executable_sha256": "022684b48d70d7e986ecb8f058c791271a945b9c263968f46b0907e6cd021849",
-      "size": 5132184
+      "executable_sha256": "ab323996480b9ff37f53e36720f39f58df1a7e2fb37844d2471f205e96f57b8a",
+      "size": 10064864
     },
     {
       "tool": "heel",
-      "version": "0.10.1",
+      "version": "0.10.5",
       "target": {
         "os": "windows",
         "arch": "aarch64"
       },
-      "url": "https://github.com/May-Agent/heel/releases/download/heel-v0.10.1/heel-aarch64-pc-windows-msvc.exe",
-      "sha256": "428a6b3e2140b00b24740b756ce5607dffed78dd48fc8062f5eae6d5e4ebeb07",
+      "url": "https://github.com/May-Agent/heel/releases/download/heel-v0.10.5/heel-aarch64-pc-windows-msvc.exe",
+      "sha256": "3fd534c2759ead271b009cd2311a2f8439ee07a73fd79011e6efd04779d05c18",
       "encoding": {
         "format": "executable"
       },
-      "executable_sha256": "428a6b3e2140b00b24740b756ce5607dffed78dd48fc8062f5eae6d5e4ebeb07",
-      "size": 4672000
+      "executable_sha256": "3fd534c2759ead271b009cd2311a2f8439ee07a73fd79011e6efd04779d05c18",
+      "size": 4712960
     },
     {
       "tool": "heel",
-      "version": "0.10.1",
+      "version": "0.10.5",
       "target": {
         "os": "windows",
         "arch": "x86_64"
       },
-      "url": "https://github.com/May-Agent/heel/releases/download/heel-v0.10.1/heel-x86_64-pc-windows-msvc.exe",
-      "sha256": "721fc67c7d5f70bf487a7a21abd4aef1f6ca8d9a933202af1b6bf64908eea510",
+      "url": "https://github.com/May-Agent/heel/releases/download/heel-v0.10.5/heel-x86_64-pc-windows-msvc.exe",
+      "sha256": "476d462977714e453de5e67dbdbad4ea1395216f16fb192b44b7a509f7857ae2",
       "encoding": {
         "format": "executable"
       },
-      "executable_sha256": "721fc67c7d5f70bf487a7a21abd4aef1f6ca8d9a933202af1b6bf64908eea510",
-      "size": 5537280
+      "executable_sha256": "476d462977714e453de5e67dbdbad4ea1395216f16fb192b44b7a509f7857ae2",
+      "size": 5602816
     },
     {
       "tool": "podman",

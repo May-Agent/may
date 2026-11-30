@@ -35,7 +35,7 @@ aither-models = { version = "0.31.0", default-features = false }
 aither-mcp = { version = "0.31.0", default-features = false, features = ["client", "http"] }
 aither-copilot = { version = "0.31.0", default-features = false }
 aither-codex = { version = "0.31.0", default-features = false }
-heel = { version = "0.10.1", default-features = false }
+heel = { version = "0.10.5", default-features = false }
 # ACP agents as subagents (`/connect`); its CLI and second SQLite stay off.
 acpsub = { git = "https://github.com/lexoliu/acpsub", branch = "dev", default-features = false }
 

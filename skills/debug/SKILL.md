@@ -10,7 +10,10 @@ requires-command: debug
 
 ## Choosing how to start
 
-- **Native binaries (Rust, C, C++)**:
+- **One-shot crash / segfault / abort diagnosis (fastest — start here for crashes)**:
+  - `debug crash ./target/debug/app -- arg1 arg2` (optional `--timeout-ms`, `--disasm-lines`, `--cwd`, `--env KEY=VAL`, `--adapter`).
+  - Launches the program inside the sandbox, runs until it crashes or exits, captures signal, faulting PC/address, backtrace, source snippet, general-purpose registers, disassembly, and bounded `stdout`/`stderr` in a single call, then cleans up automatically.
+- **Native binaries (Rust, C, C++) — interactive stepping & breakpoints**:
   - Launch a binary inside the session sandbox while the host broker runs `lldb-dap` (or `gdb --interpreter=dap`):
     `debug launch ./target/debug/app --stop-on-entry -- arg1 arg2`
   - Attach to an already-running background job by its real PID from `terminal`:
