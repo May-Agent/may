@@ -1335,7 +1335,7 @@ const fn sed_in_place_replacement(edit_mode: EditMode) -> &'static str {
 /// Records every `grep`, `awk`, `find`, debugger, or targeted `sed -i` command
 /// `script`'s own shell invokes.
 fn record_host_commands(script: &ShellScript, notices: &HostCommandNotices, edit_mode: EditMode) {
-    let table = if edit_mode.uses_hashline() {
+    let table = if edit_mode.auto_rewrites_reads() {
         &HASHLINE_HOST_COMMANDS
     } else {
         &HOST_COMMANDS

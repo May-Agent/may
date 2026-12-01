@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 ///   `edit`; `apply_patch` is omitted from the tool bundle and bypassing
 ///   `edit` raises a one-shot alert.
 /// - [`EditMode::Hybrid`]: both `apply_patch` and hashline `search`/`edit` are
-///   available together, with bare reads auto-rewritten to `search` so the
-///   model can use either editor freely.
+///   available together; bare reads stay verbatim for `apply_patch` while
+///   `search` is invoked explicitly when preparing `edit` anchors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EditMode {
@@ -42,11 +42,21 @@ impl EditMode {
         matches!(self, Self::Patch | Self::Hybrid)
     }
 
-    /// Whether hashline `search`/`edit` binaries, bare-read rewriting, and
-    /// `rag` renaming of semantic code search are active (`Hashline` and `Hybrid`).
+    /// Whether hashline `search`/`edit` binaries and `rag` renaming of semantic
+    /// code search are active (`Hashline` and `Hybrid`).
     #[must_use]
     pub const fn uses_hashline(self) -> bool {
         matches!(self, Self::Hashline | Self::Hybrid)
+    }
+
+    /// Whether bare read commands (`cat`/`head`/`tail`/`sed`/`rg`/`nl`) are
+    /// automatically rewritten into `search …` (`Hashline` only).
+    ///
+    /// In `Hybrid`, bare reads remain verbatim so `apply_patch` context is not
+    /// polluted by `N#HH|` anchors; `search` is invoked explicitly when needed.
+    #[must_use]
+    pub const fn auto_rewrites_reads(self) -> bool {
+        matches!(self, Self::Hashline)
     }
 
     /// Whether `apply_patch` must be stripped from the prepared tool bundle
@@ -80,16 +90,19 @@ mod tests {
 
         assert!(EditMode::Patch.uses_apply_patch());
         assert!(!EditMode::Patch.uses_hashline());
+        assert!(!EditMode::Patch.auto_rewrites_reads());
         assert!(!EditMode::Patch.strips_apply_patch());
         assert!(!EditMode::Patch.enforces_hashline_only());
 
         assert!(!EditMode::Hashline.uses_apply_patch());
         assert!(EditMode::Hashline.uses_hashline());
+        assert!(EditMode::Hashline.auto_rewrites_reads());
         assert!(EditMode::Hashline.strips_apply_patch());
         assert!(EditMode::Hashline.enforces_hashline_only());
 
         assert!(EditMode::Hybrid.uses_apply_patch());
         assert!(EditMode::Hybrid.uses_hashline());
+        assert!(!EditMode::Hybrid.auto_rewrites_reads());
         assert!(!EditMode::Hybrid.strips_apply_patch());
         assert!(!EditMode::Hybrid.enforces_hashline_only());
     }

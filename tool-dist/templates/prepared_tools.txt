@@ -3,7 +3,7 @@ These commands are already on PATH in the initialized execution environment:
 {% for tool in tools %}- {{ tool.listed_name() }}
 {% endfor %}
 {% if edit_mode.uses_hashline() %}### Hashline `search` and `edit`
-- Read files with `search sed`/`search rg`/`search cat`/`search head`/`search tail`/`search nl`/`search sg` (`--lang <lang>`) for `[PATH]` headers and `N#HH|content` anchors; bare `rg`/`sed -n`/`cat`/`head`/`tail`/`nl` are auto-rewritten to `search …` unless `raw: true`.
+- Read files with `search sed`/`search rg`/`search cat`/`search head`/`search tail`/`search nl`/`search sg` (`--lang <lang>`) for `[PATH]` headers and `N#HH|content` anchors{% if edit_mode.auto_rewrites_reads() %}; bare `rg`/`sed -n`/`cat`/`head`/`tail`/`nl` are auto-rewritten to `search …` unless `raw: true`{% else %} when preparing `edit` anchors (bare `rg`/`sed -n`/`cat`/`head`/`tail`/`nl` stay verbatim for `apply_patch`){% endif %}.
 - Edit with `edit <<'PATCH'` using `[PATH]` sections and `N#HH` anchors copied from `search` (mismatched hashes reject the whole patch with live lines).
 - Ops (`:` headers take `+TEXT` verbatim, no `N#HH|` prefix; `+` = blank line; no `-old` rows):
   - `PUT N#HH:` / `PUT N#HH.=M#KK:` / `PUT N#HH*:` replace line / range / block

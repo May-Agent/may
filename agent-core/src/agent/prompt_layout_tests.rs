@@ -369,9 +369,9 @@ async fn hashline_mode_injects_syntax_and_alerts_on_edit_bypass_only_when_enable
             background: false,
         };
         async move {
-            let _ = tool
-                .call(args, aither_core::llm::tool::ToolContext::default())
-                .await;
+            tool.call(args, aither_core::llm::tool::ToolContext::default())
+                .await
+                .expect("terminal call succeeds")
         }
     };
 
@@ -490,8 +490,9 @@ async fn hashline_mode_injects_syntax_and_alerts_on_edit_bypass_only_when_enable
     );
 
     // 3. In `Hybrid` mode, both `apply_patch` and `edit` syntax appear in the
-    //    prompt and `<editing>` names both, while hashline-only edit-bypass
-    //    enforcement stays off so `apply_patch` is first-class.
+    //    prompt and `<editing>` names both, while bare reads stay verbatim (no
+    //    auto-rewrite to `search`) and hashline-only edit-bypass enforcement
+    //    stays off so `apply_patch` is first-class.
     let mut hybrid_config = saved_config(&stub, None);
     hybrid_config.experimental.edit_mode = may_protocol::edit_mode::EditMode::Hybrid;
     let mut hybrid = Box::pin(Session::start_with_runtime(&hybrid_config)).await;
@@ -502,15 +503,27 @@ async fn hashline_mode_injects_syntax_and_alerts_on_edit_bypass_only_when_enable
         "sed -i",
         "edit <<'PATCH'",
         "*** Begin Patch",
+        "stay verbatim for `apply_patch`",
     ] {
         assert!(
             hybrid_prefix.contains(expected),
             "hybrid session prompt missing `{expected}`:\n{hybrid_prefix}"
         );
     }
+    assert!(
+        !hybrid_prefix.contains("auto-rewritten to `search"),
+        "hybrid session prompt must not claim bare reads are auto-rewritten:\n{hybrid_prefix}"
+    );
     std::fs::write(hybrid.agent.sandbox_dir().join("existing.py"), "x = 1\n")
         .expect("write existing.py");
-    run_terminal(&hybrid, "cat <<'EOF' > existing.py\nx = 2\nEOF\n").await;
+    let hybrid_read = format!("{:?}", run_terminal(&hybrid, "cat existing.py").await);
+    assert!(
+        hybrid_read.contains("x = 1")
+            && !hybrid_read.contains("Auto-rewrote")
+            && !hybrid_read.contains("1#"),
+        "hybrid bare `cat` must stay verbatim without hashline rewrite: {hybrid_read}"
+    );
+    let _ = run_terminal(&hybrid, "cat <<'EOF' > existing.py\nx = 2\nEOF\n").await;
     let hybrid_messages = hybrid
         .agent
         .preview_request_messages("continue", [])
