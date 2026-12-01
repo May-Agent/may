@@ -367,8 +367,13 @@ async fn the_scripts_own_shell_allows_host_grep_awk_or_find_and_records_notices(
         );
         assert_eq!(recorded[0].name, name);
     }
-    // In hashline and hybrid modes, `grep` steers toward `search rg` so results carry `N#HH` anchors.
-    for mode in [EditMode::Hashline, EditMode::Hybrid] {
+    // In hashline mode, `grep` steers toward `search rg` so results carry `N#HH` anchors.
+    // In patch and hybrid modes, bare reads stay verbatim so `grep` steers toward `rg`.
+    for (mode, expected_replacement) in [
+        (EditMode::Hashline, "`search rg`"),
+        (EditMode::Hybrid, "`rg`"),
+        (EditMode::Patch, "`rg`"),
+    ] {
         let notices = HostCommandNotices::default();
         let policy = ManagedShellCommands::with_edit_mode(notices.clone(), mode);
         assert_eq!(
@@ -378,7 +383,7 @@ async fn the_scripts_own_shell_allows_host_grep_awk_or_find_and_records_notices(
         let recorded = notices.take_all();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].name, "grep");
-        assert_eq!(recorded[0].replacement, "`search rg`");
+        assert_eq!(recorded[0].replacement, expected_replacement);
     }
     for script in [
         "rg x file",
