@@ -13,12 +13,13 @@ requires-command: debug
 - **One-shot crash / segfault / abort diagnosis (fastest — start here for crashes)**:
   - `debug crash ./target/debug/app -- arg1 arg2` (optional `--timeout-ms`, `--disasm-lines`, `--cwd`, `--env KEY=VAL`, `--adapter`).
   - Launches the program inside the sandbox, runs until it crashes or exits, captures signal, faulting PC/address, backtrace, source snippet, general-purpose registers, disassembly, and bounded `stdout`/`stderr` in a single call, then cleans up automatically.
+  - On Linux without `lldb-dap`, falls back to `gdb -batch` automatically when host `gdb` is older than 14. For Python (`python3` / `script.py`) targets, uses the native debugger by default to capture native C/extension crashes (pass `--adapter debugpy` for pure Python exception inspection).
 - **Native binaries (Rust, C, C++) — interactive stepping & breakpoints**:
-  - Launch a binary inside the session sandbox while the host broker runs `lldb-dap` (or `gdb --interpreter=dap`):
+  - Launch a binary inside the session sandbox while the host broker runs `lldb-dap` (or `gdb --interpreter=dap`, requiring `gdb >= 14`):
     `debug launch ./target/debug/app --stop-on-entry -- arg1 arg2`
   - Attach to an already-running background job by its real PID from `terminal`:
     `debug attach <pid>`
-  - On macOS, `lldb-dap` is resolved from `PATH` or `xcrun -f lldb-dap` (Xcode Command Line Tools). On Linux, `lldb-dap` or `gdb --interpreter=dap` is used.
+  - On macOS, `lldb-dap` is resolved from `PATH` or `xcrun -f lldb-dap` (Xcode Command Line Tools). On Linux, `lldb-dap` or `gdb >= 14` (`--interpreter=dap`) is used.
 - **Go (`dlv`)**:
   - Launch or attach with `--adapter dlv` (runs `dlv dap` on the host while the target runs in the sandbox), or start `dlv dap --listen=127.0.0.1:<port>` and attach with `debug connect 127.0.0.1:<port>`.
 - **Python (`debugpy`)**:

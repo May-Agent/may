@@ -3597,7 +3597,7 @@ async fn subagent_cannot_write_tasks_md_but_the_main_agent_can() {
 async fn subagent_without_a_commit_grant_cannot_commit_in_a_worktree() {
     let (files, mock) = run_subagent_probe(SubagentProbe {
         setup: WORKTREE_SETUP,
-        launch: "subagent general --prompt-file prompt.md --worktrees \"$PWD/wt\"",
+        launch: "subagent general --prompt-file prompt.md --write \"$PWD/wt\"",
         child_script: CHILD_COMMIT,
         final_script: WORKTREE_FINAL,
     })
@@ -3727,7 +3727,7 @@ async fn subagent_without_a_subcommand_fails_with_the_list() {
 async fn each_subcommand_runs_on_its_model_and_only_general_writes_the_workspace() {
     let (files, mock) = run_subagent_probe(SubagentProbe {
         setup: WORKTREE_SETUP,
-        launch: "for name in explore research audit review plan; do\n  subagent $name --prompt-file prompt.md > sub.$name 2>&1\ndone\nsubagent general --prompt-file prompt.md --worktrees \"$PWD/wt\" > sub.general 2>&1",
+        launch: "for name in explore research audit review plan; do\n  subagent $name --prompt-file prompt.md > sub.$name 2>&1\ndone\nsubagent general --prompt-file prompt.md --write \"$PWD/wt\" > sub.general 2>&1",
         child_script: "echo x > ../../workspace.txt; echo WORKSPACE_RC=$?; echo y > scratch.txt; echo SCRATCH_RC=$?; echo z > ../../wt/f.txt; echo WORKTREE_RC=$?",
         final_script: "echo MAIN_FINAL",
     })

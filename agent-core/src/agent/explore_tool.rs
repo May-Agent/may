@@ -74,7 +74,7 @@ where
             agent: None,
             model: None,
             tier: None,
-            worktrees: Vec::new(),
+            write: Vec::new(),
             commit_worktrees: Vec::new(),
         };
         self.subagent.call(call, cx).await

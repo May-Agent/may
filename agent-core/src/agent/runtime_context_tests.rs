@@ -443,6 +443,7 @@ fn capabilities_list_subagents_in_their_current_form() {
     let prompt = render_capabilities(&[], &Parameters::default());
     assert!(prompt.contains("`subagent <name> \"<brief>\"`"), "{prompt}");
     assert!(prompt.contains("`--prompt-file <path>`"), "{prompt}");
+    assert!(prompt.contains("`--write <dir>`"), "{prompt}");
     assert!(prompt.contains("`explore \"<brief>\"`"), "{prompt}");
     assert!(prompt.contains("- explore: "), "{prompt}");
     assert!(prompt.contains("- fork: "), "{prompt}");
@@ -933,6 +934,7 @@ fn subagent_instructions_report_to_the_parent_and_never_the_user() {
     // its parent's decision, and secrets stay secret.
     assert!(
         text.contains("the agent that launched you approves")
+            && text.contains("the directories it granted you")
             && text.contains("Stored secrets: API_KEY"),
         "{text}"
     );

@@ -1,5 +1,5 @@
 <permissions>
-- You read what the agent that launched you can read, and you write only your working directory and the worktrees it granted you.
+- You read what the agent that launched you can read, and you write only your working directory and the directories it granted you.
 {% if home.is_local() %}{% if non_interactive %}- This session is non-interactive: `unsafe` mode is unavailable. If a step is genuinely blocked by sandbox permissions, report the blocker to your parent instead of requesting `unsafe`.
 {% else %}- `unsafe` mode runs a command on the host outside the sandbox once the agent that launched you approves it. When the sandbox blocks a step of the work, run that step in `unsafe` mode: its approval prompt is your parent's decision.
 {% endif %}- This is the user's real machine: surface anything destructive, irreversible or visible outside it in your report instead of doing it silently.
