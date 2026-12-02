@@ -1,6 +1,6 @@
 //! What the `subagent` command tells the model, one typed template each.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use aither_sandbox::{CommitLedger, CommitLedgerError, CommitMark, SubagentCommit};
 use askama::Template;
@@ -61,6 +61,9 @@ pub struct SubagentResult<'a> {
     pub commits: Option<&'a CommitListing>,
     /// The working copies its space was prepared with.
     pub working_copies: &'a [PathBuf],
+    /// The subagent's isolated space path when it ran without git working
+    /// copies and wrote non-framework files there.
+    pub space_outputs: Option<&'a Path>,
     /// The diff it left in the granted and cloned worktrees; `None` when it
     /// had none.
     pub diff: Option<&'a [super::diff::WorktreeDiff]>,
@@ -89,6 +92,9 @@ pub struct SubagentError<'a> {
     pub commits: Option<&'a CommitListing>,
     /// The working copies its space was prepared with.
     pub working_copies: &'a [PathBuf],
+    /// The subagent's isolated space path when it ran without git working
+    /// copies and wrote non-framework files there.
+    pub space_outputs: Option<&'a Path>,
     /// The tail of its conversation.
     pub history: &'a [HistoryEntry],
 }
@@ -294,6 +300,7 @@ mod tests {
             },
             commits: None,
             working_copies: &copies,
+            space_outputs: None,
             diff: None,
         });
         assert!(
@@ -301,6 +308,80 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("/space/repo"), "{text}");
+    }
+
+    #[test]
+    fn a_result_reports_space_outputs_only_when_present() {
+        let without = render(&SubagentResult {
+            subagent: "general",
+            outcome: SubagentReport::Completed {
+                tier: Some("balanced"),
+                model: Some("m"),
+                result: "Done.",
+                id: "amber",
+                cache_bound: true,
+                alert: None,
+            },
+            commits: None,
+            working_copies: &[],
+            space_outputs: None,
+            diff: None,
+        });
+        assert!(
+            !without.contains("Files it wrote stay in its isolated space:"),
+            "{without}"
+        );
+
+        let space = Path::new("/session/subagent-spaces/run-1");
+        let with = render(&SubagentResult {
+            subagent: "general",
+            outcome: SubagentReport::Completed {
+                tier: Some("balanced"),
+                model: Some("m"),
+                result: "Done.",
+                id: "amber",
+                cache_bound: true,
+                alert: None,
+            },
+            commits: None,
+            working_copies: &[],
+            space_outputs: Some(space),
+            diff: None,
+        });
+        assert!(
+            with.contains(
+                "\n\nFiles it wrote stay in its isolated space: /session/subagent-spaces/run-1"
+            ),
+            "{with}"
+        );
+
+        let error_without = render(&SubagentError {
+            subagent: "general",
+            error: "boom",
+            commits: None,
+            working_copies: &[],
+            space_outputs: None,
+            history: &[],
+        });
+        assert!(
+            !error_without.contains("Files it wrote stay in its isolated space:"),
+            "{error_without}"
+        );
+
+        let error_with = render(&SubagentError {
+            subagent: "general",
+            error: "boom",
+            commits: None,
+            working_copies: &[],
+            space_outputs: Some(space),
+            history: &[],
+        });
+        assert!(
+            error_with.contains(
+                "\n\nFiles it wrote stay in its isolated space: /session/subagent-spaces/run-1"
+            ),
+            "{error_with}"
+        );
     }
 
     #[test]

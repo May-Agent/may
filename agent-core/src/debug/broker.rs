@@ -3,11 +3,10 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aither_core::llm::{Approval, ApprovalRequest, Approver, ApproverFailure};
+use aither_core::llm::{Approval, ApprovalRequest, Approver, ApproverFailure, CommandStream};
 use aither_dap::transport::StreamTransport;
 use aither_dap::{
     AnyDapTransport, BoundedTail, ConnectMode, CrashFrame, CrashOutcome, CrashSnapshot,
@@ -19,8 +18,8 @@ use aither_dap::{
     VariablesView,
 };
 use aither_sandbox::{
-    Interpreter, Job, JobRead, Jobs, MediaResolution, Pipe, SandboxMode, SandboxedChild,
-    ServiceArgs, SpawnSpec, Stdio,
+    Interpreter, Job, JobRead, JobStatus, Jobs, MediaResolution, Pipe, SandboxMode, SandboxedChild,
+    ScriptResult, ServiceArgs, SpawnSpec, Stdio,
 };
 use askama::Template;
 use async_channel::{Receiver, Sender};
@@ -32,8 +31,11 @@ use serde_json::json;
 use crate::agent::permission::UNSANDBOXED_KIND;
 use crate::agent::pipe_tool::PriorJobs;
 use crate::debug::adapter::{
-    AdapterKind, resolve_native_adapter, select_adapter_for_attach, select_adapter_for_launch,
+    AdapterKind, ResolvedCrashAdapter, is_python_executable, is_python_script,
+    resolve_crash_adapter, resolve_native_adapter, select_adapter_for_attach,
+    select_adapter_for_crash, select_adapter_for_launch,
 };
+use crate::debug::gdb_batch;
 use crate::debug::process::{
     allocate_loopback_port, inspect_process_comm, parse_endpoint, resolve_debuggee_pid,
 };
@@ -653,7 +655,7 @@ impl DebugBroker {
         ctx: DebugCallContext,
         params: CrashParams,
     ) -> Result<DebugResult, DebugToolError> {
-        let kind = select_adapter_for_launch(&params.program, params.adapter.as_deref())
+        let kind = select_adapter_for_crash(&params.program, params.adapter.as_deref())
             .map_err(|err| DebugToolError::request_failed(err.to_string()))?;
         let shell = ctx.shell.clone().ok_or_else(|| {
             DebugToolError::request_failed(
@@ -685,16 +687,16 @@ impl DebugBroker {
             .await?;
             let job_pid = job.pid();
             let endpoint = format!("127.0.0.1:{port}");
-            let transport = match connect_with_retry(&shell, &endpoint, DEBUGPY_READY_TIMEOUT).await
-            {
-                Ok(transport) => transport,
-                Err(err) => {
-                    let _ = shell.jobs().kill(job_pid).await;
-                    return Err(DebugToolError::request_failed(format!(
-                        "failed to connect to debugpy on {endpoint}: {err}"
-                    )));
-                }
-            };
+            let connect_budget =
+                DEBUGPY_READY_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+            let transport =
+                match connect_debugpy_with_retry(&shell, &job, &endpoint, connect_budget).await {
+                    Ok(transport) => transport,
+                    Err(err) => {
+                        let _ = shell.jobs().kill(job_pid).await;
+                        return Err(err);
+                    }
+                };
             let config = DebugSessionConfig::new(AdapterKind::Debugpy.adapter_id())
                 .with_target(params.program.clone())
                 .with_target_pid(job_pid);
@@ -731,13 +733,63 @@ impl DebugBroker {
                 outcome,
             )
         } else {
-            let resolved = resolve_native_adapter(kind, params.adapter.is_none())
+            let (launch_program, launch_args): (String, Vec<String>) =
+                if is_python_script(&params.program) {
+                    let mut wrapped = Vec::with_capacity(params.args.len() + 1);
+                    wrapped.push(params.program.clone());
+                    wrapped.extend(params.args.iter().cloned());
+                    ("python3".to_owned(), wrapped)
+                } else {
+                    (params.program.clone(), params.args.clone())
+                };
+            let resolved_crash = resolve_crash_adapter(kind, params.adapter.is_none())
                 .await
                 .map_err(|err| DebugToolError::request_failed(err.to_string()))?;
+
+            let resolved = match resolved_crash {
+                ResolvedCrashAdapter::GdbBatch {
+                    program: gdb_path, ..
+                } => {
+                    let script = build_native_launch_script(
+                        AdapterKind::GdbDap,
+                        &launch_program,
+                        &launch_args,
+                        effective_cwd.as_deref(),
+                        &params.env,
+                    );
+                    let job = spawn_sandboxed_target(
+                        &shell,
+                        ctx.launch_mode,
+                        format!("debug crash {}", params.program),
+                        script,
+                    )
+                    .await?;
+                    let job_pid = job.pid();
+                    let host_attach_pid = if ctx.launch_mode == SandboxMode::Unsandboxed {
+                        job_pid
+                    } else {
+                        resolve_sandbox_to_host_pid(Some(&shell), job_pid).await
+                    };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let snapshot = gdb_batch::run_gdb_batch_crash(
+                        &gdb_path,
+                        host_attach_pid,
+                        &job,
+                        &shell.jobs(),
+                        &params.program,
+                        params.disasm_lines,
+                        remaining,
+                    )
+                    .await?;
+                    return Ok(DebugResult::Crash(Box::new(snapshot)));
+                }
+                ResolvedCrashAdapter::Dap(resolved) => resolved,
+            };
+
             let script = build_native_launch_script(
-                kind,
-                &params.program,
-                &params.args,
+                resolved.kind,
+                &launch_program,
+                &launch_args,
                 effective_cwd.as_deref(),
                 &params.env,
             );
@@ -811,9 +863,8 @@ impl DebugBroker {
             )
         };
 
-        let snapshot = collect_crash_snapshot(
+        let mut snapshot = collect_crash_snapshot(
             &session,
-            &owned_job,
             adapter_kind,
             debugger_id,
             &params,
@@ -822,7 +873,15 @@ impl DebugBroker {
         .await;
 
         let _ = terminate_session_bounded(&session, adapter_kill.as_ref()).await;
-        let _ = owned_job.jobs.kill(owned_job.job_pid).await;
+        let already_exited = matches!(snapshot.outcome, CrashOutcome::Exited { .. });
+        let (job_stdout, job_stderr) =
+            collect_crash_job_streams(&owned_job.jobs, &owned_job.job, already_exited).await;
+        if snapshot.stdout.is_none() {
+            snapshot.stdout = job_stdout;
+        }
+        if snapshot.stderr.is_none() {
+            snapshot.stderr = job_stderr;
+        }
 
         Ok(DebugResult::Crash(Box::new(snapshot)))
     }
@@ -854,13 +913,18 @@ impl DebugBroker {
         let job_pid = job.pid();
         let endpoint = format!("127.0.0.1:{port}");
 
-        let transport = match connect_with_retry(&shell, &endpoint, DEBUGPY_READY_TIMEOUT).await {
+        let transport = match connect_debugpy_with_retry(
+            &shell,
+            &job,
+            &endpoint,
+            DEBUGPY_READY_TIMEOUT,
+        )
+        .await
+        {
             Ok(transport) => transport,
             Err(err) => {
                 let _ = shell.jobs().kill(job_pid).await;
-                return Err(DebugToolError::request_failed(format!(
-                    "failed to connect to debugpy on {endpoint} (ensure `debugpy` is installed via `uv pip install debugpy`): {err}"
-                )));
+                return Err(err);
             }
         };
 
@@ -1565,7 +1629,6 @@ struct CrashParams {
 
 async fn collect_crash_snapshot(
     session: &DebugSession,
-    owned_job: &OwnedDebugJob,
     adapter_kind: AdapterKind,
     debugger_id: String,
     params: &CrashParams,
@@ -1644,7 +1707,7 @@ async fn collect_crash_snapshot(
         }
     }
 
-    let mut output_snap = match session
+    let output_snap = match session
         .handle_command(&DebugArgs::Output {
             category: Some(OutputCategory::All),
             tail: Some(200),
@@ -1660,14 +1723,6 @@ async fn collect_crash_snapshot(
             dropped_bytes: 0,
         },
     };
-    supplement_job_stdout(
-        &mut output_snap,
-        owned_job,
-        OutputCategory::All,
-        Some(200),
-        false,
-    )
-    .await;
     let mut stdout_buf = String::new();
     let mut stderr_buf = String::new();
     for entry in &output_snap.entries {
@@ -1781,7 +1836,7 @@ fn extract_fault_address(description: Option<&str>, text: Option<&str>) -> Optio
     None
 }
 
-fn parse_disassembly_lines(raw: &str, max_lines: usize) -> Vec<DisassemblyLine> {
+pub(crate) fn parse_disassembly_lines(raw: &str, max_lines: usize) -> Vec<DisassemblyLine> {
     let mut lines = Vec::new();
     for line in raw.lines() {
         if lines.len() >= max_lines {
@@ -1843,18 +1898,20 @@ fn build_debugpy_launch_script(
         }
     }
     exec_tokens.push("exec".to_owned());
-    exec_tokens.push("python3".to_owned());
+    // If caller passed a Python interpreter (for example `python3` or `/usr/bin/python3.10`),
+    // launch `debugpy` with that interpreter instead of duplicating `python3`.
+    let is_py_exec = is_python_executable(program);
+    if is_py_exec {
+        exec_tokens.push(shell_escape::escape(Cow::Borrowed(program)).into_owned());
+    } else {
+        exec_tokens.push("python3".to_owned());
+    }
     exec_tokens.push("-m".to_owned());
     exec_tokens.push("debugpy".to_owned());
     exec_tokens.push("--listen".to_owned());
     exec_tokens.push(format!("127.0.0.1:{port}"));
     exec_tokens.push("--wait-for-client".to_owned());
-    // If caller passed `python3 script.py`, avoid duplicating `python3`.
-    let base = Path::new(program)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(program);
-    if !matches!(base, "python" | "python3") {
+    if !is_py_exec {
         exec_tokens.push(shell_escape::escape(Cow::Borrowed(program)).into_owned());
     }
     for arg in args {
@@ -1864,22 +1921,164 @@ fn build_debugpy_launch_script(
     parts.join(" && ")
 }
 
-async fn connect_with_retry(
+/// Tears down (if still running) a one-shot `debug crash` job and returns its
+/// bounded separated `(stdout, stderr)` tails.
+pub(crate) async fn collect_crash_job_streams(
+    jobs: &Jobs,
+    job: &Job,
+    already_exited: bool,
+) -> (Option<BoundedTail>, Option<BoundedTail>) {
+    if already_exited {
+        let waited = futures_lite::future::or(async { job.wait().await.ok() }, async {
+            async_io::Timer::after(Duration::from_millis(500)).await;
+            None
+        })
+        .await;
+        if let Some(result) = waited {
+            return extract_script_result_tails(&result).await;
+        }
+    }
+
+    let _ = jobs.kill(job.pid()).await;
+    let waited = futures_lite::future::or(async { job.wait().await.ok() }, async {
+        async_io::Timer::after(Duration::from_secs(2)).await;
+        None
+    })
+    .await;
+    if let Some(result) = waited {
+        return extract_script_result_tails(&result).await;
+    }
+
+    let fallback = match job.read(0, DEFAULT_CRASH_OUTPUT_MAX_BYTES).await {
+        Ok(JobRead::Delta(delta)) if !delta.bytes.is_empty() => {
+            let text = String::from_utf8_lossy(&delta.bytes);
+            BoundedTail::from_str_bounded(&text, DEFAULT_CRASH_OUTPUT_MAX_BYTES)
+        }
+        _ => None,
+    };
+    (fallback, None)
+}
+
+async fn extract_script_result_tails(
+    result: &ScriptResult,
+) -> (Option<BoundedTail>, Option<BoundedTail>) {
+    let stdout_text = read_command_stream_text(&result.stdout).await;
+    let stdout = BoundedTail::from_str_bounded(&stdout_text, DEFAULT_CRASH_OUTPUT_MAX_BYTES);
+    let stderr = match &result.stderr {
+        Some(stream) => {
+            let stderr_text = read_command_stream_text(stream).await;
+            BoundedTail::from_str_bounded(&stderr_text, DEFAULT_CRASH_OUTPUT_MAX_BYTES)
+        }
+        None => None,
+    };
+    (stdout, stderr)
+}
+
+async fn read_command_stream_text(stream: &CommandStream) -> String {
+    match stream {
+        CommandStream::Inline { text } => text.clone(),
+        CommandStream::Stored { file, preview, .. } => {
+            async_fs::read(&file.path).await.map_or_else(
+                |_| preview.clone(),
+                |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+            )
+        }
+        CommandStream::Image { .. } => String::new(),
+    }
+}
+
+async fn connect_debugpy_with_retry(
     shell: &SessionShell,
+    job: &Job,
     endpoint: &str,
     timeout: Duration,
 ) -> Result<AnyDapTransport, DebugToolError> {
     let deadline = Instant::now() + timeout;
     loop {
+        if let Some(exit_err) = check_debugpy_job_exited(job, endpoint).await {
+            return Err(exit_err);
+        }
         match connect_endpoint(Some(shell), endpoint).await {
             Ok(transport) => return Ok(transport),
             Err(err) => {
+                if let Some(exit_err) = check_debugpy_job_exited(job, endpoint).await {
+                    return Err(exit_err);
+                }
                 if Instant::now() >= deadline {
-                    return Err(err);
+                    let snippet = read_job_output_snippet(job).await;
+                    return Err(DebugToolError::request_failed(
+                        format_debugpy_startup_error(
+                            &format!("failed to connect to debugpy on {endpoint}: {err}"),
+                            snippet.as_deref(),
+                        ),
+                    ));
                 }
                 async_io::Timer::after(STARTUP_POLL_INTERVAL).await;
             }
         }
+    }
+}
+
+async fn check_debugpy_job_exited(job: &Job, endpoint: &str) -> Option<DebugToolError> {
+    let info = job.info().await;
+    let reason = match info.status {
+        JobStatus::Running => return None,
+        JobStatus::Completed { exit_code, .. } => {
+            format!("debugpy exited with status {exit_code} before listening on {endpoint}")
+        }
+        JobStatus::Failed { error, .. } => {
+            format!("debugpy failed before listening on {endpoint}: {error}")
+        }
+        JobStatus::Killed { cause, .. } => {
+            format!("debugpy was terminated ({cause:?}) before listening on {endpoint}")
+        }
+    };
+    let snippet = collect_exited_job_diagnostic_snippet(job).await;
+    Some(DebugToolError::request_failed(
+        format_debugpy_startup_error(&reason, snippet.as_deref()),
+    ))
+}
+
+async fn collect_exited_job_diagnostic_snippet(job: &Job) -> Option<String> {
+    let waited = futures_lite::future::or(async { job.wait().await.ok() }, async {
+        async_io::Timer::after(Duration::from_millis(500)).await;
+        None
+    })
+    .await;
+    if let Some(result) = waited {
+        if let Some(stderr) = &result.stderr {
+            let text = read_command_stream_text(stderr).await;
+            if let Some(snippet) = bounded_diagnostic_snippet(&text) {
+                return Some(snippet);
+            }
+        }
+        let stdout = read_command_stream_text(&result.stdout).await;
+        if let Some(snippet) = bounded_diagnostic_snippet(&stdout) {
+            return Some(snippet);
+        }
+    }
+    read_job_output_snippet(job).await
+}
+
+async fn read_job_output_snippet(job: &Job) -> Option<String> {
+    if let Ok(JobRead::Delta(delta)) = job.read(0, 4096).await
+        && !delta.bytes.is_empty()
+    {
+        let text = String::from_utf8_lossy(&delta.bytes);
+        return bounded_diagnostic_snippet(&text);
+    }
+    None
+}
+
+fn bounded_diagnostic_snippet(raw: &str) -> Option<String> {
+    BoundedTail::from_str_bounded(raw.trim(), 1024).map(|tail| tail.text)
+}
+
+fn format_debugpy_startup_error(reason: &str, stderr_snippet: Option<&str>) -> String {
+    let guidance = "Install debugpy with `uv pip install debugpy`. For native C/extension crashes, run `debug crash` without `--adapter` (or pass `--adapter gdb` / `--adapter lldb-dap`).";
+    match stderr_snippet {
+        Some(snippet) if !snippet.is_empty() => format!("{reason}; stderr: {snippet}. {guidance}"),
+        _ => format!("{reason}. {guidance}"),
     }
 }
 
@@ -2062,7 +2261,6 @@ impl DapTransport for SandboxedChildTransport {
 mod sandbox_tests {
     use super::*;
     use crate::test_sandbox::TestTerminal;
-    use aither_sandbox::JobStatus;
 
     /// Verifies that a target started inside a confined `heel` sandbox can be
     /// attached to by real `pid` from the host `DebugBroker` without relaxing
@@ -2594,6 +2792,38 @@ while True:
         assert!(gdb_parsed[0].current);
         assert_eq!(gdb_parsed[0].address, "0x401126");
         assert_eq!(gdb_parsed[0].symbol_offset.as_deref(), Some("<crash+12>"));
+    }
+
+    #[test]
+    fn debugpy_launch_script_and_error_diagnostics_handle_versioned_python() {
+        let script = build_debugpy_launch_script(
+            5678,
+            "/usr/bin/python3.10",
+            &["app.py".to_owned(), "--flag".to_owned()],
+            None,
+            &[],
+        );
+        assert!(
+            script.starts_with(
+                "exec /usr/bin/python3.10 -m debugpy --listen 127.0.0.1:5678 --wait-for-client app.py --flag"
+            ),
+            "unexpected script: {script}"
+        );
+
+        let py_script = build_debugpy_launch_script(5678, "test.py", &[], None, &[]);
+        assert_eq!(
+            py_script,
+            "exec python3 -m debugpy --listen 127.0.0.1:5678 --wait-for-client test.py"
+        );
+
+        let msg = format_debugpy_startup_error(
+            "debugpy exited with status 1 before listening on 127.0.0.1:5678",
+            Some("/usr/bin/python3: No module named debugpy"),
+        );
+        assert!(msg.contains("No module named debugpy"), "{msg}");
+        assert!(msg.contains("uv pip install debugpy"), "{msg}");
+        assert!(msg.contains("--adapter gdb"), "{msg}");
+        assert!(msg.contains("--adapter lldb-dap"), "{msg}");
     }
 
     #[tokio::test]

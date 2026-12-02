@@ -266,7 +266,7 @@ struct Held<LLM: LanguageModel + 'static> {
 }
 
 impl<LLM: LanguageModel + 'static> Held<LLM> {
-    /// The directories a run's diff is taken of: the granted worktrees, then
+    /// The directories a run's diff is taken of: the granted directories, then
     /// the working copies the space was prepared with.
     fn diff_roots(&self) -> Vec<PathBuf> {
         self.granted
@@ -274,6 +274,22 @@ impl<LLM: LanguageModel + 'static> Held<LLM> {
             .chain(&self.working_copies)
             .cloned()
             .collect()
+    }
+
+    /// Whether this subagent is read-only (confined to inspecting the caller's
+    /// workspace).
+    const fn is_read_only(&self) -> bool {
+        self.readonly_workspace.is_some()
+    }
+
+    /// The subagent's own isolated space directory (`shell.working_dir()`).
+    fn space_dir(&self) -> Option<&Path> {
+        match &self.body {
+            Body::Agent(session) => Some(session.shell().working_dir().as_path()),
+            Body::External { shell, .. } => {
+                shell.as_ref().map(|shell| shell.working_dir().as_path())
+            }
+        }
     }
 }
 
@@ -657,7 +673,7 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
                 let definition = self.lookup(caller).resolve(name).await?;
                 if definition.access == SubagentAccess::ReadOnly && !grant.is_empty() {
                     anyhow::bail!(
-                        "subagent '{name}' is read-only: it writes only its own working directory and takes no `--worktrees` or `--commit-worktrees`"
+                        "subagent '{name}' is read-only: it writes only its own working directory and takes no `--write` or `--commit-worktrees`"
                     );
                 }
                 // A `model` pin is absolute: an agent defined as an opus 5.5
@@ -1240,11 +1256,22 @@ impl<LLM: LanguageModel + 'static> Finish<LLM> {
             }
         }
         // Whatever way the run ended, the commits it made and the diff it
-        // left in its worktrees are reported.
+        // left in its granted directories and working copies are reported.
         let commits = CommitListing::of(self.ledger.as_ref(), self.mark.as_ref()).await;
         let diffs = super::diff::diff(&settings.git, &self.baseline).await;
         let diff = (!diffs.is_empty()).then_some(diffs.as_slice());
         let working_copies = held.working_copies.clone();
+        let space_outputs = if working_copies.is_empty() && !held.is_read_only() {
+            if let Some(space) = held.space_dir().map(Path::to_path_buf)
+                && has_space_deliverables(&space).await
+            {
+                Some(space)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let failure = match outcome {
             RunOutcome::Completed { final_text } => {
@@ -1274,6 +1301,7 @@ impl<LLM: LanguageModel + 'static> Finish<LLM> {
                     },
                     commits: commits.as_ref(),
                     working_copies: &working_copies,
+                    space_outputs: space_outputs.as_deref(),
                     diff,
                 });
                 if let Some(card) = card {
@@ -1293,6 +1321,7 @@ impl<LLM: LanguageModel + 'static> Finish<LLM> {
                     outcome: SubagentReport::Cancelled,
                     commits: commits.as_ref(),
                     working_copies: &working_copies,
+                    space_outputs: space_outputs.as_deref(),
                     diff,
                 })));
             }
@@ -1315,6 +1344,7 @@ impl<LLM: LanguageModel + 'static> Finish<LLM> {
             error: &failure,
             commits: commits.as_ref(),
             working_copies: &working_copies,
+            space_outputs: space_outputs.as_deref(),
             history: &history,
         })))
     }
@@ -1352,6 +1382,72 @@ impl<LLM: LanguageModel + 'static> Finish<LLM> {
             tracing::warn!(%error, subagent = %self.name, "failed to deliver a parked run's result");
         }
     }
+}
+
+/// Top-level entries inside a subagent's isolated space that are created and
+/// managed by the harness rather than produced as deliverables.
+///
+/// `tmp` is intentionally not skipped: subagents write deliverables to
+/// `$TMPDIR` (`tmp/`), so an empty `tmp/` reports no deliverables while any
+/// file inside it does.
+const FRAMEWORK_SPACE_ENTRIES: [&str; 6] = [
+    ".gitconfig",
+    ".stages",
+    "tasks.md",
+    "outputs",
+    ".cache",
+    ".config",
+];
+
+/// Synchronous walk backing [`has_space_deliverables`].
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runs inside blocking::unblock off the async executor"
+)]
+fn has_space_deliverables_sync(space: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(space) else {
+        return false;
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| FRAMEWORK_SPACE_ENTRIES.contains(&name))
+        {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            dirs.push(entry.path());
+        } else {
+            return true;
+        }
+    }
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                dirs.push(entry.path());
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `space` contains any file outside harness-managed top-level entries.
+async fn has_space_deliverables(space: &Path) -> bool {
+    let space = space.to_path_buf();
+    blocking::unblock(move || has_space_deliverables_sync(&space)).await
 }
 
 /// The `AGENTS.md` blocks a named subagent's context starts with: the
@@ -1471,5 +1567,60 @@ mod tests {
             !rendered.contains("commit your work"),
             "read-only subagent prompt must not ask to commit: {rendered}"
         );
+    }
+
+    #[tokio::test]
+    async fn has_space_deliverables_skips_only_top_level_framework_entries() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let space = temp.path();
+
+        // Empty space has no deliverables.
+        assert!(!has_space_deliverables(space).await);
+
+        // Framework-managed entries and an empty `tmp/` directory report false.
+        std::fs::write(space.join(".gitconfig"), "[user]\nname = test\n").expect(".gitconfig");
+        std::fs::write(space.join("tasks.md"), "").expect("tasks.md");
+        for dir in [".stages", "outputs", ".cache/bun", ".config", "tmp"] {
+            std::fs::create_dir_all(space.join(dir)).expect("framework dir");
+        }
+        std::fs::write(space.join("outputs/a.txt"), "overflow").expect("outputs file");
+        std::fs::write(space.join(".stages/x"), "stage").expect("stages file");
+        std::fs::write(space.join(".cache/y"), "cache").expect("cache file");
+        std::fs::write(space.join(".config/z"), "config").expect("config file");
+        assert!(
+            !has_space_deliverables(space).await,
+            "framework-only space with empty tmp/ must report false"
+        );
+
+        // A file directly in `space` counts as a deliverable.
+        let root_file = space.join("foo.zig");
+        std::fs::write(&root_file, "const x = 1;\n").expect("root file");
+        assert!(
+            has_space_deliverables(space).await,
+            "file in space/foo.zig must report true"
+        );
+        std::fs::remove_file(root_file).expect("remove root file");
+        assert!(!has_space_deliverables(space).await);
+
+        // A file inside `tmp/` counts as a deliverable.
+        let tmp_file = space.join("tmp/foo.zig");
+        std::fs::write(&tmp_file, "const y = 2;\n").expect("tmp file");
+        assert!(
+            has_space_deliverables(space).await,
+            "file in space/tmp/foo.zig must report true"
+        );
+        std::fs::remove_file(tmp_file).expect("remove tmp file");
+        assert!(!has_space_deliverables(space).await);
+
+        // Framework entry names nested inside `tmp/` are still deliverables.
+        std::fs::create_dir_all(space.join("tmp/outputs")).expect("nested dir");
+        std::fs::write(space.join("tmp/outputs/report.txt"), "data").expect("nested file");
+        assert!(
+            has_space_deliverables(space).await,
+            "nested file under tmp/outputs must report true"
+        );
+
+        // Missing directory fails safely to false.
+        assert!(!has_space_deliverables(&space.join("does-not-exist")).await);
     }
 }

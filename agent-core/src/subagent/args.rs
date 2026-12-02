@@ -13,9 +13,11 @@ use serde::Deserialize;
 /// runs the subagent `<name>` names; run `subagent` alone to list the names that
 /// resolve. Its definition fixes its role prompt, its model and what it may
 /// write: every subagent reads the whole workspace and writes its own working
-/// directory, and one whose definition allows it also writes the worktrees you
-/// grant. Three names are reserved: `fork` continues your own context, `resume`
-/// continues a finished subagent, and `external` runs a connected agent.
+/// directory, and one whose definition allows it also writes the directories you
+/// grant with `--write` (plain directories or linked git worktrees, no commits)
+/// or commits in linked git worktrees with `--commit-worktrees`. Three names are
+/// reserved: `fork` continues your own context, `resume` continues a finished
+/// subagent, and `external` runs a connected agent.
 ///
 /// Pass the brief inline for concise single-turn calls, or `--prompt-file <path>`
 /// for long multi-line briefs; the two are mutually exclusive.
@@ -60,14 +62,14 @@ pub struct SubagentArgs {
     /// `resume` and `external`.
     #[serde(default)]
     pub tier: Option<super::tier::Tier>,
-    /// Directories, usually linked git worktrees you created, the subagent
-    /// may write besides its own space, when its definition lets it write
-    /// worktrees. Each must be inside what you can write. It cannot commit
+    /// Writable directories — plain directories or linked git worktrees — the
+    /// subagent may write besides its own space, when its definition allows
+    /// write grants. Each must be inside what you can write. It cannot commit
     /// in these.
     #[serde(default)]
-    pub worktrees: Vec<String>,
+    pub write: Vec<String>,
     /// Linked git worktrees the subagent may write and commit in, when its
-    /// definition lets it write worktrees. Each must be on a branch
+    /// definition allows write grants. Each must be on a branch
     /// `subagent/<id>/<name>` whose namespace `subagent/<id>/` holds no other
     /// branch. Every commit it makes is listed in its result.
     #[serde(default)]
@@ -122,14 +124,14 @@ pub enum Call<'a> {
 /// The directories a call asks to grant, as written.
 #[derive(Debug, Clone, Copy)]
 pub struct Requested<'a> {
-    worktrees: &'a [String],
+    write: &'a [String],
     commit_worktrees: &'a [String],
 }
 
 impl Requested<'_> {
     /// Whether nothing is granted.
     pub const fn is_empty(&self) -> bool {
-        self.worktrees.is_empty() && self.commit_worktrees.is_empty()
+        self.write.is_empty() && self.commit_worktrees.is_empty()
     }
 
     /// The writable and the committing directories, relative paths resolved
@@ -143,15 +145,15 @@ impl Requested<'_> {
             }
         };
         (
-            self.worktrees.iter().map(resolve).collect(),
+            self.write.iter().map(resolve).collect(),
             self.commit_worktrees.iter().map(resolve).collect(),
         )
     }
 
     /// The grant beyond the subagent's own space.
     pub fn grant(&self, working_dir: Option<&Path>) -> SubagentGrant {
-        let (worktrees, commit_worktrees) = self.paths(working_dir);
-        let grant = worktrees
+        let (write, commit_worktrees) = self.paths(working_dir);
+        let grant = write
             .into_iter()
             .fold(SubagentGrant::new(), SubagentGrant::with_worktree);
         commit_worktrees
@@ -160,10 +162,10 @@ impl Requested<'_> {
     }
 
     /// The granted directories, resolved as [`grant`](Self::grant) resolves
-    /// them: the plain worktrees, then the committing ones.
+    /// them: the plain writable directories, then the committing worktrees.
     pub fn granted(&self, working_dir: Option<&Path>) -> Vec<PathBuf> {
-        let (worktrees, commit_worktrees) = self.paths(working_dir);
-        worktrees.into_iter().chain(commit_worktrees).collect()
+        let (write, commit_worktrees) = self.paths(working_dir);
+        write.into_iter().chain(commit_worktrees).collect()
     }
 }
 
@@ -185,7 +187,7 @@ impl SubagentArgs {
     /// Returns the refusal the model reads.
     pub fn call(&self) -> anyhow::Result<Call<'_>> {
         let grant = Requested {
-            worktrees: &self.worktrees,
+            write: &self.write,
             commit_worktrees: &self.commit_worktrees,
         };
         let name = self.name.as_str();
@@ -253,7 +255,7 @@ impl SubagentArgs {
                 };
                 if !grant.is_empty() {
                     anyhow::bail!(
-                        "a continued subagent keeps what it was granted: `subagent resume` takes no `--worktrees` or `--commit-worktrees`"
+                        "a continued subagent keeps what it was granted: `subagent resume` takes no `--write` or `--commit-worktrees`"
                     );
                 }
                 if choosing {
@@ -319,8 +321,64 @@ mod tests {
         let mut resume = args("resume");
         resume.id = Some("amber".into());
         assert!(matches!(resume.call(), Ok(Call::Resume { id: "amber" })));
-        resume.worktrees.push("w".into());
-        assert!(resume.call().is_err());
+        resume.write.push("w".into());
+        let error = resume.call().unwrap_err().to_string();
+        assert!(error.contains("`--write`"), "{error}");
+    }
+
+    #[test]
+    fn write_flag_parses_and_unknown_worktrees_flag_is_rejected() {
+        let schema = serde_json::to_value(schemars::schema_for!(SubagentArgs)).expect("schema");
+
+        let parsed: SubagentArgs = serde_json::from_value(
+            crate::ipc::cli_to_json(
+                &schema,
+                &[
+                    "general".into(),
+                    "edit files".into(),
+                    "--write".into(),
+                    "dir-a".into(),
+                    "--write".into(),
+                    "dir-b".into(),
+                ],
+            )
+            .expect("--write parses"),
+        )
+        .expect("SubagentArgs deserializes");
+        assert_eq!(parsed.write, ["dir-a", "dir-b"]);
+        assert!(matches!(
+            parsed.call(),
+            Ok(Call::Named {
+                name: "general",
+                ..
+            })
+        ));
+
+        let cli_err = crate::ipc::cli_to_json(
+            &schema,
+            &[
+                "general".into(),
+                "edit files".into(),
+                "--worktrees".into(),
+                "dir-a".into(),
+            ],
+        )
+        .expect_err("unknown --worktrees flag must be rejected");
+        assert!(
+            cli_err.to_string().contains("worktrees"),
+            "rejection should name the unknown flag: {cli_err}"
+        );
+
+        let json_err = serde_json::from_value::<SubagentArgs>(serde_json::json!({
+            "name": "general",
+            "prompt": "edit files",
+            "worktrees": ["dir-a"]
+        }))
+        .expect_err("unknown JSON field `worktrees` must be rejected");
+        assert!(
+            json_err.to_string().contains("worktrees"),
+            "rejection should name the unknown field: {json_err}"
+        );
     }
 
     #[test]
