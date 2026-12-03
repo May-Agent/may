@@ -7,7 +7,6 @@
 //! stored. An idle session starts a turn with it; a busy one receives it after
 //! its current turn. Either way the session continues with its own agent.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use aither_core::llm::{Tool, ToolContext, ToolResult};
@@ -15,7 +14,7 @@ use askama::Template;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::agent_link::{AgentLinkError, AttributeText, UntrustedText, resolve_prompt_path_async};
+use crate::agent_link::{AttributeText, UntrustedText};
 use crate::db::ChatDbError;
 use crate::session::{
     PendingMessageState, PendingUserMessage, PendingUserMessageMode, SessionRuntimeService,
@@ -36,21 +35,9 @@ pub enum TaskWakeError {
     /// The runtime serving this run has no session queue.
     #[error("wake is unavailable in this runtime")]
     Unavailable,
-    /// The prompt file is empty.
-    #[error("the prompt in {0} is empty")]
-    EmptyPrompt(PathBuf),
-    /// The prompt file could not be located or read.
-    #[error(transparent)]
-    PromptPath(#[from] AgentLinkError),
-    /// The prompt file could not be read.
-    #[error("failed to read prompt file {path}: {source}")]
-    Read {
-        /// File path.
-        path: PathBuf,
-        /// Underlying error.
-        #[source]
-        source: std::io::Error,
-    },
+    /// The prompt text is empty.
+    #[error("the wake prompt is empty")]
+    EmptyPrompt,
     /// Storage failed.
     #[error(transparent)]
     Db(#[from] ChatDbError),
@@ -254,17 +241,18 @@ impl SessionPrompts {
     }
 }
 
-/// Prompt the session that created this task with the text of a file.
+/// Prompt the session that created this task.
 ///
-/// Usage: `wake <prompt-file>`. The file is read when the command runs, so the
-/// script decides what the prompt holds, the trigger payload
-/// (`$MAY_TASK_TRIGGER_FILE`) included. The prompt reaches the session as a
-/// message from the task: it starts a turn when the session is idle and
-/// arrives after the current turn when it is busy.
+/// Usage: `wake "<prompt>"` or `wake - < file` / `wake - <<'EOF'` (for
+/// example `wake - < "$MAY_TASK_TRIGGER_FILE"`). The prompt reaches the
+/// session as a message from the task: it starts a turn when the session is
+/// idle and arrives after the current turn when it is busy.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct WakeArgs {
-    /// File holding the prompt, as the task's shell spells its path.
-    pub prompt_file: String,
+    /// Prompt text to deliver. Pass inline or pass `-` to read from stdin
+    /// (`< file`, `<<'EOF'`, or a pipe).
+    #[schemars(extend("x-stdin" = "explicit"))]
+    pub prompt: String,
 }
 
 /// The `wake` command of one task run.
@@ -276,10 +264,6 @@ pub struct WakeTool {
     /// Session that created the task; `None` when it was created through the
     /// API or the web UI.
     session_id: Option<String>,
-    /// Host directory the run's shell works in.
-    work_dir: PathBuf,
-    /// Where `work_dir` appears inside the task's container, if it runs in one.
-    workspace_mount: Option<aither_sandbox::MountRoot>,
 }
 
 impl WakeTool {
@@ -290,39 +274,27 @@ impl WakeTool {
         task_id: String,
         task_name: String,
         session_id: Option<String>,
-        work_dir: PathBuf,
-        workspace_mount: Option<aither_sandbox::MountRoot>,
     ) -> Self {
         Self {
             prompts,
             task_id,
             task_name,
             session_id,
-            work_dir,
-            workspace_mount,
         }
     }
 
-    async fn wake(&self, prompt_file: &str) -> Result<(), TaskWakeError> {
+    async fn wake(&self, prompt: &str) -> Result<(), TaskWakeError> {
         let session_id = self
             .session_id
             .as_deref()
             .ok_or_else(|| TaskWakeError::NoSession(self.task_name.clone()))?;
         let prompts = self.prompts.as_ref().ok_or(TaskWakeError::Unavailable)?;
-        let path =
-            resolve_prompt_path_async(&self.work_dir, self.workspace_mount.as_ref(), prompt_file)
-                .await?;
-        let body = async_fs::read_to_string(&path)
-            .await
-            .map_err(|source| TaskWakeError::Read {
-                path: path.clone(),
-                source,
-            })?;
-        if body.trim().is_empty() {
-            return Err(TaskWakeError::EmptyPrompt(path));
+        let body = prompt.trim();
+        if body.is_empty() {
+            return Err(TaskWakeError::EmptyPrompt);
         }
         prompts
-            .deliver(session_id, &self.task_id, &self.task_name, body.trim())
+            .deliver(session_id, &self.task_id, &self.task_name, body)
             .await
     }
 }
@@ -341,7 +313,7 @@ impl Tool for WakeTool {
         args: Self::Arguments,
         _cx: ToolContext,
     ) -> Result<Self::Res, Self::Error> {
-        self.wake(&args.prompt_file).await?;
+        self.wake(&args.prompt).await?;
         Ok(ToolResult::text(
             TaskWakeSentText {
                 task_name: &self.task_name,
@@ -352,26 +324,17 @@ impl Tool for WakeTool {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::{SessionPrompts, TaskWakeError, WakeTool};
-    use crate::agent_link::AgentLinkError;
     use crate::db::ChatDb;
     use crate::session::{MayHomePaths, SessionRuntimeService};
     use crate::ui_event_bus::UiEventBus;
-    use aither_sandbox::{ContainerPath, MountRoot};
-    use std::os::unix::fs::symlink;
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn container_wake_refuses_symlink_escaping_workspace() {
+    async fn wake_refuses_empty_prompt() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let work_dir = temp.path().join("task-work");
-        std::fs::create_dir_all(&work_dir).expect("work_dir");
-        let host_secret = temp.path().join("host-secret.txt");
-        std::fs::write(&host_secret, "top secret").expect("secret");
-        symlink(&host_secret, work_dir.join("prompt.md")).expect("symlink");
-
         let db = ChatDb::open(&temp.path().join("history.db"))
             .await
             .expect("db");
@@ -389,20 +352,9 @@ mod tests {
             "t1".to_string(),
             "Check".to_string(),
             Some("s1".to_string()),
-            work_dir.clone(),
-            Some(MountRoot {
-                host_root: work_dir,
-                container_root: ContainerPath::new("/workspace").expect("path"),
-            }),
         );
 
-        let err = tool
-            .wake("/workspace/prompt.md")
-            .await
-            .expect_err("container symlink to host file must be refused");
-        assert!(matches!(
-            err,
-            TaskWakeError::PromptPath(AgentLinkError::OutsideSandbox(_))
-        ));
+        let err = tool.wake("   \n").await.expect_err("empty prompt refused");
+        assert!(matches!(err, TaskWakeError::EmptyPrompt));
     }
 }

@@ -19,8 +19,9 @@ Ask: **"Will you edit this in Keynote/PowerPoint later?"**
 If the topic needs research, use the builtin research subagent:
 
 ```bash
-echo "Research [TOPIC] for a presentation. Find key concepts, recent statistics, and expert insights." > tmp/research.md
-subagent research --prompt-file tmp/research.md
+subagent research - <<'EOF'
+Research [TOPIC] for a presentation. Find key concepts, recent statistics, and expert insights.
+EOF
 ```
 
 If the user asks for current, recent, or externally grounded material, research is required.
@@ -38,8 +39,9 @@ Gather from user:
 Launch art direction subagent to create design guide and outline:
 
 ```bash
-echo "Follow skills/slide/references/art_direction.md. Create design guide for: [TOPIC]. Audience: [AUDIENCE]. Style: [STYLE]. Slide count: [N]." > tmp/art_direction.md
-subagent general --prompt-file tmp/art_direction.md
+subagent general - <<'EOF'
+Follow skills/slide/references/art_direction.md. Create design guide for: [TOPIC]. Audience: [AUDIENCE]. Style: [STYLE]. Slide count: [N].
+EOF
 ```
 
 The subagent returns a YAML design guide containing:
@@ -97,13 +99,13 @@ Launch one slide_creator subagent per slide **in parallel**:
 ```bash
 pids=""
 echo "Follow skills/slide/references/slide_creator.md. Slide 1: [SPEC]. Design: [DESIGN_GUIDE]" > tmp/slide_1.md
-subagent general --prompt-file tmp/slide_1.md | jq -er '.result' > artifacts/temp/slide_1.result.md &
+subagent general - < tmp/slide_1.md | jq -er '.result' > artifacts/temp/slide_1.result.md &
 pids="$pids $!"
 echo "Follow skills/slide/references/slide_creator.md. Slide 2: [SPEC]. Design: [DESIGN_GUIDE]" > tmp/slide_2.md
-subagent general --prompt-file tmp/slide_2.md | jq -er '.result' > artifacts/temp/slide_2.result.md &
+subagent general - < tmp/slide_2.md | jq -er '.result' > artifacts/temp/slide_2.result.md &
 pids="$pids $!"
 echo "Follow skills/slide/references/slide_creator.md. Slide 3: [SPEC]. Design: [DESIGN_GUIDE]" > tmp/slide_3.md
-subagent general --prompt-file tmp/slide_3.md | jq -er '.result' > artifacts/temp/slide_3.result.md &
+subagent general - < tmp/slide_3.md | jq -er '.result' > artifacts/temp/slide_3.result.md &
 pids="$pids $!"
 # ... one per slide
 for pid in $pids; do

@@ -36,6 +36,7 @@ pub struct AskArgs {
 
     /// Input content (from stdin/pipe).
     #[serde(default)]
+    #[schemars(extend("x-stdin" = "piped"))]
     pub input: String,
 
     /// Which model tier answers: `fast` (default; cheapest, lowest latency),

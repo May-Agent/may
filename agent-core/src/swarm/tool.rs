@@ -1,22 +1,20 @@
 //! Dynamic `board` IPC command exposed via [`CommandSet`] only while a session
 //! belongs to an active swarm board.
 
-use std::path::PathBuf;
-
 use aither_core::llm::{CallIdentity, Tool, ToolContext, ToolResult, tool::ToolDefinition};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::{SwarmError, SwarmService};
-use crate::agent_link::{AgentLinkError, resolve_prompt_path_async};
 use crate::db::SwarmReadMode;
 use crate::harness::language::LanguageGuard;
 use crate::ipc::CommandSet;
 
 /// Read or post messages on this checkout's shared swarm coordination board.
 ///
-/// `board` reads unread entries, `board post <file>` posts, and `board members` lists peers.
+/// `board` reads unread entries, `board post "<message>"` (or `board post - < file` /
+/// `board post - <<'EOF'`) posts, and `board members` lists peers.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum BoardArgs {
@@ -32,13 +30,14 @@ pub enum BoardArgs {
         #[serde(default)]
         limit: Option<usize>,
     },
-    /// Post the contents of a file inside your session sandbox to the swarm board.
+    /// Post a message to the swarm board.
     ///
-    /// Include `@<name>` or `@<session-id>` in the file to wake specific peers.
+    /// Include `@<name>` or `@<session-id>` in the message to wake specific peers.
     Post {
-        /// Path inside your session sandbox holding the message text to post.
-        #[schemars(extend("x-positional" = true))]
-        prompt_file: String,
+        /// Message text to post. Pass inline or pass `-` to read from stdin
+        /// (`< file`, `<<'EOF'`, or a pipe).
+        #[schemars(extend("x-positional" = true, "x-stdin" = "explicit"))]
+        message: String,
     },
     /// List the working sessions currently attached to this checkout's swarm board.
     Members,
@@ -60,8 +59,6 @@ impl Default for BoardArgs {
 pub struct BoardTool {
     swarm: SwarmService,
     session_id: String,
-    sandbox_dir: PathBuf,
-    workspace_mount: Option<aither_sandbox::MountRoot>,
     languages: Option<LanguageGuard>,
 }
 
@@ -76,17 +73,10 @@ impl std::fmt::Debug for BoardTool {
 impl BoardTool {
     /// Builds the `board` tool for `session_id`.
     #[must_use]
-    pub const fn new(
-        swarm: SwarmService,
-        session_id: String,
-        sandbox_dir: PathBuf,
-        workspace_mount: Option<aither_sandbox::MountRoot>,
-    ) -> Self {
+    pub const fn new(swarm: SwarmService, session_id: String) -> Self {
         Self {
             swarm,
             session_id,
-            sandbox_dir,
-            workspace_mount,
             languages: None,
         }
     }
@@ -113,33 +103,22 @@ impl BoardTool {
                     .await
                     .map_err(|e| e.to_string())?
             }
-            BoardArgs::Post { prompt_file } => {
-                let path = resolve_prompt_path_async(
-                    &self.sandbox_dir,
-                    self.workspace_mount.as_ref(),
-                    &prompt_file,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-                let body = async_fs::read_to_string(&path).await.map_err(|source| {
-                    AgentLinkError::PromptFile {
-                        path: path.clone(),
-                        source,
-                    }
-                    .to_string()
-                })?;
-                if body.trim().is_empty() {
-                    return Err(SwarmError::EmptyMessage(path).to_string());
+            BoardArgs::Post { message } => {
+                if message.trim().is_empty() {
+                    return Err(SwarmError::EmptyMessage.to_string());
                 }
                 if let Some(guard) = &self.languages {
                     guard
-                        .check_working(body.trim(), crate::harness::language::WorkingText::Internal)
+                        .check_working(
+                            message.trim(),
+                            crate::harness::language::WorkingText::Internal,
+                        )
                         .map_err(|refusal| {
                             crate::agent::notices::language_refused(refusal).to_string()
                         })?;
                 }
                 self.swarm
-                    .post_message(&self.session_id, body.trim_end())
+                    .post_message(&self.session_id, message.trim_end())
                     .await
                     .map_err(|e| e.to_string())?
             }

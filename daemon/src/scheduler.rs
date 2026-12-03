@@ -241,7 +241,6 @@ enum TaskHome {
 #[derive(Debug, Clone, Copy)]
 struct WakeScope<'a> {
     task: &'a scheduled_tasks::Model,
-    in_container: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1284,10 +1283,7 @@ impl TaskRuntime {
                 NetworkAccessSource::TaskLocal,
                 script,
                 task.needs_network,
-                Some(WakeScope {
-                    task,
-                    in_container: false,
-                }),
+                Some(WakeScope { task }),
             )
             .await?;
         run_terminal_command(&shell, &script.host_working_dir, command, timeout).await
@@ -1389,10 +1385,6 @@ impl TaskRuntime {
                 scope.task.id.clone(),
                 scope.task.name.clone(),
                 scope.task.session_id.clone(),
-                workspace.to_path_buf(),
-                scope
-                    .in_container
-                    .then(|| crate::container::lifecycle::workspace_mount(workspace.to_path_buf())),
             ));
         }
         // Only local commands can open the pool; container tasks run without
@@ -1572,10 +1564,7 @@ impl TaskRuntime {
                     exec,
                     id: container_id.clone(),
                 },
-                task.map(|task| WakeScope {
-                    task,
-                    in_container: true,
-                }),
+                task.map(|task| WakeScope { task }),
             )
             .await?;
         Ok((shell, workspace_dir, container_manager, container_id))
@@ -2570,7 +2559,7 @@ mod tests {
             .task(
                 Some("main"),
                 &TIME_ONCE,
-                "echo 'check the backups' > \"$MAY_TASK_TRIGGER_FILE.prompt\"\nwake \"$MAY_TASK_TRIGGER_FILE.prompt\"",
+                "echo 'check the backups' > \"$MAY_TASK_TRIGGER_FILE.prompt\"\nwake - < \"$MAY_TASK_TRIGGER_FILE.prompt\"",
             )
             .await;
 
@@ -2605,7 +2594,7 @@ mod tests {
             .task(
                 Some("main"),
                 &TIME_ONCE,
-                "echo 'later' > \"$MAY_TASK_TRIGGER_FILE.prompt\"\nwake \"$MAY_TASK_TRIGGER_FILE.prompt\"",
+                "echo 'later' > \"$MAY_TASK_TRIGGER_FILE.prompt\"\nwake - < \"$MAY_TASK_TRIGGER_FILE.prompt\"",
             )
             .await;
         host.runtime_service
@@ -2646,7 +2635,7 @@ mod tests {
                     token: "tok".to_string(),
                     signature: None,
                 },
-                "wake \"$MAY_TASK_TRIGGER_FILE\"",
+                "wake - < \"$MAY_TASK_TRIGGER_FILE\"",
             )
             .await;
 
@@ -2686,7 +2675,7 @@ mod tests {
             .task(
                 None,
                 &TIME_ONCE,
-                "echo hi > \"$MAY_TASK_TRIGGER_FILE.p\"\nwake \"$MAY_TASK_TRIGGER_FILE.p\"",
+                "echo hi > \"$MAY_TASK_TRIGGER_FILE.p\"\nwake - < \"$MAY_TASK_TRIGGER_FILE.p\"",
             )
             .await;
 

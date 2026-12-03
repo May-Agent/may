@@ -28,8 +28,7 @@ use crate::mcp::load_active_mcp_connections;
 use crate::repo_search::indexer::SearchIndexer;
 use crate::repo_search::{RepoSearch, RepoSearchCollections};
 use crate::subagent::{
-    ExternalAgents, PromptFiles, SubagentArgs, SubagentCommand, SubagentFileMount, SubagentService,
-    SubagentSettings, TierModels,
+    ExternalAgents, SubagentArgs, SubagentCommand, SubagentService, SubagentSettings, TierModels,
 };
 use crate::workspace_request::{RequestWorkspaceTool, WorkspaceRequestBroker};
 
@@ -662,8 +661,6 @@ where
             import,
             config.session_id.clone(),
             config.db.clone(),
-            config.sandbox_dir.clone(),
-            container_mount.clone(),
         );
         describe_tool(&mut descriptions, &global_rules);
         builder.main_only(|reserved| reserved.configure_tool(global_rules));
@@ -696,13 +693,7 @@ where
         builder.main_only(|reserved| {
             reserved.configure_bound_tool("btw", move |binding| btw.bind(binding));
         });
-        let mut agent = crate::agent_link::AgentTool::new(
-            messaging,
-            config.session_id.clone(),
-            config.sandbox_dir.clone(),
-            matches!(config.task_runtime, TaskRuntimeKind::Container)
-                .then(|| crate::container::lifecycle::workspace_mount(config.sandbox_dir.clone())),
-        );
+        let mut agent = crate::agent_link::AgentTool::new(messaging, config.session_id.clone());
         if let Some(guard) = &config.languages {
             agent = agent.with_languages(guard.clone());
         }
@@ -714,14 +705,7 @@ where
         builder.main_only(|reserved| reserved.configure_tool(agent));
 
         if let Some(swarm) = config.services.swarm() {
-            let mut board = crate::swarm::tool_for_session(
-                swarm,
-                config.session_id.clone(),
-                config.sandbox_dir.clone(),
-                matches!(config.task_runtime, TaskRuntimeKind::Container).then(|| {
-                    crate::container::lifecycle::workspace_mount(config.sandbox_dir.clone())
-                }),
-            );
+            let mut board = crate::swarm::tool_for_session(swarm, config.session_id.clone());
             if let Some(guard) = &config.languages {
                 board = board.with_languages(guard.clone());
             }
@@ -915,25 +899,6 @@ where
         tiers,
         models: config.subagent_models.clone(),
         definitions: subagent_definitions,
-        files: {
-            let files = PromptFiles::new(
-                config.sandbox_dir.clone(),
-                [
-                    SubagentFileMount::new(PathBuf::from("."), config.sandbox_dir.clone()),
-                    SubagentFileMount::new(
-                        PathBuf::from("skills"),
-                        config.sandbox_dir.join("skills"),
-                    ),
-                ],
-            );
-            // A container session's prompt files are named by container
-            // paths: the session directory sits at the workspace mount.
-            if matches!(config.task_runtime, TaskRuntimeKind::Container) {
-                files.with_container_root(crate::container::lifecycle::CONTAINER_WORKSPACE)
-            } else {
-                files
-            }
-        },
         base_dir: config.sandbox_dir.clone(),
         fork_source: fork_source.clone(),
         toolkit,
@@ -1000,11 +965,7 @@ where
                 ))
             });
             if let Some(fusion) = config.services.fusion() {
-                let sidekick = crate::fusion::SidekickTool::new(
-                    fusion,
-                    config.session_id.clone(),
-                    config.sandbox_dir.clone(),
-                );
+                let sidekick = crate::fusion::SidekickTool::new(fusion, config.session_id.clone());
                 main.command_set(crate::fusion::SidekickCommandSet::new(sidekick));
             }
         });
@@ -1779,7 +1740,7 @@ mod tests {
         launch: &aither_sandbox::LaunchInfo,
     ) -> crate::ipc::CommandEnvelope {
         commands
-            .call(launch, "agent", &["send", "peer-agent", "note.txt"])
+            .call(launch, "agent", &["send", "peer-agent", "are you free?"])
             .await
     }
 
@@ -1789,7 +1750,6 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let session_dir = temp.path().join("sb");
         std::fs::create_dir_all(&session_dir).expect("sandbox dir");
-        std::fs::write(session_dir.join("note.txt"), "are you free?").expect("prompt file");
         let issue_store = test_issue_store(temp.path()).await;
         let db = crate::db::ChatDb::open(&temp.path().join("history.db"))
             .await

@@ -14,6 +14,7 @@ use aither_core::llm::{
 use aither_sandbox::{LaunchInfo, OutputStore, SandboxMode};
 use askama::Template;
 use async_channel::{Receiver, Sender};
+use heel::ipc::StdinArg;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -168,7 +169,7 @@ struct Entry {
     /// The argument schema the command line is parsed against; a raw
     /// handler has none.
     schema: Option<Value>,
-    stdin_arg: Option<String>,
+    stdin_arg: Option<StdinArg>,
     main: Factory,
     main_side: MainSide,
     subagent: SubagentSide,
@@ -1066,7 +1067,7 @@ impl CommandRegistry {
 
     /// The stdin argument of `name` as `launch` sees it.
     #[must_use]
-    pub fn stdin_arg(&self, launch: &LaunchInfo, name: &str) -> Option<String> {
+    pub fn stdin_arg(&self, launch: &LaunchInfo, name: &str) -> Option<StdinArg> {
         let (role, mode) = (Role::of(launch), launch.mode);
         self.entries.get(name).map_or_else(
             || {

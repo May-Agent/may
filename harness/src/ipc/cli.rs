@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use askama::Template;
+use heel::ipc::StdinArg;
 use serde_json::Value;
 
 /// The help a command prints, laid out by `schema_help.txt`.
@@ -384,6 +385,13 @@ struct ObjectParseState {
 /// that breaks this is rejected when the command is built
 /// ([`validate_positional_layout`]).
 pub const POSITIONAL_KEYWORD: &str = "x-positional";
+
+/// The schema keyword that marks a field as receiving standard input.
+///
+/// Set to `"piped"` for commands that read piped standard input implicitly
+/// (such as `ask`), or `"explicit"` for commands that read standard input only
+/// when `-` (or `--<field> -` / `--<field>=-`) is passed before `--`.
+pub const STDIN_KEYWORD: &str = "x-stdin";
 
 /// A schema whose variadic positional field breaks the layout rules.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -958,28 +966,51 @@ pub fn schema_to_help(schema: &Value) -> String {
     help.render().expect("the schema help template renders")
 }
 
-/// Detects the stdin argument from a JSON schema.
+/// Detects the stdin argument declared via [`STDIN_KEYWORD`] (`x-stdin`) on a
+/// command's JSON schema, scanning both top-level properties and tagged-enum
+/// `oneOf` variants.
 ///
-/// Returns "input" if the schema has an "input" property that is not required.
-/// This allows stdin piping: `cat file | command "prompt"` passes stdin as --input.
-pub(super) fn detect_stdin_arg(schema: &Value) -> Option<String> {
-    // Check if "input" property exists
-    let properties = schema.get("properties")?.as_object()?;
-    if !properties.contains_key("input") {
-        return None;
+/// # Panics
+///
+/// Panics if a field carries an unrecognized `x-stdin` value, or if a schema
+/// declares two conflicting `x-stdin` bindings.
+pub(super) fn detect_stdin_arg(schema: &Value) -> Option<StdinArg> {
+    let mut found: Option<StdinArg> = None;
+    let mut inspect_object = |object: &Value| {
+        let resolved = resolved_schema(schema, object);
+        let Some(properties) = resolved.get("properties").and_then(Value::as_object) else {
+            return;
+        };
+        for (name, prop) in properties {
+            let Some(mode) = prop.get(STDIN_KEYWORD) else {
+                continue;
+            };
+            let spec = match mode.as_str() {
+                Some("piped") => StdinArg::piped(name.clone()),
+                Some("explicit") => StdinArg::explicit(name.clone()),
+                other => panic!(
+                    "invalid `{STDIN_KEYWORD}` value {other:?} on field `{name}`: expected \"piped\" or \"explicit\""
+                ),
+            };
+            if let Some(existing) = &found {
+                assert_eq!(
+                    existing, &spec,
+                    "conflicting `{STDIN_KEYWORD}` declarations: {existing:?} vs {spec:?}"
+                );
+            } else {
+                found = Some(spec);
+            }
+        }
+    };
+
+    let resolved_root = resolved_schema(schema, schema);
+    if let Some(variants) = resolved_root.get("oneOf").and_then(Value::as_array) {
+        for variant in variants {
+            inspect_object(variant);
+        }
     }
-
-    // Check that "input" is NOT required (has a default)
-    let required = schema
-        .get("required")
-        .and_then(|r| r.as_array())
-        .map_or_default(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>());
-
-    if required.contains(&"input") {
-        return None;
-    }
-
-    Some("input".to_string())
+    inspect_object(resolved_root);
+    found
 }
 
 /// Rebuilds the command line a `heel ipc` request carries.
@@ -1304,5 +1335,75 @@ Options:
         assert!(help(&["comment", "--help"]));
         assert!(!help(&["comment", "12", "--body", "- fixed the crash"]));
         assert!(!help(&["comment", "12", "-b", "- the thing"]));
+    }
+
+    #[test]
+    fn detect_stdin_arg_reads_piped_and_explicit_keywords_on_structs_and_enums() {
+        #[derive(Debug, Deserialize, JsonSchema)]
+        #[allow(dead_code)]
+        struct AskLike {
+            prompt: String,
+            #[serde(default)]
+            #[schemars(extend("x-stdin" = "piped"))]
+            input: String,
+        }
+
+        #[derive(Debug, Deserialize, JsonSchema)]
+        #[allow(dead_code)]
+        struct SubagentLike {
+            name: String,
+            #[serde(default)]
+            #[schemars(extend("x-positional" = true, "x-stdin" = "explicit"))]
+            prompt: Option<String>,
+        }
+
+        #[derive(Debug, Deserialize, JsonSchema)]
+        #[serde(tag = "action", rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum AgentLike {
+            List,
+            Send {
+                name: String,
+                #[schemars(extend("x-stdin" = "explicit"))]
+                message: String,
+            },
+        }
+
+        let ask_schema = serde_json::to_value(schemars::schema_for!(AskLike)).expect("schema");
+        assert_eq!(
+            super::detect_stdin_arg(&ask_schema),
+            Some(heel::ipc::StdinArg::piped("input"))
+        );
+
+        let sub_schema = serde_json::to_value(schemars::schema_for!(SubagentLike)).expect("schema");
+        assert_eq!(
+            super::detect_stdin_arg(&sub_schema),
+            Some(heel::ipc::StdinArg::explicit("prompt"))
+        );
+
+        let enum_schema = serde_json::to_value(schemars::schema_for!(AgentLike)).expect("schema");
+        assert_eq!(
+            super::detect_stdin_arg(&enum_schema),
+            Some(heel::ipc::StdinArg::explicit("message"))
+        );
+
+        // Multiline stdin starting with `-` or `--help` parses cleanly when bound via flatten_args_to_cli.
+        let mut wire = std::collections::HashMap::new();
+        wire.insert("args".to_string(), serde_json::json!(["send", "worker-1"]));
+        wire.insert(
+            "message".to_string(),
+            Value::String("- item one\n--help\n- item two".to_string()),
+        );
+        let cli = flatten_args_to_cli(&wire);
+        assert!(!requests_help(Some(&enum_schema), &cli));
+        let parsed = super::cli_to_json(&enum_schema, &cli).expect("parses");
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "action": "send",
+                "name": "worker-1",
+                "message": "- item one\n--help\n- item two",
+            })
+        );
     }
 }

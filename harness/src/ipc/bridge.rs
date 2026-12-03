@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use aither_sandbox::{IpcProvider, LaunchInfo, OutputStore};
 use arc_swap::ArcSwapWeak;
-use heel::ipc::{IpcContext, IpcError};
+use heel::ipc::{IpcContext, IpcError, StdinArg};
 use heel::{IpcCommand, IpcRouter};
 use serde_json::Value;
 
@@ -154,11 +154,8 @@ impl IpcCommand for ToolCallCommand {
         true
     }
 
-    fn stdin_arg(&self) -> Option<Cow<'static, str>> {
-        self.view
-            .registry
-            .stdin_arg(&self.view.launch, &self.name)
-            .map(Cow::Owned)
+    fn stdin_arg(&self) -> Option<StdinArg> {
+        self.view.registry.stdin_arg(&self.view.launch, &self.name)
     }
 
     async fn handle(&self, args: Self::Args, context: IpcContext) -> Result<String, IpcError> {
