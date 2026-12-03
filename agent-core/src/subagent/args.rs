@@ -9,18 +9,19 @@ use serde::Deserialize;
 /// Run a subagent: an autonomous agent with a context window of its own that
 /// returns only its final result.
 ///
-/// `subagent <name> "<brief>"` (or `--prompt "<brief>"`, or `--prompt-file <path>`)
-/// runs the subagent `<name>` names; run `subagent` alone to list the names that
-/// resolve. Its definition fixes its role prompt, its model and what it may
-/// write: every subagent reads the whole workspace and writes its own working
-/// directory, and one whose definition allows it also writes the directories you
-/// grant with `--write` (plain directories or linked git worktrees, no commits)
-/// or commits in linked git worktrees with `--commit-worktrees`. Three names are
-/// reserved: `fork` continues your own context, `resume` continues a finished
-/// subagent, and `external` runs a connected agent.
+/// `subagent <name> "<brief>"` (or `subagent <name> - < file` / `subagent <name> - <<'EOF'`
+/// to read the brief from stdin) runs the subagent `<name>` names; run
+/// `subagent` alone to list the names that resolve. Its definition fixes its
+/// role prompt, its model and what it may write: every subagent reads the whole
+/// workspace and writes its own working directory, and one whose definition
+/// allows it also writes the directories you grant with `--write` (plain
+/// directories or linked git worktrees, no commits) or commits in linked git
+/// worktrees with `--commit-worktrees`. Three names are reserved: `fork`
+/// continues your own context, `resume` continues a finished subagent, and
+/// `external` runs a connected agent.
 ///
-/// Pass the brief inline for concise single-turn calls, or `--prompt-file <path>`
-/// for long multi-line briefs; the two are mutually exclusive.
+/// Pass the brief inline for concise calls, or pass `-` to read long multi-line
+/// briefs from stdin (`< file`, `<<'EOF'`, or a pipe).
 ///
 /// `subagent approve --id <request>` and `subagent deny --id <request>`
 /// answer a permission request one of your subagents put to you; `deny`
@@ -31,15 +32,11 @@ pub struct SubagentArgs {
     /// The subagent to run, or `fork`, `resume`, `external`, `approve` or
     /// `deny`.
     pub name: String,
-    /// Inline brief, or for `resume` the follow-up. Mutually exclusive with
-    /// `--prompt-file`; use `--prompt-file` for long multi-line briefs.
+    /// Brief, or for `resume` the follow-up. Pass inline or pass `-` to read
+    /// from stdin (`< file`, `<<'EOF'`, or a pipe).
     #[serde(default)]
-    #[schemars(extend("x-positional" = true))]
+    #[schemars(extend("x-positional" = true, "x-stdin" = "explicit"))]
     pub prompt: Option<String>,
-    /// Path to a file holding the brief, or for `resume` the follow-up.
-    /// Mutually exclusive with `prompt`.
-    #[serde(default)]
-    pub prompt_file: Option<String>,
     /// `resume` only: the id from a finished subagent's result, a single
     /// word. Ids expire with the provider's prompt cache. `approve` and
     /// `deny` take it too: the id the subagent's request reported.
@@ -216,8 +213,8 @@ impl SubagentArgs {
             if !grant.is_empty() || self.agent.is_some() {
                 anyhow::bail!("`subagent {name}` answers a request: it takes only `--id`");
             }
-            if self.prompt.is_some() || self.prompt_file.is_some() {
-                anyhow::bail!("`subagent {name}` takes no prompt or `--prompt-file`");
+            if self.prompt.is_some() {
+                anyhow::bail!("`subagent {name}` takes no prompt");
             }
             let Some(id) = self.id.as_deref() else {
                 anyhow::bail!(
@@ -238,12 +235,9 @@ impl SubagentArgs {
         if self.reason.is_some() {
             anyhow::bail!("only `subagent deny` takes a `--reason`");
         }
-        if self.prompt.is_some() && self.prompt_file.is_some() {
-            anyhow::bail!("pass either an inline prompt (`--prompt`) or `--prompt-file`, not both");
-        }
-        if self.prompt.is_none() && self.prompt_file.is_none() {
+        if self.prompt.is_none() {
             anyhow::bail!(
-                "missing brief: pass an inline prompt (or `--prompt <text>`) or `--prompt-file <path>`"
+                "missing brief: pass \"<brief>\" inline or `-` to read from stdin (e.g. `subagent {name} - < file` or `subagent {name} - <<'EOF'`)"
             );
         }
         Ok(match name {
@@ -299,7 +293,7 @@ mod tests {
     use super::*;
 
     fn args(name: &str) -> SubagentArgs {
-        serde_json::from_value(serde_json::json!({"name": name, "prompt_file": "brief.md"}))
+        serde_json::from_value(serde_json::json!({"name": name, "prompt": "do the task"}))
             .expect("arguments parse")
     }
 
@@ -418,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_prompt_and_prompt_file_are_mutually_exclusive() {
+    fn prompt_is_required_and_prompt_file_is_rejected() {
         let inline: SubagentArgs =
             serde_json::from_value(serde_json::json!({"name": "explore", "prompt": "trace foo"}))
                 .expect("inline prompt parses");
@@ -430,16 +424,16 @@ mod tests {
             })
         ));
 
-        let both: SubagentArgs = serde_json::from_value(serde_json::json!({
+        let err = serde_json::from_value::<SubagentArgs>(serde_json::json!({
             "name": "explore",
-            "prompt": "trace foo",
             "prompt_file": "brief.md"
         }))
-        .expect("both parse");
-        assert!(both.call().is_err(), "inline and file exclude each other");
+        .expect_err("prompt_file field must be rejected");
+        assert!(err.to_string().contains("prompt_file"), "{err}");
 
         let neither: SubagentArgs =
             serde_json::from_value(serde_json::json!({"name": "explore"})).expect("neither parses");
-        assert!(neither.call().is_err(), "missing brief is refused");
+        let missing_err = neither.call().expect_err("missing brief is refused");
+        assert!(missing_err.to_string().contains("stdin"), "{missing_err}");
     }
 }

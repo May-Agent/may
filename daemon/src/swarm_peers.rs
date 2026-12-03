@@ -996,7 +996,7 @@ fn decode_swarm_response<T: serde::de::DeserializeOwned>(
 fn swarm_error_response(err: SwarmError) -> Response {
     let status = match &err {
         SwarmError::NoActiveBoard => StatusCode::NOT_FOUND,
-        SwarmError::AmbiguousMention(_) | SwarmError::EmptyMessage(_) => StatusCode::CONFLICT,
+        SwarmError::AmbiguousMention(_) | SwarmError::EmptyMessage => StatusCode::CONFLICT,
         _ => StatusCode::BAD_GATEWAY,
     };
     let body = PeerSwarmErrorBody::from_swarm_error(err);

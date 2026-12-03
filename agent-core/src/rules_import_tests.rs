@@ -61,6 +61,7 @@ async fn skills_are_copied_and_a_taken_name_is_skipped() {
 
 /// A session row, its runtime and the `global-rules` command of an import
 /// from `home` into `may_dir`.
+#[allow(dead_code)]
 struct ImportSession {
     runtime: Arc<crate::session::SessionRuntimeService>,
     session_id: String,
@@ -93,7 +94,7 @@ async fn import_session(rules: &[u8]) -> ImportSession {
     let import = RulesImport::new(ForeignAgent::Claude, &home, &may_dir);
     ImportSession {
         runtime,
-        tool: GlobalRulesTool::new(import, session_id.clone(), db, sandbox.clone(), None),
+        tool: GlobalRulesTool::new(import, session_id.clone(), db),
         session_id,
         sandbox,
         global_rules: may_dir.join("AGENTS.md"),
@@ -126,9 +127,8 @@ async fn keep_installs_the_source_byte_identical() {
 #[tokio::test]
 async fn write_is_refused_until_the_user_answers_a_question() {
     let session = import_session(b"Always use npm.\n").await;
-    write(&session.sandbox.join("rules.md"), b"Always use bun.\n");
     let write_rules = || GlobalRulesArgs::Write {
-        file: "rules.md".to_string(),
+        content: "Always use bun.\n".to_string(),
     };
 
     let refused = run(&session, write_rules()).await;
@@ -179,7 +179,10 @@ async fn write_is_refused_until_the_user_answers_a_question() {
         .expect("the question was open");
 
     let installed = run(&session, write_rules()).await;
-    assert!(installed.contains("Installed rules.md"), "{installed}");
+    assert!(
+        installed.contains("Installed rewritten global rules"),
+        "{installed}"
+    );
     assert_eq!(
         std::fs::read(&session.global_rules).expect("AGENTS.md installed"),
         b"Always use bun.\n"
@@ -200,5 +203,5 @@ fn the_brief_names_the_source_and_both_commands() {
         "{brief}"
     );
     assert!(brief.contains("`global-rules keep`"), "{brief}");
-    assert!(brief.contains("`global-rules write <file>`"), "{brief}");
+    assert!(brief.contains("`global-rules write -`"), "{brief}");
 }

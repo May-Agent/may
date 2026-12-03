@@ -28,7 +28,6 @@ use super::args::{Call, Requested, SubagentArgs};
 use super::child::{ChildHooks, ChildParts, ChildSession, KeepAlive};
 use super::external::{ExternalAgents, ExternalStart};
 use super::finished::{CallId, Expires, Finished};
-use super::mounts::PromptFiles;
 use super::report::{
     CommitListing, ForkRefusal, ForkRefused, ReadOnlySubagentBrief, SubagentBrief, SubagentError,
     SubagentReport, SubagentResult, SubagentUsage, render,
@@ -117,8 +116,6 @@ pub struct SubagentSettings<LLM> {
     pub models: Option<SubagentModelResolver<LLM>>,
     /// The definitions May supplies, by name.
     pub definitions: BTreeMap<String, SubagentDefinition>,
-    /// Where a prompt file resolves.
-    pub files: PromptFiles,
     /// The session's own directory: where `agents/` is looked in when the
     /// call names no other.
     pub base_dir: PathBuf,
@@ -420,55 +417,19 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
         Ok(())
     }
 
-    /// Resolves the brief from inline prompt text or `--prompt-file`, rejecting
-    /// empty briefs and checking the working language.
-    async fn resolve_prompt(
-        &self,
-        args: &SubagentArgs,
-        caller: Option<&Path>,
-    ) -> anyhow::Result<String> {
-        match (args.prompt.as_deref(), args.prompt_file.as_deref()) {
-            (Some(inline), None) => {
-                let prompt = inline.trim();
-                if prompt.is_empty() {
-                    anyhow::bail!("subagent prompt is empty");
-                }
-                self.check_prompt_language(prompt)?;
-                Ok(prompt.to_string())
-            }
-            (None, Some(file)) => self.read_prompt(file, caller).await,
-            (Some(_), Some(_)) => {
-                anyhow::bail!(
-                    "pass either an inline prompt (`--prompt`) or `--prompt-file`, not both"
-                );
-            }
-            (None, None) => {
-                anyhow::bail!(
-                    "missing brief: pass an inline prompt (or `--prompt <text>`) or `--prompt-file <path>`"
-                );
-            }
-        }
-    }
-
-    /// Reads the brief a `--prompt-file` call names; an empty file is no brief.
-    async fn read_prompt(&self, file: &str, caller: Option<&Path>) -> anyhow::Result<String> {
-        let resolved = self
-            .settings()
-            .files
-            .resolve(Path::new(file), caller)
-            .await
-            .map_err(|error| {
-                anyhow::anyhow!("subagent `--prompt-file` must be a path to a prompt file: {error}")
-            })?;
-        let content = async_fs::read_to_string(&resolved).await.map_err(|error| {
-            anyhow::anyhow!(
-                "failed to read subagent prompt file '{}': {error}",
-                resolved.display()
-            )
-        })?;
-        let prompt = content.trim();
+    /// Validates the brief (from inline text or `-` stdin), rejecting empty
+    /// briefs and checking the working language.
+    fn resolve_prompt(&self, args: &SubagentArgs) -> anyhow::Result<String> {
+        let Some(raw) = args.prompt.as_deref() else {
+            anyhow::bail!(
+                "missing brief: pass \"<brief>\" inline or `-` to read from stdin (e.g. `subagent {} - < file` or `subagent {} - <<'EOF'`)",
+                args.name,
+                args.name
+            );
+        };
+        let prompt = raw.trim();
         if prompt.is_empty() {
-            anyhow::bail!("subagent prompt file '{}' is empty", resolved.display());
+            anyhow::bail!("subagent prompt is empty");
         }
         self.check_prompt_language(prompt)?;
         Ok(prompt.to_string())
@@ -1053,7 +1014,7 @@ impl<LLM: LanguageModel + Clone + 'static> SubagentCommand<LLM> {
             _ => {}
         }
         let caller = cx.working_dir().map(Path::new);
-        let prompt = self.resolve_prompt(&args, caller).await?;
+        let prompt = self.resolve_prompt(&args)?;
         let service = &self.service;
         let (ready, id) = self.acquire(call, &prompt, caller).await?;
         let lease = id.lease.clone();

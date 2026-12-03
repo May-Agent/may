@@ -132,35 +132,48 @@ pub async fn copy_skills(
     Ok(report)
 }
 
-/// Installs the imported global rules as ~/.may/AGENTS.md: `keep` installs the
-/// source rules file unchanged; `write <file>` installs your rewrite, once the
-/// user has answered your question about the changes.
+/// Installs the imported global rules as ~/.may/AGENTS.md.
+///
+/// `keep` installs the source rules file unchanged; `write "<content>"` (or `write - < file` /
+/// `write - <<'EOF'`) installs your rewrite, once the user has answered your
+/// question about the changes.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum GlobalRulesArgs {
     /// Install the source rules file unchanged.
     Keep,
-    /// Install `file`, the rules with the changes the user approved.
+    /// Install the rewritten rules with the changes the user approved.
     Write {
-        /// The rewritten rules file.
-        file: String,
+        /// Rewritten rules text. Pass inline or pass `-` to read from stdin
+        /// (`< file`, `<<'EOF'`, or a pipe).
+        #[schemars(extend("x-stdin" = "explicit"))]
+        content: String,
     },
 }
 
 /// Why `global-rules` failed.
 #[derive(Debug, thiserror::Error)]
 pub enum GlobalRulesError {
-    /// The file to install could not be located.
-    #[error(transparent)]
-    Path(#[from] crate::agent_link::AgentLinkError),
     /// Reading the history failed.
     #[error("failed to read the session's answers: {0}")]
     Db(#[from] crate::db::ChatDbError),
+    /// The rewritten rules text was empty.
+    #[error("refusing to install empty global rules")]
+    EmptyContent,
     /// Copying or writing the rules failed.
     #[error("failed to install {} as {}: {source}", .from.display(), .to.display())]
     Install {
         /// The file installed.
         from: PathBuf,
+        /// `~/.may/AGENTS.md`.
+        to: PathBuf,
+        /// The failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Writing the rewritten rules failed.
+    #[error("failed to write {}: {source}", .to.display())]
+    Write {
         /// `~/.may/AGENTS.md`.
         to: PathBuf,
         /// The failure.
@@ -174,7 +187,6 @@ pub enum GlobalRulesError {
 struct InstalledText<'a> {
     unchanged: bool,
     source: &'a str,
-    written: &'a str,
     destination: &'a str,
 }
 
@@ -188,35 +200,24 @@ pub struct GlobalRulesTool {
     import: RulesImport,
     session_id: String,
     db: crate::db::ChatDb,
-    sandbox_dir: PathBuf,
-    workspace_mount: Option<aither_sandbox::MountRoot>,
 }
 
 impl GlobalRulesTool {
-    /// The command for the session `session_id`, whose sandbox is
-    /// `sandbox_dir` (mounted at `workspace_mount` in a container session).
+    /// The command for the session `session_id`.
     #[must_use]
-    pub const fn new(
-        import: RulesImport,
-        session_id: String,
-        db: crate::db::ChatDb,
-        sandbox_dir: PathBuf,
-        workspace_mount: Option<aither_sandbox::MountRoot>,
-    ) -> Self {
+    pub const fn new(import: RulesImport, session_id: String, db: crate::db::ChatDb) -> Self {
         Self {
             import,
             session_id,
             db,
-            sandbox_dir,
-            workspace_mount,
         }
     }
 
     /// Runs `args`, returning the text the model reads.
     ///
     /// # Errors
-    /// Returns [`GlobalRulesError`] when the file cannot be located, the
-    /// history cannot be read or the rules cannot be installed.
+    /// Returns [`GlobalRulesError`] when the content is empty, the history
+    /// cannot be read or the rules cannot be installed.
     ///
     /// # Panics
     /// Panics if a compiled-in result template fails to render.
@@ -235,12 +236,11 @@ impl GlobalRulesTool {
                 InstalledText {
                     unchanged: true,
                     source: &from.display().to_string(),
-                    written: "",
                     destination: &destination.display().to_string(),
                 }
                 .render()
             }
-            GlobalRulesArgs::Write { file } => {
+            GlobalRulesArgs::Write { content } => {
                 if !self
                     .db
                     .session_has_ask_user_answer(&self.session_id)
@@ -250,28 +250,18 @@ impl GlobalRulesTool {
                         .render()
                         .expect("the unanswered refusal renders"));
                 }
-                let sandbox_dir = self.sandbox_dir.clone();
-                let workspace_mount = self.workspace_mount.clone();
-                let requested = file.clone();
-                let from = blocking::unblock(move || {
-                    crate::agent_link::resolve_prompt_path(
-                        &sandbox_dir,
-                        workspace_mount.as_ref(),
-                        &requested,
-                    )
-                })
-                .await?;
-                async_fs::copy(&from, destination).await.map_err(|source| {
-                    GlobalRulesError::Install {
-                        from: from.clone(),
+                if content.trim().is_empty() {
+                    return Err(GlobalRulesError::EmptyContent);
+                }
+                async_fs::write(destination, content.as_bytes())
+                    .await
+                    .map_err(|source| GlobalRulesError::Write {
                         to: destination.clone(),
                         source,
-                    }
-                })?;
+                    })?;
                 InstalledText {
                     unchanged: false,
                     source: "",
-                    written: &file,
                     destination: &destination.display().to_string(),
                 }
                 .render()

@@ -864,6 +864,7 @@ pub struct SignCommitArgs {
     /// The commit object to sign, on stdin. git's signer program feeds it;
     /// the signature is printed.
     #[serde(default)]
+    #[schemars(extend("x-stdin" = "piped"))]
     pub input: Option<String>,
 }
 

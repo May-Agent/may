@@ -6,7 +6,7 @@
 //! or restarting recipient does not lose it; the wake callback then nudges
 //! the daemon to dispatch what is already stored.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use aither_core::llm::{Tool, ToolContext, ToolResult};
@@ -89,21 +89,9 @@ pub enum AgentLinkError {
     /// The sender addressed itself.
     #[error("an agent cannot send a message to itself")]
     SendToSelf,
-    /// A container session named a file outside its mounted sandbox.
-    #[error("{0} is outside the session workspace")]
-    OutsideSandbox(String),
     /// The message body is empty.
-    #[error("the message in {0} is empty")]
-    EmptyMessage(PathBuf),
-    /// The prompt file could not be read.
-    #[error("failed to read prompt file {path}: {source}")]
-    PromptFile {
-        /// File path.
-        path: PathBuf,
-        /// Underlying error.
-        #[source]
-        source: std::io::Error,
-    },
+    #[error("the message is empty")]
+    EmptyMessage,
     /// The recipient is idle past its prompt-cache lifetime.
     #[error("{}", cold_recipient_message(.0))]
     ColdRecipient(String),
@@ -842,21 +830,23 @@ impl AgentMessaging {
 ///
 /// Subcommands:
 /// - `agent list`
-/// - `agent send <name> <prompt-file>` stores the file's text as a message to the
-///   agent named `<name>` (or addressed by its id) and returns at once; the agent
-///   receives it at its next turn boundary, and an idle agent is woken by it. A
-///   reply is a message sent back the same way.
+/// - `agent send <name> "<message>"` (or `agent send <name> - < file` / `agent send <name> - <<'EOF'`)
+///   stores the message for the agent named `<name>` (or addressed by its id)
+///   and returns at once; the agent receives it at its next turn boundary, and
+///   an idle agent is woken by it. A reply is a message sent back the same way.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum AgentArgs {
     /// List the live agents with their working directory, state and roots.
     List,
-    /// Send the text of a file to another agent.
+    /// Send a message to another agent.
     Send {
         /// Name or id of the recipient, as `agent list` shows it.
         name: String,
-        /// File holding the message, as the terminal spells its path.
-        prompt_file: String,
+        /// Message text to send. Pass inline or pass `-` to read from stdin
+        /// (`< file`, `<<'EOF'`, or a pipe).
+        #[schemars(extend("x-stdin" = "explicit"))]
+        message: String,
     },
 }
 
@@ -865,247 +855,16 @@ pub enum AgentArgs {
 pub struct AgentTool {
     messaging: AgentMessaging,
     session_id: String,
-    sandbox_dir: PathBuf,
-    /// Where the sandbox appears inside the session's container, if it has one.
-    workspace_mount: Option<aither_sandbox::MountRoot>,
     languages: Option<crate::harness::language::LanguageGuard>,
 }
 
-fn normalize_relative_segments(
-    relative: &Path,
-    prompt_file: &str,
-) -> Result<PathBuf, AgentLinkError> {
-    let outside = || AgentLinkError::OutsideSandbox(prompt_file.to_string());
-    let mut cleaned = PathBuf::new();
-    for part in relative.components() {
-        match part {
-            std::path::Component::Normal(segment) => cleaned.push(segment),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir
-            | std::path::Component::RootDir
-            | std::path::Component::Prefix(_) => return Err(outside()),
-        }
-    }
-    if cleaned.as_os_str().is_empty() {
-        return Err(outside());
-    }
-    Ok(cleaned)
-}
-
-fn symlink_target_escapes_lexically(target: &Path) -> bool {
-    target.is_absolute()
-        || target.components().any(|part| {
-            matches!(
-                part,
-                std::path::Component::ParentDir
-                    | std::path::Component::RootDir
-                    | std::path::Component::Prefix(_)
-            )
-        })
-}
-
-/// The host file behind a path as the session's terminal spells it.
-///
-/// Both local and container roots are canonicalized on the host and every
-/// path component is checked so symlinks inside the workspace cannot escape
-/// to host files.
-///
-/// # Errors
-/// Fails when the path cannot be resolved inside the sandbox.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "synchronous sandbox path resolution; async callers wrap in blocking::unblock"
-)]
-pub fn resolve_prompt_path(
-    sandbox_dir: &Path,
-    mount: Option<&aither_sandbox::MountRoot>,
-    prompt_file: &str,
-) -> Result<PathBuf, AgentLinkError> {
-    let outside = || AgentLinkError::OutsideSandbox(prompt_file.to_string());
-    let root_dir = mount.map_or(sandbox_dir, |m| m.host_root.as_path());
-    let requested = Path::new(prompt_file);
-    let canonical_root = std::fs::canonicalize(root_dir).map_err(|source| {
-        if mount.is_some()
-            || requested.is_absolute()
-            || requested
-                .components()
-                .any(|part| matches!(part, std::path::Component::ParentDir))
-        {
-            outside()
-        } else {
-            AgentLinkError::PromptFile {
-                path: root_dir.join(requested),
-                source,
-            }
-        }
-    })?;
-
-    let raw_relative = if let Some(mount) = mount {
-        if requested.is_absolute() {
-            requested
-                .strip_prefix(mount.container_root.as_str())
-                .map_err(|_| outside())?
-                .to_path_buf()
-        } else {
-            requested.to_path_buf()
-        }
-    } else if requested.is_absolute() {
-        if let Ok(rel) = requested.strip_prefix(sandbox_dir) {
-            rel.to_path_buf()
-        } else if let Ok(rel) = requested.strip_prefix(&canonical_root) {
-            rel.to_path_buf()
-        } else if let (Some(parent), Some(file_name)) = (requested.parent(), requested.file_name())
-            && let Ok(canonical_parent) = std::fs::canonicalize(parent)
-            && let Ok(parent_rel) = canonical_parent.strip_prefix(&canonical_root)
-        {
-            parent_rel.join(file_name)
-        } else {
-            return Err(outside());
-        }
-    } else {
-        requested.to_path_buf()
-    };
-
-    let relative = normalize_relative_segments(&raw_relative, prompt_file)?;
-    let mut current = canonical_root.clone();
-    for part in relative.components() {
-        let std::path::Component::Normal(segment) = part else {
-            return Err(outside());
-        };
-        current.push(segment);
-        if let Ok(meta) = std::fs::symlink_metadata(&current)
-            && meta.file_type().is_symlink()
-        {
-            if let Ok(resolved) = std::fs::canonicalize(&current) {
-                if !resolved.starts_with(&canonical_root) {
-                    return Err(outside());
-                }
-                current = resolved;
-            } else {
-                let link_target = std::fs::read_link(&current).map_err(|_| outside())?;
-                if symlink_target_escapes_lexically(&link_target) {
-                    return Err(outside());
-                }
-            }
-        }
-    }
-
-    if let Ok(resolved) = std::fs::canonicalize(&current) {
-        if !resolved.starts_with(&canonical_root) {
-            return Err(outside());
-        }
-        return Ok(resolved);
-    }
-    if !current.starts_with(&canonical_root) {
-        return Err(outside());
-    }
-    Ok(current)
-}
-
-/// Async counterpart of [`resolve_prompt_path`] using non-blocking filesystem metadata.
-///
-/// # Errors
-/// Fails when the path cannot be resolved inside the sandbox.
-pub async fn resolve_prompt_path_async(
-    sandbox_dir: &Path,
-    mount: Option<&aither_sandbox::MountRoot>,
-    prompt_file: &str,
-) -> Result<PathBuf, AgentLinkError> {
-    let outside = || AgentLinkError::OutsideSandbox(prompt_file.to_string());
-    let root_dir = mount.map_or(sandbox_dir, |m| m.host_root.as_path());
-    let requested = Path::new(prompt_file);
-    let canonical_root = async_fs::canonicalize(root_dir).await.map_err(|source| {
-        if mount.is_some()
-            || requested.is_absolute()
-            || requested
-                .components()
-                .any(|part| matches!(part, std::path::Component::ParentDir))
-        {
-            outside()
-        } else {
-            AgentLinkError::PromptFile {
-                path: root_dir.join(requested),
-                source,
-            }
-        }
-    })?;
-
-    let raw_relative = if let Some(mount) = mount {
-        if requested.is_absolute() {
-            requested
-                .strip_prefix(mount.container_root.as_str())
-                .map_err(|_| outside())?
-                .to_path_buf()
-        } else {
-            requested.to_path_buf()
-        }
-    } else if requested.is_absolute() {
-        if let Ok(rel) = requested.strip_prefix(sandbox_dir) {
-            rel.to_path_buf()
-        } else if let Ok(rel) = requested.strip_prefix(&canonical_root) {
-            rel.to_path_buf()
-        } else if let (Some(parent), Some(file_name)) = (requested.parent(), requested.file_name())
-            && let Ok(canonical_parent) = async_fs::canonicalize(parent).await
-            && let Ok(parent_rel) = canonical_parent.strip_prefix(&canonical_root)
-        {
-            parent_rel.join(file_name)
-        } else {
-            return Err(outside());
-        }
-    } else {
-        requested.to_path_buf()
-    };
-
-    let relative = normalize_relative_segments(&raw_relative, prompt_file)?;
-    let mut current = canonical_root.clone();
-    for part in relative.components() {
-        let std::path::Component::Normal(segment) = part else {
-            return Err(outside());
-        };
-        current.push(segment);
-        if let Ok(meta) = async_fs::symlink_metadata(&current).await
-            && meta.file_type().is_symlink()
-        {
-            if let Ok(resolved) = async_fs::canonicalize(&current).await {
-                if !resolved.starts_with(&canonical_root) {
-                    return Err(outside());
-                }
-                current = resolved;
-            } else {
-                let link_target = async_fs::read_link(&current).await.map_err(|_| outside())?;
-                if symlink_target_escapes_lexically(&link_target) {
-                    return Err(outside());
-                }
-            }
-        }
-    }
-
-    if let Ok(resolved) = async_fs::canonicalize(&current).await {
-        if !resolved.starts_with(&canonical_root) {
-            return Err(outside());
-        }
-        return Ok(resolved);
-    }
-    if !current.starts_with(&canonical_root) {
-        return Err(outside());
-    }
-    Ok(current)
-}
-
 impl AgentTool {
-    /// The command for the session `session_id` whose sandbox is `sandbox_dir`.
+    /// The command for the session `session_id`.
     #[must_use]
-    pub const fn new(
-        messaging: AgentMessaging,
-        session_id: String,
-        sandbox_dir: PathBuf,
-        workspace_mount: Option<aither_sandbox::MountRoot>,
-    ) -> Self {
+    pub const fn new(messaging: AgentMessaging, session_id: String) -> Self {
         Self {
             messaging,
             session_id,
-            sandbox_dir,
-            workspace_mount,
             languages: None,
         }
     }
@@ -1188,31 +947,17 @@ impl Tool for AgentTool {
                     .render()
                     .expect("agent list template must render")
             }
-            AgentArgs::Send { name, prompt_file } => {
-                let path = resolve_prompt_path_async(
-                    &self.sandbox_dir,
-                    self.workspace_mount.as_ref(),
-                    &prompt_file,
-                )
-                .await?;
-                let body = async_fs::read_to_string(&path).await.map_err(|source| {
-                    AgentLinkError::PromptFile {
-                        path: path.clone(),
-                        source,
-                    }
-                })?;
-                if body.trim().is_empty() {
-                    return Err(AgentLinkError::EmptyMessage(path));
+            AgentArgs::Send { name, message } => {
+                let body = message.trim();
+                if body.is_empty() {
+                    return Err(AgentLinkError::EmptyMessage);
                 }
                 if let Some(guard) = &self.languages {
                     guard
-                        .check_working(body.trim(), crate::harness::language::WorkingText::Internal)
+                        .check_working(body, crate::harness::language::WorkingText::Internal)
                         .map_err(crate::agent::notices::language_refused)?;
                 }
-                let recipient = self
-                    .messaging
-                    .send(&self.session_id, &name, body.trim())
-                    .await?;
+                let recipient = self.messaging.send(&self.session_id, &name, body).await?;
                 AgentSentText {
                     recipient: &recipient,
                 }

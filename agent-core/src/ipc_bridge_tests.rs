@@ -18,6 +18,7 @@ mod tests {
         prompt: String,
         /// Text piped on stdin.
         #[serde(default)]
+        #[schemars(extend("x-stdin" = "piped"))]
         input: String,
         /// A body.
         #[serde(default)]
@@ -94,6 +95,78 @@ mod tests {
             assert!(output.contains("Options:"), "{flag}: {output}");
             assert!(!output.contains("ran prompt="), "{flag}: {output}");
         }
+    }
+
+    #[derive(Debug, Deserialize, JsonSchema)]
+    struct BriefArgs {
+        name: String,
+        #[serde(default)]
+        #[schemars(extend("x-positional" = true, "x-stdin" = "explicit"))]
+        prompt: Option<String>,
+    }
+
+    struct BriefTool;
+
+    impl Tool for BriefTool {
+        fn name(&self) -> Cow<'static, str> {
+            Cow::Borrowed("brief")
+        }
+
+        type Arguments = BriefArgs;
+        type Res = ToolResult;
+        type Error = core::convert::Infallible;
+
+        fn call(
+            &self,
+            args: Self::Arguments,
+            _cx: ToolContext,
+        ) -> impl Future<Output = Result<Self::Res, Self::Error>> + Send {
+            std::future::ready(Ok(ToolResult::text(format!(
+                "name={} prompt={:?}",
+                args.name, args.prompt
+            ))))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_stdin_supports_inline_heredoc_and_file_redirect_in_sandbox() {
+        let mut commands = CommandRegistryBuilder::new();
+        commands.configure_tool(BriefTool);
+        let session = tempfile::tempdir().expect("session dir");
+        let terminal = TestTerminal::with_commands(session.path(), commands).await;
+
+        let inline = terminal
+            .sandbox()
+            .run(session.path(), "brief general 'short task'")
+            .await
+            .expect("inline runs");
+        assert_eq!(inline.trim(), r#"name=general prompt=Some("short task")"#);
+
+        let heredoc = terminal
+            .sandbox()
+            .run(
+                session.path(),
+                "brief general - <<'EOF'\n- bullet one\n--help\nEOF",
+            )
+            .await
+            .expect("heredoc runs");
+        assert_eq!(
+            heredoc.trim(),
+            r#"name=general prompt=Some("- bullet one\n--help\n")"#
+        );
+
+        let redirect = terminal
+            .sandbox()
+            .run(
+                session.path(),
+                "printf 'from file\\n' > sub.txt && brief general - < sub.txt",
+            )
+            .await
+            .expect("redirect runs");
+        assert_eq!(
+            redirect.trim(),
+            r#"name=general prompt=Some("from file\n")"#
+        );
     }
 
     /// A command that panics fails its own call with a message, and the

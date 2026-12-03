@@ -178,12 +178,7 @@ async fn lone_agent_and_empty_new_sessions_keep_zero_swarm_exposure() {
         [] as [may_db::SwarmBoardRow; 0]
     );
 
-    let set = BoardCommandSet::new(tool_for_session(
-        fx.swarm.clone(),
-        "otter".to_string(),
-        fx.sandbox_dir("otter"),
-        None,
-    ));
+    let set = BoardCommandSet::new(tool_for_session(fx.swarm.clone(), "otter".to_string()));
     assert!(
         set.definitions().is_empty(),
         "lone working session must not see `board` in its command set"

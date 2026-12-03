@@ -9,7 +9,6 @@ pub mod diff;
 mod external;
 mod finished;
 mod message;
-mod mounts;
 mod report;
 mod tier;
 
@@ -22,5 +21,4 @@ pub use command::{
 pub use diff::{Baseline, WorktreeDiff};
 pub use external::{ExternalAgent, ExternalAgents, ExternalStart};
 pub use message::{SendMessageArgs, SendMessageTool};
-pub use mounts::{PromptFiles, SubagentFileMount};
 pub use tier::{Tier, TierModels};

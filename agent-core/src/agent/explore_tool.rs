@@ -23,20 +23,16 @@ const EXPLORE: &str = "explore";
 ///
 /// It investigates across the workspace and returns only its conclusion with
 /// `file:line` references, keeping search noise out of your context. Pass the
-/// brief inline (`explore "<brief>"` or `explore --prompt "<brief>"`) for
-/// direct one-turn calls, or `--prompt-file <path>` for long multi-line
-/// briefs. The result carries an id that `subagent resume` continues.
+/// brief inline (`explore "<brief>"`) or pass `-` to read long multi-line
+/// briefs from stdin (`explore - < file` or `explore - <<'EOF'`). The result
+/// carries an id that `subagent resume` continues.
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExploreArgs {
-    /// Inline brief describing what to investigate. Mutually exclusive with
-    /// `--prompt-file`; use `--prompt-file` for long multi-line briefs.
-    #[serde(default)]
-    #[schemars(extend("x-positional" = true))]
-    pub prompt: Option<String>,
-    /// Path to a file holding the brief. Mutually exclusive with `prompt`.
-    #[serde(default)]
-    pub prompt_file: Option<String>,
+    /// Brief describing what to investigate. Pass inline or pass `-` to read
+    /// from stdin (`< file`, `<<'EOF'`, or a pipe).
+    #[schemars(extend("x-positional" = true, "x-stdin" = "explicit"))]
+    pub prompt: String,
 }
 
 /// The `explore` command, delegating to a `subagent` tool.
@@ -67,8 +63,7 @@ where
     async fn call(&self, args: Self::Arguments, cx: ToolContext) -> Result<Self::Res, Self::Error> {
         let call = SubagentArgs {
             name: EXPLORE.to_string(),
-            prompt: args.prompt,
-            prompt_file: args.prompt_file,
+            prompt: Some(args.prompt),
             id: None,
             reason: None,
             agent: None,
@@ -96,33 +91,29 @@ mod tests {
     use crate::ipc::cli_to_json;
 
     #[test]
-    fn explore_cli_accepts_positional_flag_and_file_briefs() {
+    fn explore_cli_accepts_positional_and_flag_briefs_and_rejects_prompt_file() {
         let schema = serde_json::to_value(schemars::schema_for!(ExploreArgs)).expect("schema");
 
         let positional: ExploreArgs = serde_json::from_value(
             cli_to_json(&schema, &["trace compaction".into()]).expect("positional"),
         )
         .expect("deserialize positional");
-        assert_eq!(positional.prompt.as_deref(), Some("trace compaction"));
-        assert_eq!(positional.prompt_file, None);
+        assert_eq!(positional.prompt, "trace compaction");
 
         let flagged: ExploreArgs = serde_json::from_value(
             cli_to_json(&schema, &["--prompt".into(), "trace compaction".into()]).expect("flag"),
         )
         .expect("deserialize flag");
-        assert_eq!(flagged.prompt.as_deref(), Some("trace compaction"));
-        assert_eq!(flagged.prompt_file, None);
+        assert_eq!(flagged.prompt, "trace compaction");
 
-        let from_file: ExploreArgs = serde_json::from_value(
-            cli_to_json(&schema, &["--prompt-file".into(), "tmp/brief.md".into()]).expect("file"),
-        )
-        .expect("deserialize file");
-        assert_eq!(from_file.prompt, None);
-        assert_eq!(from_file.prompt_file.as_deref(), Some("tmp/brief.md"));
+        assert!(
+            cli_to_json(&schema, &["--prompt-file".into(), "tmp/brief.md".into()]).is_err(),
+            "--prompt-file must be rejected"
+        );
     }
 
     #[test]
-    fn subagent_cli_accepts_positional_flag_and_file_briefs() {
+    fn subagent_cli_accepts_positional_and_flag_briefs() {
         let schema = serde_json::to_value(schemars::schema_for!(SubagentArgs)).expect("schema");
 
         let inline: SubagentArgs = serde_json::from_value(
@@ -140,7 +131,6 @@ mod tests {
         .expect("deserialize inline");
         assert_eq!(inline.name, "general");
         assert_eq!(inline.prompt.as_deref(), Some("fix clippy warnings"));
-        assert_eq!(inline.prompt_file, None);
         assert_eq!(inline.tier, Some(crate::subagent::Tier::Fast));
 
         let resume: SubagentArgs = serde_json::from_value(
@@ -168,6 +158,5 @@ mod tests {
         assert_eq!(approve.name, "approve");
         assert_eq!(approve.id.as_deref(), Some("req-1"));
         assert_eq!(approve.prompt, None);
-        assert_eq!(approve.prompt_file, None);
     }
 }

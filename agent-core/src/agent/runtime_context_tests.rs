@@ -442,7 +442,7 @@ fn the_system_layout_places_the_command_table_after_capabilities() {
 fn capabilities_list_subagents_in_their_current_form() {
     let prompt = render_capabilities(&[], &Parameters::default());
     assert!(prompt.contains("`subagent <name> \"<brief>\"`"), "{prompt}");
-    assert!(prompt.contains("`--prompt-file <path>`"), "{prompt}");
+    assert!(prompt.contains("`subagent <name> - < file`"), "{prompt}");
     assert!(prompt.contains("`--write <dir>`"), "{prompt}");
     assert!(prompt.contains("`explore \"<brief>\"`"), "{prompt}");
     assert!(prompt.contains("- explore: "), "{prompt}");
@@ -638,10 +638,7 @@ fn the_efficiency_section_says_when_to_hand_exploration_to_explore() {
         prompt.contains("Delegate broad codebase exploration to `explore \"<brief>\"`"),
         "{prompt}"
     );
-    assert!(
-        prompt.contains("`explore --prompt-file <path>`"),
-        "{prompt}"
-    );
+    assert!(prompt.contains("`explore - < file`"), "{prompt}");
     assert!(
         prompt.contains("keeping noisy search output out of your main context"),
         "{prompt}"
@@ -1084,7 +1081,7 @@ fn orchestrator_mode_renders_delta_without_duplicating_efficiency() {
         assert!(block.contains(expected), "missing `{expected}`:\n{block}");
     }
     // Only the delta over `<efficiency>` — never repeats `explore` or `--tier fast` lint routing.
-    assert!(!block.contains("explore --prompt-file"), "{block}");
+    assert!(!block.contains("explore - < file"), "{block}");
     assert!(!block.contains("explore \""), "{block}");
     assert!(!block.contains("--tier fast"), "{block}");
 }

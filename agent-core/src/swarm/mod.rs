@@ -47,13 +47,8 @@ pub use tool::{BoardArgs, BoardCommandSet, BoardTool};
 
 /// Convenience constructor for [`BoardTool`].
 #[must_use]
-pub const fn tool_for_session(
-    swarm: SwarmService,
-    session_id: String,
-    sandbox_dir: PathBuf,
-    workspace_mount: Option<aither_sandbox::MountRoot>,
-) -> BoardTool {
-    BoardTool::new(swarm, session_id, sandbox_dir, workspace_mount)
+pub const fn tool_for_session(swarm: SwarmService, session_id: String) -> BoardTool {
+    BoardTool::new(swarm, session_id)
 }
 
 /// Max changed file paths listed inline in a PR board entry before `(+N more)`.
@@ -122,9 +117,9 @@ pub enum SwarmError {
         "no active swarm board for this repository (`[experimental] swarm` requires > 1 working session)"
     )]
     NoActiveBoard,
-    /// Message file was empty.
-    #[error("refusing to post an empty board message from {0}")]
-    EmptyMessage(PathBuf),
+    /// Message body was empty.
+    #[error("refusing to post an empty board message")]
+    EmptyMessage,
     /// `@mention` matched multiple members with the same title or bare id.
     #[error("{0}")]
     AmbiguousMention(String),

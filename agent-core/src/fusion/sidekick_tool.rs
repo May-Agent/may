@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -92,12 +91,10 @@ pub trait SidekickExecutor: Send + Sync {
 /// Delegate routine coding, builds, lints, and verification to the persistent Fusion sidekick.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct SidekickArgs {
-    /// Task brief or mid-run steer instructions for the sidekick.
-    #[serde(default)]
-    pub prompt: Option<String>,
-    /// Path to a UTF-8 file containing the brief or steer instructions (alternative to `--prompt`).
-    #[serde(default)]
-    pub prompt_file: Option<String>,
+    /// Task brief or mid-run steer instructions for the sidekick. Pass inline or
+    /// pass `-` to read from stdin (`< file`, `<<'EOF'`, or a pipe).
+    #[schemars(extend("x-positional" = true, "x-stdin" = "explicit"))]
+    pub prompt: String,
     /// Run the sidekick turn asynchronously while granting it an exclusive workspace write lease.
     #[serde(default, rename = "async", alias = "background")]
     pub async_run: bool,
@@ -109,7 +106,6 @@ pub struct SidekickTool {
     service: FusionService,
     pair: Arc<FusionPairState>,
     session_id: String,
-    sandbox_dir: PathBuf,
 }
 
 impl std::fmt::Debug for SidekickTool {
@@ -123,54 +119,23 @@ impl std::fmt::Debug for SidekickTool {
 impl SidekickTool {
     /// Creates a `sidekick` tool bound to `session_id`'s Fusion pair.
     #[must_use]
-    pub fn new(service: FusionService, session_id: String, sandbox_dir: PathBuf) -> Self {
+    pub fn new(service: FusionService, session_id: String) -> Self {
         let pair = service.pairs().for_parent(&session_id);
         Self {
             service,
             pair,
             session_id,
-            sandbox_dir,
         }
     }
 
-    async fn resolve_prompt(&self, args: &SidekickArgs) -> Result<String, String> {
-        let inline = args
-            .prompt
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
-        let file = args
-            .prompt_file
-            .as_deref()
-            .map(str::trim)
-            .filter(|path| !path.is_empty());
-        match (inline, file) {
-            (Some(_), Some(_)) => {
-                Err("pass either --prompt or --prompt-file, not both".to_string())
-            }
-            (None, None) => {
-                Err("missing brief: pass --prompt <text> or --prompt-file <path>".to_string())
-            }
-            (Some(text), None) => Ok(text.to_string()),
-            (None, Some(path)) => {
-                let resolved = {
-                    let candidate = PathBuf::from(path);
-                    if candidate.is_absolute() {
-                        candidate
-                    } else {
-                        self.sandbox_dir.join(candidate)
-                    }
-                };
-                let text = async_fs::read_to_string(&resolved).await.map_err(|error| {
-                    format!("failed to read prompt file {}: {error}", resolved.display())
-                })?;
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    return Err(format!("prompt file {} is empty", resolved.display()));
-                }
-                Ok(trimmed.to_string())
-            }
+    fn resolve_prompt(args: &SidekickArgs) -> Result<String, String> {
+        let trimmed = args.prompt.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "missing brief: pass \"<brief>\" inline or `-` to read from stdin".to_string(),
+            );
         }
+        Ok(trimmed.to_string())
     }
 
     /// Executes `sidekick` for `args`.
@@ -188,7 +153,7 @@ impl SidekickTool {
                     .to_string(),
             );
         };
-        let prompt = self.resolve_prompt(&args).await?;
+        let prompt = Self::resolve_prompt(&args)?;
         if let Some(tracker) = self.pair.existing_edit_tracker() {
             tracker.mark_sidekick_call();
         }
