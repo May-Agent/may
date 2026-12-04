@@ -2086,8 +2086,13 @@ impl MayAgent {
         let llm = resolved_provider
             .llm
             .with_context_window(model_context_window);
+        let effective_effort = if session_role.is_world_simulator() {
+            Some(ReasoningEffort::Low)
+        } else {
+            reasoning_effort
+        };
         let mut request_parameters =
-            super::provider::session_request_parameters(providers, &selector, reasoning_effort);
+            super::provider::session_request_parameters(providers, &selector, effective_effort);
         if world_mode.is_some() {
             crate::world::disable_hosted_web_tools(&mut request_parameters);
         }
@@ -3003,11 +3008,13 @@ impl MayAgent {
     pub async fn sync_for_turn(&mut self, input: TurnSyncInput<'_>) -> Result<(), MayAgentError> {
         let providers = super::Providers::new(input.may_config, input.pushed_providers);
         let selector = super::provider::parse_model_selector(input.current_model)?;
-        let mut request_parameters = super::provider::session_request_parameters(
-            providers,
-            &selector,
-            input.reasoning_effort,
-        );
+        let effective_effort = if self.session_role.is_world_simulator() {
+            Some(ReasoningEffort::Low)
+        } else {
+            input.reasoning_effort
+        };
+        let mut request_parameters =
+            super::provider::session_request_parameters(providers, &selector, effective_effort);
         if self.world_mode.is_some() {
             crate::world::disable_hosted_web_tools(&mut request_parameters);
         }
