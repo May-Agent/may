@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::chat::suffix_max_width;
 
-/// The cat, drawn in block characters; `●` marks an eye.
+/// The cat, drawn in Braille characters; `●` marks an eye.
 const LOGO: &str = include_str!("welcome_logo.txt");
 /// The character of [`LOGO`] drawn in the eye colour.
 const EYE: char = '●';
@@ -22,7 +22,7 @@ const INDENT: usize = 2;
 /// Narrowest text column worth drawing the logo next to.
 const MIN_TEXT_WIDTH: usize = 24;
 /// Logo row the text block starts on, level with the cat's eyes.
-const TEXT_ROW: usize = 3;
+const TEXT_ROW: usize = 5;
 
 /// The three text rows: name, version and working directory.
 #[derive(askama::Template)]
@@ -127,13 +127,14 @@ mod tests {
     fn screen(cwd: &str, width: u16) -> Vec<String> {
         let mut chat = ChatStream::new();
         chat.push_welcome(cwd.to_owned());
-        let area = Rect::new(0, 0, width, 14);
-        let mut terminal = Terminal::new(TestBackend::new(width, 14)).unwrap();
+        let height = 18;
+        let area = Rect::new(0, 0, width, height);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| render(frame, area, &chat, usize::MAX))
             .unwrap();
         let buffer = terminal.backend().buffer();
-        (0..14)
+        (0..height)
             .map(|y| {
                 // A wide glyph's trailing columns hold blanks: skip them.
                 let mut row = String::new();
@@ -167,7 +168,8 @@ mod tests {
     fn narrow_terminal_drops_logo_keeps_text() {
         let rows = screen("~/Coding/may", 30);
         let all = rows.join("\n");
-        assert!(!all.contains('█'), "{all}");
+        assert!(!all.contains('⣿'), "{all}");
+        assert!(!all.contains('●'), "{all}");
         assert!(all.contains("May"), "{all}");
         assert!(all.contains("~/Coding/may"), "{all}");
     }
@@ -198,11 +200,12 @@ mod tests {
             .filter(|span| span.style.fg == Some(ratatui::style::Color::Yellow))
             .count();
         assert_eq!(eye_count, 2);
-        let body = lines
+        let body_spans: Vec<_> = lines
             .iter()
             .flat_map(|line| &line.spans)
-            .filter(|span| span.content.contains('█'))
-            .all(|span| span.style.fg.is_none());
-        assert!(body);
+            .filter(|span| span.content.contains('⣿'))
+            .collect();
+        assert_ne!(body_spans, [] as [&ratatui::prelude::Span<'_>; 0]);
+        assert!(body_spans.iter().all(|span| span.style.fg.is_none()));
     }
 }
