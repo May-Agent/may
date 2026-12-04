@@ -1245,3 +1245,22 @@ fn cross_repo_guidance_routes_git_repositories_to_repo_clone_path() {
         "session must mention repo clone --path for another local repository:\n{session}"
     );
 }
+
+#[test]
+fn background_promotion_guidance_waits_for_delegated_subagents() {
+    let harness = super::build_harness();
+    assert!(
+        harness.contains("`subagent` or `explore`")
+            && harness.contains("wait for it to finish")
+            && harness.contains("duplicating the work"),
+        "harness prompt must instruct waiting for backgrounded subagents without duplicating their work:\n{harness}"
+    );
+
+    let capabilities = render_capabilities(&[], &Parameters::default());
+    assert!(
+        capabilities.contains("promotes to a background job")
+            && capabilities.contains("wait for it to finish")
+            && capabilities.contains("redoing its investigation or work"),
+        "capabilities prompt must instruct waiting for backgrounded subagent/explore calls:\n{capabilities}"
+    );
+}
