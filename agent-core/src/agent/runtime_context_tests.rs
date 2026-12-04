@@ -260,6 +260,7 @@ fn render_capabilities(commands: &[(String, String)], parameters: &Parameters) -
         parameters,
         dir.path(),
         false,
+        false,
     ))
     .expect("capabilities render")
 }
@@ -273,6 +274,7 @@ fn offline_mode_omits_web_research_subagent_unless_hosted_search_is_enabled() {
         &Parameters::default(),
         dir.path(),
         true,
+        false,
     ))
     .expect("offline capabilities render");
     assert!(
@@ -287,9 +289,23 @@ fn offline_mode_omits_web_research_subagent_unless_hosted_search_is_enabled() {
         &Parameters::default(),
         dir.path(),
         false,
+        false,
     ))
     .expect("online capabilities render");
     assert!(online_prompt.contains("- research:"), "{online_prompt}");
+
+    let world_prompt = tokio_test::block_on(build_capabilities(
+        &[],
+        &[],
+        &Parameters::default(),
+        dir.path(),
+        true,
+        true,
+    ))
+    .expect("world capabilities render");
+    assert!(world_prompt.contains("The `websearch` tool looks up current information."));
+    assert!(!world_prompt.contains("The `web_search` tool"));
+    assert!(world_prompt.contains("- research:"), "{world_prompt}");
 }
 
 #[test]
@@ -308,6 +324,7 @@ fn the_computer_skill_is_listed_only_where_computer_is_registered() {
             &[],
             &Parameters::default(),
             dir.path(),
+            false,
             false,
         ))
         .expect("capabilities render")
@@ -663,6 +680,7 @@ fn the_capabilities_section_carries_each_core_commands_usage() {
         &core,
         &Parameters::default(),
         dir.path(),
+        false,
         false,
     ))
     .expect("capabilities render");

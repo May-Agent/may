@@ -821,8 +821,12 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
             .identity(identity);
         match &source {
             Source::Definition(definition) => {
+                let mut parameters = slot.parameters;
+                if settings.toolkit.is_world_mode() {
+                    crate::world::disable_hosted_web_tools(&mut parameters);
+                }
                 builder = builder
-                    .request_parameters(slot.parameters)
+                    .request_parameters(parameters)
                     .claude_cache_ttl(crate::cache_lifetime::claude_cache_ttl(
                         settings.cache_lifetime,
                     ))
