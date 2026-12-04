@@ -54,9 +54,27 @@ fn main() {
         Path::new("../web-ui/dist/index.html").exists(),
         "web-ui build did not produce dist/index.html"
     );
+    for required in [
+        "../web-ui/dist/favicon.svg",
+        "../web-ui/dist/icon-192.png",
+        "../web-ui/dist/icon-512.png",
+        "../web-ui/dist/icon-maskable-512.png",
+        "../web-ui/dist/apple-touch-icon.png",
+        "../web-ui/dist/manifest.webmanifest",
+    ] {
+        assert!(
+            Path::new(required).exists(),
+            "web-ui build did not produce {required}"
+        );
+    }
 }
 
 fn watch_web_ui_inputs() {
+    let logo_svg = Path::new("../assets/logo.svg");
+    if logo_svg.exists() {
+        println!("cargo:rerun-if-changed=../assets/logo.svg");
+    }
+
     let web_ui_dir = Path::new("../web-ui");
     if !web_ui_dir.exists() {
         return;
