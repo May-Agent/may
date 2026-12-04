@@ -59,6 +59,19 @@ fn parse_selector_list(values: &[String]) -> SkyResult<Vec<ModelSelector>> {
         .collect()
 }
 
+fn parse_tier_model_list(
+    values: &[String],
+) -> SkyResult<Vec<may_protocol::model_selector::TierModel>> {
+    values
+        .iter()
+        .map(|value| {
+            value
+                .parse::<may_protocol::model_selector::TierModel>()
+                .map_err(bad_request_error)
+        })
+        .collect()
+}
+
 pub async fn list_skills_for_profile(
     state: &DaemonState,
     profile_id: &str,
@@ -259,9 +272,9 @@ async fn run_save_full_config(state: Arc<DaemonState>, req: UiFullConfig) -> Sky
     let previous_config = state.config_snapshot();
     let codec = req.stream.codec;
     let job_pool_size = parse_job_pool_size(req.sandbox.job_pool_size)?;
-    let advanced = parse_selector_list(&req.models.advanced)?;
-    let balanced = parse_selector_list(&req.models.balanced)?;
-    let fast = parse_selector_list(&req.models.fast)?;
+    let advanced = parse_tier_model_list(&req.models.advanced)?;
+    let balanced = parse_tier_model_list(&req.models.balanced)?;
+    let fast = parse_tier_model_list(&req.models.fast)?;
     let image_generation = parse_selector_list(&req.models.image_generation)?;
     let compaction_model = req
         .models

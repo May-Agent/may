@@ -366,39 +366,11 @@ struct OpenAiModelDescriptor {
     input_token_limit: Option<u32>,
 }
 
-/// Trailing tokens a provider catalog uses to encode a reasoning-effort rung
-/// inside the model uid (`o4-mini-high`, `claude-opus-5-5-low`).
-const EFFORT_UID_TOKENS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-/// Speed markers that may follow the effort rung in a uid
-/// (`claude-opus-5-5-low-fast`, `o4-mini-high-lightning`). The marker belongs to
-/// the family, the effort rung does not.
-const EFFORT_UID_TAGS: &[&str] = &["-fast", "-lightning"];
-
-/// The family a catalog uid belongs to once its effort rung is stripped.
-///
-/// `o4-mini-high` and `o4-mini-max` share the `o4-mini` family, and a trailing
-/// speed marker stays with the family (`o4-mini-high-lightning` →
-/// `o4-mini-lightning`). Providers whose catalog encodes effort in the uid
-/// pick the rung through the reasoning-effort ladder rather than a suffixed
-/// model.
-#[must_use]
-pub fn effort_family_base(model_id: &str) -> String {
-    for tag in EFFORT_UID_TAGS.iter().chain([&""]) {
-        let Some(core) = model_id.strip_suffix(tag) else {
-            continue;
-        };
-        for token in EFFORT_UID_TOKENS {
-            let suffix = format!("-{token}");
-            if let Some(base) = core.strip_suffix(&suffix)
-                && !base.is_empty()
-            {
-                return format!("{base}{tag}");
-            }
-        }
-    }
-    model_id.to_string()
-}
+pub use may_config::effort::{
+    ModelEffortError, allowed_efforts_for_model, effort_family_base, effort_rung_rank,
+    effort_uid_token, model_supports_reasoning_effort, provider_effort_ladder,
+    validate_model_effort,
+};
 
 /// The context window of `model_id` on `provider_id`: what the provider
 /// reports in its model list, else the `aither_models` table (also looked up
@@ -443,36 +415,6 @@ pub fn same_selectable_model(a: &str, b: &str) -> bool {
     };
     a.provider_id() == b.provider_id()
         && effort_family_base(a.model_id()) == effort_family_base(b.model_id())
-}
-
-/// Position of `rung` on the canonical effort order (`none` … `max`),
-/// for sorting a family's served rungs.
-#[must_use]
-pub fn effort_rung_rank(rung: &str) -> usize {
-    EFFORT_UID_TOKENS
-        .iter()
-        .position(|token| *token == rung)
-        .unwrap_or(usize::MAX)
-}
-
-/// The effort rung a catalog uid expresses, if it carries one
-/// (`o4-mini-high-lightning` → `high`).
-#[must_use]
-pub fn effort_uid_token(model_id: &str) -> Option<&'static str> {
-    for tag in EFFORT_UID_TAGS.iter().chain([&""]) {
-        let Some(core) = model_id.strip_suffix(tag) else {
-            continue;
-        };
-        for token in EFFORT_UID_TOKENS {
-            if core
-                .strip_suffix(&format!("-{token}"))
-                .is_some_and(|base| !base.is_empty())
-            {
-                return Some(token);
-            }
-        }
-    }
-    None
 }
 
 /// The effort rungs a catalog serves per `(provider id, family base)`, in
@@ -604,26 +546,6 @@ impl OutdatedIndex {
 
 /// The level a session uses before any selection.
 pub const DEFAULT_EFFORT: &str = "medium";
-
-/// The reasoning-effort ladder a provider's wire protocol expresses.
-///
-/// Every rung is concrete — the session's effort is the one it last selected, and
-/// "default" before any selection means medium, not a provider-decided
-/// level. Families outside a ladder still take it: vendors map what they can
-/// on their own API-compat layer and reject what a model does not have.
-#[must_use]
-pub const fn provider_effort_ladder(
-    provider_type: Option<ProviderType>,
-) -> &'static [&'static str] {
-    const OPENAI: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-    const CLAUDE: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
-    const GEMINI: &[&str] = &["minimal", "low", "medium", "high"];
-    match provider_type {
-        Some(ProviderType::Anthropic) => CLAUDE,
-        Some(ProviderType::Google) => GEMINI,
-        _ => OPENAI,
-    }
-}
 
 /// The effort rungs offered for `model_id` on `provider_id`: the family's
 /// served rungs when the catalog reports them, else the provider protocol's

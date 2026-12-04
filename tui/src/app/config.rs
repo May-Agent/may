@@ -465,29 +465,66 @@ impl App {
                     self.auto_populate_models_if_empty();
                 }
             }
-            ConfigSection::Models => {
-                // Parse comma-separated model list
-                let mut models = Vec::new();
-                for entry in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    match entry.parse::<ModelSelector>() {
-                        Ok(selector) => models.push(selector),
-                        Err(error) => {
-                            // The edit stays open so the user can fix it;
-                            // nothing is persisted from a partial parse.
-                            self.set_status(format!("Invalid model selector: {error}"));
-                            return None;
+            ConfigSection::Models => match selected {
+                0..=2 => {
+                    let mut models = Vec::new();
+                    for entry in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        match entry.parse::<may_protocol::model_selector::TierModel>() {
+                            Ok(tier_model) => {
+                                if let Some(effort) = tier_model.effort {
+                                    let ptype = self
+                                        .config
+                                        .provider
+                                        .get(tier_model.provider_id())
+                                        .map(|p| p.resolve_type(tier_model.provider_id()))
+                                        .or_else(|| {
+                                            Some(ProviderType::from_id(tier_model.provider_id()))
+                                        });
+                                    if let Err(error) = may_config::effort::validate_model_effort(
+                                        &tier_model.model,
+                                        ptype,
+                                        effort,
+                                    ) {
+                                        self.set_status(format!("Invalid tier effort: {error}"));
+                                        return None;
+                                    }
+                                }
+                                models.push(tier_model);
+                            }
+                            Err(error) => {
+                                self.set_status(format!("Invalid model entry: {error}"));
+                                return None;
+                            }
                         }
                     }
+                    match selected {
+                        0 => self.config.models.advanced = models,
+                        1 => self.config.models.balanced = models,
+                        2 => self.config.models.fast = models,
+                        _ => {}
+                    }
                 }
-                match selected {
-                    0 => self.config.models.advanced = models,
-                    1 => self.config.models.balanced = models,
-                    2 => self.config.models.fast = models,
-                    3 => self.config.models.image_generation = models,
-                    4 => self.config.models.compaction_model = models.into_iter().next(),
-                    _ => {}
+                3..=4 => {
+                    let mut models = Vec::new();
+                    for entry in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        match entry.parse::<ModelSelector>() {
+                            Ok(selector) => models.push(selector),
+                            Err(error) => {
+                                // The edit stays open so the user can fix it;
+                                // nothing is persisted from a partial parse.
+                                self.set_status(format!("Invalid model selector: {error}"));
+                                return None;
+                            }
+                        }
+                    }
+                    match selected {
+                        3 => self.config.models.image_generation = models,
+                        4 => self.config.models.compaction_model = models.into_iter().next(),
+                        _ => {}
+                    }
                 }
-            }
+                _ => {}
+            },
             ConfigSection::Preferences => match selected {
                 0 => {
                     // Parse max_iterations
@@ -582,9 +619,9 @@ impl App {
             .sandbox
             .job_pool_size
             .and_then(std::num::NonZeroUsize::new);
-        self.config.models.advanced = parse_selectors(&full.models.advanced);
-        self.config.models.balanced = parse_selectors(&full.models.balanced);
-        self.config.models.fast = parse_selectors(&full.models.fast);
+        self.config.models.advanced = parse_tier_models(&full.models.advanced);
+        self.config.models.balanced = parse_tier_models(&full.models.balanced);
+        self.config.models.fast = parse_tier_models(&full.models.fast);
         self.config.models.image_generation = parse_selectors(&full.models.image_generation);
         self.config.models.compaction_model = full
             .models
@@ -634,9 +671,18 @@ impl App {
 
             if provider_str == "unknown" {
                 // Custom/OpenRouter - use preset models
-                self.config.models.advanced = vec![ModelSelector::new(id, "claude-opus-4")];
-                self.config.models.balanced = vec![ModelSelector::new(id, "claude-sonnet-4")];
-                self.config.models.fast = vec![ModelSelector::new(id, "claude-haiku-4")];
+                self.config.models.advanced =
+                    vec![may_protocol::model_selector::TierModel::from_selector(
+                        ModelSelector::new(id, "claude-opus-4"),
+                    )];
+                self.config.models.balanced =
+                    vec![may_protocol::model_selector::TierModel::from_selector(
+                        ModelSelector::new(id, "claude-sonnet-4"),
+                    )];
+                self.config.models.fast =
+                    vec![may_protocol::model_selector::TierModel::from_selector(
+                        ModelSelector::new(id, "claude-haiku-4"),
+                    )];
                 return;
             }
 
@@ -651,22 +697,25 @@ impl App {
                 }
                 let tier = get_model_tier(&model_id);
                 if tier == ModelTier::Advanced && self.config.models.advanced.is_empty() {
-                    self.config
-                        .models
-                        .advanced
-                        .push(ModelSelector::new(id, &model_id));
+                    self.config.models.advanced.push(
+                        may_protocol::model_selector::TierModel::from_selector(ModelSelector::new(
+                            id, &model_id,
+                        )),
+                    );
                 }
                 if tier == ModelTier::Balanced && self.config.models.balanced.is_empty() {
-                    self.config
-                        .models
-                        .balanced
-                        .push(ModelSelector::new(id, &model_id));
+                    self.config.models.balanced.push(
+                        may_protocol::model_selector::TierModel::from_selector(ModelSelector::new(
+                            id, &model_id,
+                        )),
+                    );
                 }
                 if tier == ModelTier::Fast && self.config.models.fast.is_empty() {
-                    self.config
-                        .models
-                        .fast
-                        .push(ModelSelector::new(id, model_id));
+                    self.config.models.fast.push(
+                        may_protocol::model_selector::TierModel::from_selector(ModelSelector::new(
+                            id, model_id,
+                        )),
+                    );
                 }
             }
             return;
@@ -677,6 +726,12 @@ impl App {
 /// The selectors of a UI model list, in order; a selector that does not
 /// parse is dropped rather than killing the push.
 fn parse_selectors(list: &[String]) -> Vec<ModelSelector> {
+    list.iter().filter_map(|entry| entry.parse().ok()).collect()
+}
+
+/// The tier entries (model + optional effort) of a UI model list, in order; an
+/// entry that does not parse is dropped rather than killing the push.
+fn parse_tier_models(list: &[String]) -> Vec<may_protocol::model_selector::TierModel> {
     list.iter().filter_map(|entry| entry.parse().ok()).collect()
 }
 

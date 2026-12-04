@@ -628,7 +628,7 @@ fn select_exec_model(config: &MayConfig) -> may_agent::ModelSelector {
     config
         .last_model
         .clone()
-        .or_else(|| config.models.advanced.first().cloned())
+        .or_else(|| config.models.advanced.first().map(|e| e.model.clone()))
         .unwrap_or_else(|| panic!("may exec requires at least one configured model"))
 }
 

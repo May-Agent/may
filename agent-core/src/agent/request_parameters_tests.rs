@@ -127,7 +127,9 @@ fn claude_config(stub: &ClaudeStub) -> MayConfig {
             .with_api_key("test-key")
             .with_base_url(stub.base_url.clone()),
     );
-    config.models.advanced = vec![ModelSelector::new("claude", CLAUDE_MODEL)];
+    config.models.advanced = vec![may_protocol::model_selector::TierModel::from_selector(
+        ModelSelector::new("claude", CLAUDE_MODEL),
+    )];
     config.last_model = Some(ModelSelector::new("claude", CLAUDE_MODEL));
     config
 }
@@ -436,9 +438,8 @@ async fn custom_responses_replays_reasoning_summary_and_accounts_excluded_cache_
         .with_base_url(stub.base_url.clone());
     instance.api = Some(crate::config::ProviderApi::Responses);
     config.provider.insert("session".to_string(), instance);
-    config.models.advanced = vec![crate::model_selector::ModelSelector::new(
-        "session",
-        SESSION_MODEL,
+    config.models.advanced = vec![may_protocol::model_selector::TierModel::from_selector(
+        crate::model_selector::ModelSelector::new("session", SESSION_MODEL),
     )];
     config.last_model = Some(crate::model_selector::ModelSelector::new(
         "session",

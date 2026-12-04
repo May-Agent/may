@@ -83,6 +83,9 @@ pub struct SubagentDefinition {
     /// The concrete `provider::model` it runs on, pinned past any tier and
     /// past what a call may choose; `None` leaves the choice to `tier`.
     pub model: Option<may_protocol::model_selector::ModelSelector>,
+    /// The reasoning effort pinned by the definition; when set, callers cannot
+    /// override it with `--effort`.
+    pub effort: Option<aither_core::llm::model::ReasoningEffort>,
     /// What it may write besides its own working directory.
     pub access: SubagentAccess,
 }
@@ -98,6 +101,8 @@ struct DefinitionFile {
     tier: Option<ModelTier>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    effort: Option<aither_core::llm::model::ReasoningEffort>,
     access: SubagentAccess,
 }
 
@@ -122,6 +127,9 @@ pub enum DefinitionError {
     /// `tier` and `model` were both declared.
     #[error("a definition takes `tier` or `model`, not both")]
     TierAndModel,
+    /// `effort` is not supported by the pinned `model`.
+    #[error(transparent)]
+    Effort(#[from] crate::effort::ModelEffortError),
 }
 
 /// Checks that `name` can name a subagent: a file name of ASCII letters,
@@ -169,12 +177,20 @@ impl SubagentDefinition {
         if file.tier.is_some() && model.is_some() {
             return Err(DefinitionError::TierAndModel);
         }
+        if let (Some(selector), Some(effort)) = (model.as_ref(), file.effort) {
+            crate::effort::validate_model_effort(
+                selector,
+                Some(crate::config::ProviderType::from_id(selector.provider_id())),
+                effort,
+            )?;
+        }
         Ok(Self {
             name: file.name,
             description: file.description.trim().to_string(),
             prompt: file.prompt.trim().to_string(),
             tier: file.tier,
             model,
+            effort: file.effort,
             access: file.access,
         })
     }
@@ -368,13 +384,21 @@ You review.
                 prompt: "You review.".to_string(),
                 tier: Some(ModelTier::Balanced),
                 model: None,
+                effort: None,
                 access: SubagentAccess::Worktrees,
             }
+        );
+        let pinned_effort =
+            SubagentDefinition::parse(&format!("{DEFINITION}effort = \"low\"\n")).unwrap();
+        assert_eq!(
+            pinned_effort.effort,
+            Some(aither_core::llm::model::ReasoningEffort::Low)
         );
         let routed =
             SubagentDefinition::parse(&DEFINITION.replace("tier = \"balanced\"\n", "")).unwrap();
         assert_eq!(routed.tier, None);
         assert_eq!(routed.model, None);
+        assert_eq!(routed.effort, None);
     }
 
     #[test]
@@ -529,5 +553,43 @@ You review.
                 Err(ResolveError::NotFound { .. })
             ));
         }
+    }
+
+    #[test]
+    fn bundled_explore_pins_fast_tier_and_low_effort() {
+        let defs = bundled_definitions();
+        let explore = defs
+            .into_iter()
+            .find(|def| def.name == "explore")
+            .expect("bundled explore definition");
+        assert_eq!(explore.tier, Some(ModelTier::Fast));
+        assert_eq!(
+            explore.effort,
+            Some(aither_core::llm::model::ReasoningEffort::Low)
+        );
+        assert_eq!(explore.access, SubagentAccess::ReadOnly);
+    }
+
+    #[test]
+    fn model_pinned_definition_validates_effort_for_that_model() {
+        let valid = DEFINITION.replace(
+            "tier = \"balanced\"",
+            "model = \"google::gemini-2.5-pro\"\neffort = \"high\"",
+        );
+        let def = SubagentDefinition::parse(&valid).expect("valid google effort");
+        assert_eq!(
+            def.effort,
+            Some(aither_core::llm::model::ReasoningEffort::High)
+        );
+
+        let invalid = DEFINITION.replace(
+            "tier = \"balanced\"",
+            "model = \"google::gemini-2.5-pro\"\neffort = \"max\"",
+        );
+        let err = SubagentDefinition::parse(&invalid).expect_err("google rejects max");
+        assert!(
+            err.to_string().contains("minimal, low, medium, high"),
+            "{err}"
+        );
     }
 }

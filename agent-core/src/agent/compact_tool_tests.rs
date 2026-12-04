@@ -210,7 +210,9 @@ pub(super) fn config_for(
             .with_api_key("test-key")
             .with_base_url(model.base_url.clone()),
     );
-    config.models.advanced = vec![ModelSelector::new("session", SESSION_MODEL)];
+    config.models.advanced = vec![may_protocol::model_selector::TierModel::from_selector(
+        ModelSelector::new("session", SESSION_MODEL),
+    )];
     config.last_model = Some(ModelSelector::new("session", SESSION_MODEL));
     config.context = context;
     config

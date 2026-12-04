@@ -413,7 +413,7 @@ where
     let session_model = ModelSlot::new(config.llm.clone(), config.request_parameters.clone());
     let flagship = config.ask_flagship.unwrap_or_else(|| session_model.clone());
     let balanced = config.ask_balanced.unwrap_or_else(|| session_model.clone());
-    let fast = config.ask_fast.unwrap_or(session_model);
+    let fast = config.ask_fast.unwrap_or_else(|| session_model.clone());
     let fast_llm = fast.llm.clone();
     let tailscale_bin = config
         .live_config
@@ -436,7 +436,7 @@ where
     );
     let ask_command = AskCommand::new(fast_llm.clone())
         .with_parameters(fast.parameters.clone())
-        .with_flagship(flagship.llm, flagship.parameters)
+        .with_flagship(flagship.llm.clone(), flagship.parameters.clone())
         .with_balanced(balanced.llm.clone(), balanced.parameters.clone());
     register_tool_with_description(builder, &mut descriptions, ask_command);
     register_tool_with_description(
@@ -855,13 +855,11 @@ where
         });
     }
 
-    // A subagent runs on the model of its definition's tier: the models `ask`
-    // offers.
-    // The main agent is declared on the advanced tier and a fork must resolve
-    // to the model the main agent runs on, so the advanced slot is the
-    // session's own model.
+    // A subagent runs on the model and configured effort of its tier; a fork
+    // runs on the session's own slot so it stays on the main agent's prefix.
     let tiers = TierModels {
-        advanced: ModelSlot::new(config.llm.clone(), config.request_parameters.clone()),
+        session: session_model,
+        advanced: flagship,
         balanced: balanced.clone(),
         fast: fast.clone(),
     };

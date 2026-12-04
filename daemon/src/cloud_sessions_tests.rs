@@ -783,7 +783,9 @@ async fn memory_extraction_on_a_cloud_home_uses_the_pushed_provider() {
     let (daemon, remote, _) = codespace_daemon().await;
     // The codespace's fast tier names Copilot, which only a push provides.
     remote.update_config(|config| {
-        config.models.fast = vec![ModelSelector::new("copilot", "gpt-5-mini")];
+        config.models.fast = vec![may_protocol::model_selector::TierModel::from_selector(
+            ModelSelector::new("copilot", "gpt-5-mini"),
+        )];
     });
     assert!(remote.config_snapshot().provider.is_empty());
     let db = remote.db();
@@ -880,7 +882,9 @@ async fn a_cloud_home_runs_titles_and_memory_on_the_pushed_fast_tier() {
             "copilot".into(),
             ProviderInstance::new(ProviderType::Copilot),
         );
-        config.models.fast = vec![ModelSelector::new("copilot", model)];
+        config.models.fast = vec![may_protocol::model_selector::TierModel::from_selector(
+            ModelSelector::new("copilot", model),
+        )];
         sessions.config.store(Arc::new(config));
     };
     fast_on("gpt-5-mini");
@@ -973,7 +977,11 @@ async fn a_cloud_home_runs_titles_and_memory_on_the_pushed_fast_tier() {
     let pushed = remote.pushed_providers.clone();
     eventually("the changed tiers reaching the codespace", || {
         let fast = pushed.tiers().fast.clone();
-        async move { fast == [ModelSelector::new("copilot", "gpt-5-nano")] }
+        async move {
+            fast == [may_protocol::model_selector::TierModel::from_selector(
+                ModelSelector::new("copilot", "gpt-5-nano"),
+            )]
+        }
     })
     .await;
     assert_eq!(title().await, None);

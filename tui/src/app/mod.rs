@@ -6758,9 +6758,8 @@ mod tests {
         config
             .models
             .advanced
-            .push(may_protocol::model_selector::ModelSelector::new(
-                "anthropic",
-                "claude-test",
+            .push(may_protocol::model_selector::TierModel::from_selector(
+                may_protocol::model_selector::ModelSelector::new("anthropic", "claude-test"),
             ));
         let secrets = may_config::secrets::Secrets::load(
             &may_config::secrets::SecretStore::new(sessions.may_dir()),

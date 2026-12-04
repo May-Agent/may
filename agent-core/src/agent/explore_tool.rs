@@ -19,7 +19,8 @@ use crate::subagent::SubagentArgs;
 /// The subagent this command runs.
 const EXPLORE: &str = "explore";
 
-/// Run the read-only `explore` subagent on the fast model in its own context.
+/// Run the read-only `explore` subagent on the fast model at low reasoning
+/// effort in its own context.
 ///
 /// It investigates across the workspace and returns only its conclusion with
 /// `file:line` references, keeping search noise out of your context. Pass the
@@ -69,6 +70,7 @@ where
             agent: None,
             model: None,
             tier: None,
+            effort: None,
             write: Vec::new(),
             commit_worktrees: Vec::new(),
         };
@@ -109,6 +111,14 @@ mod tests {
         assert!(
             cli_to_json(&schema, &["--prompt-file".into(), "tmp/brief.md".into()]).is_err(),
             "--prompt-file must be rejected"
+        );
+        assert!(
+            cli_to_json(
+                &schema,
+                &["--effort".into(), "high".into(), "trace compaction".into()]
+            )
+            .is_err(),
+            "explore must not expose --effort"
         );
     }
 

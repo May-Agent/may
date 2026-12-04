@@ -170,11 +170,11 @@ pub struct ProviderPush {
 #[serde(rename_all = "camelCase")]
 pub struct PushedTiers {
     /// The fast tier.
-    #[schema(value_type = Vec<String>)]
-    pub fast: Vec<ModelSelector>,
+    #[schema(value_type = Vec<serde_json::Value>)]
+    pub fast: Vec<may_protocol::model_selector::TierModel>,
     /// The balanced tier.
-    #[schema(value_type = Vec<String>)]
-    pub balanced: Vec<ModelSelector>,
+    #[schema(value_type = Vec<serde_json::Value>)]
+    pub balanced: Vec<may_protocol::model_selector::TierModel>,
 }
 
 impl PushedTiers {
@@ -187,9 +187,10 @@ impl PushedTiers {
         }
     }
 
-    /// The models of `tier`; none for a tier that is not pushed.
+    /// The tier entries (model + optional effort) of `tier`; none for a tier
+    /// that is not pushed.
     #[must_use]
-    pub fn models(&self, tier: ModelTier) -> &[ModelSelector] {
+    pub fn entries(&self, tier: ModelTier) -> &[may_protocol::model_selector::TierModel] {
         match tier {
             ModelTier::Fast => &self.fast,
             ModelTier::Balanced => &self.balanced,
@@ -197,9 +198,21 @@ impl PushedTiers {
         }
     }
 
-    /// Every model of both tiers, fast first.
+    /// The model selectors of `tier`; none for a tier that is not pushed.
+    #[must_use]
+    pub fn models(&self, tier: ModelTier) -> Vec<ModelSelector> {
+        self.entries(tier)
+            .iter()
+            .map(|entry| entry.model.clone())
+            .collect()
+    }
+
+    /// Every model selector of both tiers, fast first.
     pub fn all(&self) -> impl Iterator<Item = &ModelSelector> {
-        self.fast.iter().chain(&self.balanced)
+        self.fast
+            .iter()
+            .chain(&self.balanced)
+            .map(may_protocol::model_selector::TierModel::selector)
     }
 }
 
