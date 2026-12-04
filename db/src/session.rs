@@ -33,7 +33,7 @@ use super::common::{
 };
 use super::entity::{
     session_execution_modes, session_memory, session_pending_permissions,
-    session_pending_workspace, session_plans, session_runtimes, session_worlds, session_yolo,
+    session_pending_workspace, session_plans, session_runtimes, session_truman, session_yolo,
     sessions,
 };
 use super::{ChatDb, ChatDbError, query};
@@ -53,7 +53,7 @@ struct SessionModeRows<'a> {
     plan: Option<&'a session_plans::Model>,
     execution_mode: Option<&'a session_execution_modes::Model>,
     yolo: Option<&'a session_yolo::Model>,
-    world: Option<&'a session_worlds::Model>,
+    truman: Option<&'a session_truman::Model>,
     memory: Option<&'a session_memory::Model>,
 }
 
@@ -354,19 +354,19 @@ impl ChatDb {
                 None => ExecutionMode::Standard,
             },
             yolo: mode_rows.yolo.is_some_and(|row| row.enabled),
-            world: mode_rows
-                .world
+            truman: mode_rows
+                .truman
                 .map(|row| {
                     let model = row
                         .model
                         .parse::<may_protocol::model_selector::ModelSelector>()
                         .map_err(|error| {
                             ChatDbError::Storage(format!(
-                                "invalid world agent model '{}' for session '{}': {error}",
+                                "invalid truman model '{}' for session '{}': {error}",
                                 row.model, row.session_id
                             ))
                         })?;
-                    Ok::<_, ChatDbError>(may_protocol::world::WorldModeState {
+                    Ok::<_, ChatDbError>(may_protocol::truman::TrumanModeState {
                         prompt: row.prompt.clone(),
                         model,
                     })
@@ -512,7 +512,7 @@ impl ChatDb {
         .await?;
         let execution_mode_row = self.session_execution_mode_row(session_id).await?;
         let yolo_row = self.session_yolo_row(session_id).await?;
-        let world_row = self.session_world_row(session_id).await?;
+        let truman_row = self.session_truman_row(session_id).await?;
         let memory_row = self.session_memory_row(session_id).await?;
         Self::build_session_runtime_summary(
             runtime_row,
@@ -530,7 +530,7 @@ impl ChatDb {
                 plan: plan_row.as_ref(),
                 execution_mode: execution_mode_row.as_ref(),
                 yolo: yolo_row.as_ref(),
-                world: world_row.as_ref(),
+                truman: truman_row.as_ref(),
                 memory: memory_row.as_ref(),
             },
         )
@@ -710,28 +710,28 @@ impl ChatDb {
         Ok(row.and_then(|row| row.value))
     }
 
-    async fn session_world_row(
+    async fn session_truman_row(
         &self,
         session_id: &str,
-    ) -> Result<Option<session_worlds::Model>, ChatDbError> {
+    ) -> Result<Option<session_truman::Model>, ChatDbError> {
         Ok(query!(
             self.db,
-            "SELECT * FROM session_worlds WHERE session_id = ?",
+            "SELECT * FROM session_truman WHERE session_id = ?",
             session_id
         )
-        .fetch_optional::<session_worlds::Model>()
+        .fetch_optional::<session_truman::Model>()
         .await?)
     }
 
-    /// Return the session's active World Creator Mode state, if any.
+    /// Return the session's active Truman mode state, if any.
     ///
     /// # Errors
     /// Returns [`ChatDbError`] on storage failure or malformed model selector.
-    pub async fn session_world(
+    pub async fn session_truman(
         &self,
         session_id: &str,
-    ) -> Result<Option<may_protocol::world::WorldModeState>, ChatDbError> {
-        let Some(row) = self.session_world_row(session_id).await? else {
+    ) -> Result<Option<may_protocol::truman::TrumanModeState>, ChatDbError> {
+        let Some(row) = self.session_truman_row(session_id).await? else {
             return Ok(None);
         };
         let model = row
@@ -739,32 +739,32 @@ impl ChatDb {
             .parse::<may_protocol::model_selector::ModelSelector>()
             .map_err(|error| {
                 ChatDbError::Storage(format!(
-                    "invalid world agent model '{}' for session '{session_id}': {error}",
+                    "invalid truman model '{}' for session '{session_id}': {error}",
                     row.model
                 ))
             })?;
-        Ok(Some(may_protocol::world::WorldModeState {
+        Ok(Some(may_protocol::truman::TrumanModeState {
             prompt: row.prompt,
             model,
         }))
     }
 
-    /// Persist World Creator Mode configuration for `session_id`.
+    /// Persist Truman mode configuration for `session_id`.
     ///
     /// # Errors
     /// Returns [`ChatDbError`] on storage failure.
-    pub async fn set_session_world(
+    pub async fn set_session_truman(
         &self,
         session_id: &str,
-        world: &may_protocol::world::WorldModeState,
+        truman: &may_protocol::truman::TrumanModeState,
     ) -> Result<SessionRuntimeSummary, ChatDbError> {
         let now = jiff::Timestamp::now().to_string();
-        let model = world.model.to_string();
+        let model = truman.model.to_string();
         query!(
             self.db,
-            "INSERT INTO session_worlds (session_id, prompt, model, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET prompt = excluded.prompt, model = excluded.model, updated_at = excluded.updated_at",
+            "INSERT INTO session_truman (session_id, prompt, model, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET prompt = excluded.prompt, model = excluded.model, updated_at = excluded.updated_at",
             session_id,
-            world.prompt.as_str(),
+            truman.prompt.as_str(),
             model.as_str(),
             now.as_str()
         )
@@ -773,17 +773,17 @@ impl ChatDb {
         self.load_session_runtime_summary(session_id).await
     }
 
-    /// Clear World Creator Mode configuration for `session_id`.
+    /// Clear Truman mode configuration for `session_id`.
     ///
     /// # Errors
     /// Returns [`ChatDbError`] on storage failure.
-    pub async fn clear_session_world(
+    pub async fn clear_session_truman(
         &self,
         session_id: &str,
     ) -> Result<SessionRuntimeSummary, ChatDbError> {
         query!(
             self.db,
-            "DELETE FROM session_worlds WHERE session_id = ?",
+            "DELETE FROM session_truman WHERE session_id = ?",
             session_id
         )
         .execute()
@@ -1139,12 +1139,12 @@ impl ChatDb {
         .map(|row| (row.session_id.clone(), row))
         .collect();
 
-        let world_by_session: HashMap<String, session_worlds::Model> = query!(
+        let truman_by_session: HashMap<String, session_truman::Model> = query!(
             tx,
-            "SELECT * FROM session_worlds WHERE session_id IN (SELECT value FROM json_each(?))",
+            "SELECT * FROM session_truman WHERE session_id IN (SELECT value FROM json_each(?))",
             ids_json.as_str()
         )
-        .fetch_all::<session_worlds::Model>()
+        .fetch_all::<session_truman::Model>()
         .await?
         .into_iter()
         .map(|row| (row.session_id.clone(), row))
@@ -1213,7 +1213,7 @@ impl ChatDb {
                     plan: plan_by_session.get(session_id),
                     execution_mode: execution_mode_by_session.get(session_id),
                     yolo: yolo_by_session.get(session_id),
-                    world: world_by_session.get(session_id),
+                    truman: truman_by_session.get(session_id),
                     memory: memory_by_session.get(session_id),
                 },
             )?;
@@ -2655,34 +2655,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_world_roundtrip_and_clear() {
+    async fn session_truman_roundtrip_and_clear() {
         let dir = tempdir().expect("tempdir");
         let db = ChatDb::open(&dir.path().join("history.db"))
             .await
             .expect("db");
-        db.create_session("s-world", Some("world"), Some("openai::gpt-5"))
+        db.create_session("s-truman", Some("truman"), Some("openai::gpt-5"))
             .await
             .expect("create");
-        assert!(db.session_world("s-world").await.expect("get").is_none());
+        assert!(db.session_truman("s-truman").await.expect("get").is_none());
 
-        let state = may_protocol::world::WorldModeState {
+        let state = may_protocol::truman::TrumanModeState {
             prompt: "A world where dogs can speak".to_string(),
             model: "openai::gpt-5"
                 .parse::<may_protocol::model_selector::ModelSelector>()
                 .expect("selector"),
         };
         let summary = db
-            .set_session_world("s-world", &state)
+            .set_session_truman("s-truman", &state)
             .await
-            .expect("set world");
-        assert_eq!(summary.world.as_ref(), Some(&state));
-        assert_eq!(db.session_world("s-world").await.expect("get"), Some(state));
+            .expect("set truman");
+        assert_eq!(summary.truman.as_ref(), Some(&state));
+        assert_eq!(
+            db.session_truman("s-truman").await.expect("get"),
+            Some(state)
+        );
 
         let cleared = db
-            .clear_session_world("s-world")
+            .clear_session_truman("s-truman")
             .await
-            .expect("clear world");
-        assert!(cleared.world.is_none());
-        assert!(db.session_world("s-world").await.expect("get").is_none());
+            .expect("clear truman");
+        assert!(cleared.truman.is_none());
+        assert!(db.session_truman("s-truman").await.expect("get").is_none());
     }
 }

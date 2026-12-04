@@ -45,12 +45,12 @@ pub enum SessionRole {
         /// Parent lead session's sandbox root (whose `repos/` clones are shared directly).
         parent_sandbox_dir: PathBuf,
     },
-    /// Persistent hidden World Simulator companion linked to `parent_session_id`.
-    WorldSimulator {
+    /// Persistent hidden Truman simulator companion linked to `parent_session_id`.
+    TrumanSimulator {
         /// Parent subject session id.
         parent_session_id: SessionId,
-        /// World premise prompt passed via `/world <prompt>`.
-        world_prompt: String,
+        /// Premise prompt passed via `/truman <prompt>`.
+        prompt: String,
     },
 }
 
@@ -61,17 +61,17 @@ impl SessionRole {
         matches!(self, Self::FusionSidekick { .. })
     }
 
-    /// Whether this role is a hidden World Simulator companion.
+    /// Whether this role is a hidden Truman simulator companion.
     #[must_use]
-    pub const fn is_world_simulator(&self) -> bool {
-        matches!(self, Self::WorldSimulator { .. })
+    pub const fn is_truman_simulator(&self) -> bool {
+        matches!(self, Self::TrumanSimulator { .. })
     }
 
-    /// World premise prompt when this role is a hidden World Simulator.
+    /// Premise prompt when this role is a hidden Truman simulator.
     #[must_use]
-    pub const fn world_prompt(&self) -> Option<&str> {
+    pub const fn truman_prompt(&self) -> Option<&str> {
         match self {
-            Self::WorldSimulator { world_prompt, .. } => Some(world_prompt.as_str()),
+            Self::TrumanSimulator { prompt, .. } => Some(prompt.as_str()),
             Self::Main | Self::FusionSidekick { .. } => None,
         }
     }
@@ -84,7 +84,7 @@ impl SessionRole {
             Self::FusionSidekick {
                 parent_session_id, ..
             }
-            | Self::WorldSimulator {
+            | Self::TrumanSimulator {
                 parent_session_id, ..
             } => Some(parent_session_id),
         }
@@ -94,7 +94,7 @@ impl SessionRole {
     #[must_use]
     pub fn parent_sandbox_dir(&self) -> Option<&std::path::Path> {
         match self {
-            Self::Main | Self::WorldSimulator { .. } => None,
+            Self::Main | Self::TrumanSimulator { .. } => None,
             Self::FusionSidekick {
                 parent_sandbox_dir, ..
             } => Some(parent_sandbox_dir.as_path()),

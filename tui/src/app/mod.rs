@@ -4970,7 +4970,7 @@ impl App {
                 self.mode = AppMode::Login;
                 None
             }
-            SlashCommand::ResumeCodex | SlashCommand::Secret | SlashCommand::World => {
+            SlashCommand::ResumeCodex | SlashCommand::Secret | SlashCommand::Truman => {
                 // These take arguments — leave the command in the input so
                 // the user can type them, rather than executing now.
                 self.input = format!("{} ", command.name());
@@ -5364,37 +5364,37 @@ impl App {
             let arg = (!arg.is_empty()).then(|| arg.to_string());
             return Some(SendAction::ToggleFusion(arg));
         }
-        if let Some(rest) = trimmed.strip_prefix(SlashCommand::World.name())
+        if let Some(rest) = trimmed.strip_prefix(SlashCommand::Truman.name())
             && attachments.is_empty()
             && (rest.is_empty() || rest.starts_with(char::is_whitespace))
         {
             let arg = rest.trim();
             if arg.is_empty() {
-                if let Some(world) = &self.session_runtime.world {
+                if let Some(truman) = &self.session_runtime.truman {
                     self.chat.push_notice(&format!(
-                        "World mode active (model: {}): {} — use `/world off` to disable or `/world model` to switch model",
-                        world.model, world.prompt
+                        "Truman mode active (model: {}): {} — use `/truman off` to disable or `/truman model` to switch model",
+                        truman.model, truman.prompt
                     ));
                 } else {
                     self.chat
-                        .push_notice("Usage: /world <prompt> | /world model | /world off");
+                        .push_notice("Usage: /truman <prompt> | /truman model | /truman off");
                 }
                 return None;
             }
             if arg.eq_ignore_ascii_case("off") {
-                return Some(SendAction::DisableWorld);
+                return Some(SendAction::DisableTruman);
             }
             if arg.eq_ignore_ascii_case("model") {
-                self.open_world_model_select(None);
+                self.open_truman_model_select(None);
                 return None;
             }
-            if let Some(model) = &self.config.experimental.world_agent_model {
-                return Some(SendAction::EnableWorld {
+            if let Some(model) = &self.config.experimental.truman_model {
+                return Some(SendAction::EnableTruman {
                     prompt: arg.to_string(),
                     model: model.to_string(),
                 });
             }
-            self.open_world_model_select(Some(arg.to_string()));
+            self.open_truman_model_select(Some(arg.to_string()));
             return None;
         }
         if attachments.is_empty()
@@ -6351,9 +6351,9 @@ pub enum ModelSelectPurpose {
     /// Switch the current session's main model (`/model`).
     #[default]
     SessionModel,
-    /// Configure `experimental.world_agent_model` and optionally activate a pending `/world <prompt>`.
-    WorldAgentModel {
-        /// World premise prompt to activate immediately once the model is chosen.
+    /// Configure `experimental.truman_model` and optionally activate a pending `/truman <prompt>`.
+    TrumanModel {
+        /// Truman mode premise prompt to activate immediately once the model is chosen.
         pending_prompt: Option<String>,
     },
 }
@@ -6385,20 +6385,20 @@ pub enum SendAction {
     ToggleOrchestrator,
     /// Toggle or configure Fusion execution mode (`/fusion [provider::model|off]`).
     ToggleFusion(Option<String>),
-    /// Enable experimental World Creator Mode with `prompt` and `model`.
-    EnableWorld {
-        /// World premise prompt.
+    /// Enable experimental Truman mode with `prompt` and `model`.
+    EnableTruman {
+        /// Truman mode premise prompt.
         prompt: String,
-        /// World Agent model selector (`provider::model`).
+        /// Truman simulator model selector (`provider::model`).
         model: String,
     },
-    /// Disable experimental World Creator Mode on the current session.
-    DisableWorld,
-    /// Save `experimental.world_agent_model` and optionally activate a pending `/world <prompt>`.
-    ConfigureWorldModel {
-        /// Selected World Agent model selector (`provider::model`).
+    /// Disable experimental Truman mode on the current session.
+    DisableTruman,
+    /// Save `experimental.truman_model` and optionally activate a pending `/truman <prompt>`.
+    ConfigureTrumanModel {
+        /// Selected Truman simulator model selector (`provider::model`).
         model: String,
-        /// Pending world prompt to activate right after saving the model.
+        /// Pending Truman prompt to activate right after saving the model.
         pending_prompt: Option<String>,
     },
     /// Flip the session's yolo switch.

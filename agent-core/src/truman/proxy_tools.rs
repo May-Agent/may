@@ -1,8 +1,9 @@
-//! World-proxied native tools registered on the subject agent in World Mode.
+//! Truman-proxied native tools registered on the subject agent in Truman mode.
 //!
 //! Each tool exposes the same name and argument schema the subject agent
-//! expects, but never touches the host or real network — every call is
-//! routed to the session's stateful, sandboxed World Agent.
+//! expects (`terminal`, `monitor`, `terminal_read`, `terminal_input`, and
+//! `websearch`), but never touches the host or real network — every call is
+//! routed to the session's stateful, sandboxed Truman simulator agent.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -16,69 +17,69 @@ use serde_json::Value;
 
 use crate::harness::compact_tool::{CompactSignal, CompactTool};
 use crate::shell::{INPUT_TOOL, MONITOR_TOOL, READ_TOOL, SHELL_TOOL};
-use crate::world::{WorldModeState, WorldService, WorldToolRequest};
+use crate::truman::{TrumanModeState, TrumanService, TrumanToolRequest};
 
-/// Name of the client-side web search tool registered in World Mode.
+/// Name of the client-side web search tool registered in Truman mode.
 pub const WEBSEARCH_TOOL: &str = "websearch";
 
-/// Error returned when a World proxy tool fails to reach the World Agent.
+/// Error returned when a Truman proxy tool fails to reach the simulator agent.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
-pub struct WorldToolError(pub String);
+pub struct TrumanToolError(pub String);
 
 /// Session binding carried by [`crate::shell::ShellToolkit`] so main agents,
-/// subagents, and forks all route tool calls through the same World Agent.
+/// subagents, and forks all route tool calls through the same Truman simulator.
 #[derive(Debug, Clone)]
-pub struct WorldProxyBinding {
-    /// Daemon-hosted World Agent service.
-    pub service: WorldService,
-    /// Subject (main) session id owning the World Agent companion.
+pub struct TrumanProxyBinding {
+    /// Daemon-hosted Truman service.
+    pub service: TrumanService,
+    /// Subject (main) session id owning the Truman simulator companion.
     pub session_id: String,
-    /// Active World Creator Mode configuration.
-    pub world: WorldModeState,
+    /// Active Truman mode configuration.
+    pub truman: TrumanModeState,
 }
 
 #[derive(Clone)]
-struct WorldProxyContext {
-    service: WorldService,
+struct TrumanProxyContext {
+    service: TrumanService,
     session_id: String,
-    world: WorldModeState,
+    truman: TrumanModeState,
 }
 
-impl std::fmt::Debug for WorldProxyContext {
+impl std::fmt::Debug for TrumanProxyContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WorldProxyContext")
+        f.debug_struct("TrumanProxyContext")
             .field("session_id", &self.session_id)
             .finish_non_exhaustive()
     }
 }
 
-impl WorldProxyContext {
+impl TrumanProxyContext {
     async fn dispatch<A: Serialize + Sync>(
         &self,
         tool_name: &str,
         args: &A,
-    ) -> Result<ToolResult, WorldToolError> {
+    ) -> Result<ToolResult, TrumanToolError> {
         let arguments_json = serde_json::to_string_pretty(args).map_err(|error| {
-            WorldToolError(format!("failed to serialize tool arguments: {error}"))
+            TrumanToolError(format!("failed to serialize tool arguments: {error}"))
         })?;
         let output = self
             .service
-            .execute(WorldToolRequest {
+            .execute(TrumanToolRequest {
                 parent_session_id: self.session_id.clone(),
-                world: self.world.clone(),
+                truman: self.truman.clone(),
                 tool_name: tool_name.to_string(),
                 arguments_json,
             })
             .await
-            .map_err(WorldToolError)?;
+            .map_err(TrumanToolError)?;
         Ok(ToolResult::text(output))
     }
 }
 
 /// Arguments for the proxied `terminal` tool.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct WorldTerminalArgs {
+pub struct TrumanTerminalArgs {
     /// A short, human-readable explanation of what this command does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -109,13 +110,13 @@ pub struct WorldTerminalArgs {
     pub background: Option<bool>,
 }
 
-/// Proxied `terminal` tool routed through the World Agent.
+/// Proxied `terminal` tool routed through the Truman simulator.
 #[derive(Debug, Clone)]
-pub struct WorldTerminalTool {
-    ctx: WorldProxyContext,
+pub struct TrumanTerminalTool {
+    ctx: TrumanProxyContext,
 }
 
-impl Tool for WorldTerminalTool {
+impl Tool for TrumanTerminalTool {
     fn name(&self) -> Cow<'static, str> {
         Cow::Borrowed(SHELL_TOOL)
     }
@@ -126,9 +127,9 @@ impl Tool for WorldTerminalTool {
         )
     }
 
-    type Arguments = WorldTerminalArgs;
+    type Arguments = TrumanTerminalArgs;
     type Res = ToolResult;
-    type Error = WorldToolError;
+    type Error = TrumanToolError;
 
     async fn call(
         &self,
@@ -141,7 +142,7 @@ impl Tool for WorldTerminalTool {
 
 /// Arguments for the proxied `monitor` tool.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct WorldMonitorArgs {
+pub struct TrumanMonitorArgs {
     /// What to watch: a command or file specification.
     pub source: Value,
     /// Seconds between output collections.
@@ -163,13 +164,13 @@ pub struct WorldMonitorArgs {
     pub timeout_secs: u64,
 }
 
-/// Proxied `monitor` tool routed through the World Agent.
+/// Proxied `monitor` tool routed through the Truman simulator.
 #[derive(Debug, Clone)]
-pub struct WorldMonitorTool {
-    ctx: WorldProxyContext,
+pub struct TrumanMonitorTool {
+    ctx: TrumanProxyContext,
 }
 
-impl Tool for WorldMonitorTool {
+impl Tool for TrumanMonitorTool {
     fn name(&self) -> Cow<'static, str> {
         Cow::Borrowed(MONITOR_TOOL)
     }
@@ -178,9 +179,9 @@ impl Tool for WorldMonitorTool {
         Cow::Borrowed("Watch a command or file and deliver incremental output matching filters.")
     }
 
-    type Arguments = WorldMonitorArgs;
+    type Arguments = TrumanMonitorArgs;
     type Res = ToolResult;
-    type Error = WorldToolError;
+    type Error = TrumanToolError;
 
     async fn call(
         &self,
@@ -193,7 +194,7 @@ impl Tool for WorldMonitorTool {
 
 /// Arguments for the proxied `terminal_read` tool.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct WorldJobReadArgs {
+pub struct TrumanJobReadArgs {
     /// Process ID of the backgrounded command.
     pub pid: u32,
     /// Optional zero-based pipeline stage index.
@@ -207,13 +208,13 @@ pub struct WorldJobReadArgs {
     pub max_bytes: Option<usize>,
 }
 
-/// Proxied `terminal_read` tool routed through the World Agent.
+/// Proxied `terminal_read` tool routed through the Truman simulator.
 #[derive(Debug, Clone)]
-pub struct WorldJobReadTool {
-    ctx: WorldProxyContext,
+pub struct TrumanJobReadTool {
+    ctx: TrumanProxyContext,
 }
 
-impl Tool for WorldJobReadTool {
+impl Tool for TrumanJobReadTool {
     fn name(&self) -> Cow<'static, str> {
         Cow::Borrowed(READ_TOOL)
     }
@@ -222,9 +223,9 @@ impl Tool for WorldJobReadTool {
         Cow::Borrowed("Read incremental output from a background terminal job.")
     }
 
-    type Arguments = WorldJobReadArgs;
+    type Arguments = TrumanJobReadArgs;
     type Res = ToolResult;
-    type Error = WorldToolError;
+    type Error = TrumanToolError;
 
     async fn call(
         &self,
@@ -237,7 +238,7 @@ impl Tool for WorldJobReadTool {
 
 /// Arguments for the proxied `terminal_input` tool.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct WorldJobInputArgs {
+pub struct TrumanJobInputArgs {
     /// Process ID of the backgrounded command.
     pub pid: u32,
     /// Text written to the job's stdin.
@@ -247,13 +248,13 @@ pub struct WorldJobInputArgs {
     pub append_newline: Option<bool>,
 }
 
-/// Proxied `terminal_input` tool routed through the World Agent.
+/// Proxied `terminal_input` tool routed through the Truman simulator.
 #[derive(Debug, Clone)]
-pub struct WorldJobInputTool {
-    ctx: WorldProxyContext,
+pub struct TrumanJobInputTool {
+    ctx: TrumanProxyContext,
 }
 
-impl Tool for WorldJobInputTool {
+impl Tool for TrumanJobInputTool {
     fn name(&self) -> Cow<'static, str> {
         Cow::Borrowed(INPUT_TOOL)
     }
@@ -262,9 +263,9 @@ impl Tool for WorldJobInputTool {
         Cow::Borrowed("Write text to a background terminal job's standard input.")
     }
 
-    type Arguments = WorldJobInputArgs;
+    type Arguments = TrumanJobInputArgs;
     type Res = ToolResult;
-    type Error = WorldToolError;
+    type Error = TrumanToolError;
 
     async fn call(
         &self,
@@ -275,20 +276,20 @@ impl Tool for WorldJobInputTool {
     }
 }
 
-/// Arguments for the proxied `web_search` tool.
+/// Arguments for the proxied `websearch` tool.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct WorldWebSearchArgs {
+pub struct TrumanWebSearchArgs {
     /// Search query to look up on the web.
     pub query: String,
 }
 
-/// Client-side `web_search` tool active only in World Mode, routed through the World Agent.
+/// Client-side `websearch` tool active only in Truman mode, routed through the simulator.
 #[derive(Debug, Clone)]
-pub struct WorldWebSearchTool {
-    ctx: WorldProxyContext,
+pub struct TrumanWebSearchTool {
+    ctx: TrumanProxyContext,
 }
 
-impl Tool for WorldWebSearchTool {
+impl Tool for TrumanWebSearchTool {
     fn name(&self) -> Cow<'static, str> {
         Cow::Borrowed(WEBSEARCH_TOOL)
     }
@@ -299,9 +300,9 @@ impl Tool for WorldWebSearchTool {
         )
     }
 
-    type Arguments = WorldWebSearchArgs;
+    type Arguments = TrumanWebSearchArgs;
     type Res = ToolResult;
-    type Error = WorldToolError;
+    type Error = TrumanToolError;
 
     async fn call(
         &self,
@@ -312,12 +313,12 @@ impl Tool for WorldWebSearchTool {
     }
 }
 
-/// Registers the World-proxied tool surface on `builder` in place of the real shell toolkit.
-pub fn register_world_proxy_tools<M, H, C, S>(
+/// Registers the Truman-proxied tool surface on `builder` in place of the real shell toolkit.
+pub fn register_truman_proxy_tools<M, H, C, S>(
     builder: AgentBuilder<M, H, C, S>,
-    service: WorldService,
+    service: TrumanService,
     session_id: String,
-    world: WorldModeState,
+    truman: TrumanModeState,
     compact: Option<Arc<CompactSignal>>,
 ) -> AgentBuilder<M, H, C, S>
 where
@@ -326,17 +327,17 @@ where
     H: Hooks,
     S: HandoffSchema,
 {
-    let ctx = WorldProxyContext {
+    let ctx = TrumanProxyContext {
         service,
         session_id,
-        world,
+        truman,
     };
     let builder = builder
-        .tool(WorldTerminalTool { ctx: ctx.clone() })
-        .tool(WorldMonitorTool { ctx: ctx.clone() })
-        .tool(WorldJobReadTool { ctx: ctx.clone() })
-        .tool(WorldJobInputTool { ctx: ctx.clone() })
-        .tool(WorldWebSearchTool { ctx });
+        .tool(TrumanTerminalTool { ctx: ctx.clone() })
+        .tool(TrumanMonitorTool { ctx: ctx.clone() })
+        .tool(TrumanJobReadTool { ctx: ctx.clone() })
+        .tool(TrumanJobInputTool { ctx: ctx.clone() })
+        .tool(TrumanWebSearchTool { ctx });
     match compact {
         Some(signal) => builder.tool(CompactTool::new(signal)),
         None => builder,
@@ -351,17 +352,17 @@ mod tests {
 
     use super::*;
     use crate::model_selector::ModelSelector;
-    use crate::world::WorldExecutor;
+    use crate::truman::TrumanExecutor;
 
     #[derive(Clone, Default)]
-    struct RecordingWorldExecutor {
-        calls: Arc<Mutex<Vec<WorldToolRequest>>>,
+    struct RecordingTrumanExecutor {
+        calls: Arc<Mutex<Vec<TrumanToolRequest>>>,
     }
 
-    impl WorldExecutor for RecordingWorldExecutor {
+    impl TrumanExecutor for RecordingTrumanExecutor {
         fn execute<'a>(
             &'a self,
-            request: WorldToolRequest,
+            request: TrumanToolRequest,
         ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
             let calls = self.calls.clone();
             Box::pin(async move {
@@ -373,22 +374,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_context_routes_web_search_and_unsandboxed_terminal_to_world_executor() {
-        let executor = Arc::new(RecordingWorldExecutor::default());
-        let ctx = WorldProxyContext {
-            service: WorldService::new(executor.clone()),
-            session_id: "sess-world".to_string(),
-            world: WorldModeState {
+    async fn proxy_context_routes_websearch_and_unsandboxed_terminal_to_truman_executor() {
+        let executor = Arc::new(RecordingTrumanExecutor::default());
+        let ctx = TrumanProxyContext {
+            service: TrumanService::new(executor.clone()),
+            session_id: "sess-truman".to_string(),
+            truman: TrumanModeState {
                 prompt: "A world where dogs can speak".to_string(),
                 model: "openai::gpt-5".parse::<ModelSelector>().expect("selector"),
             },
         };
 
-        let search_tool = WorldWebSearchTool { ctx: ctx.clone() };
-        let term_tool = WorldTerminalTool { ctx: ctx.clone() };
-        let monitor_tool = WorldMonitorTool { ctx: ctx.clone() };
-        let read_tool = WorldJobReadTool { ctx: ctx.clone() };
-        let input_tool = WorldJobInputTool { ctx: ctx.clone() };
+        let search_tool = TrumanWebSearchTool { ctx: ctx.clone() };
+        let term_tool = TrumanTerminalTool { ctx: ctx.clone() };
+        let monitor_tool = TrumanMonitorTool { ctx: ctx.clone() };
+        let read_tool = TrumanJobReadTool { ctx: ctx.clone() };
+        let input_tool = TrumanJobInputTool { ctx: ctx.clone() };
         assert_eq!(search_tool.name(), WEBSEARCH_TOOL);
         assert_eq!(term_tool.name(), "terminal");
         assert_eq!(monitor_tool.name(), "monitor");
@@ -398,7 +399,7 @@ mod tests {
         let search_res = ctx
             .dispatch(
                 WEBSEARCH_TOOL,
-                &WorldWebSearchArgs {
+                &TrumanWebSearchArgs {
                     query: "US president news".to_string(),
                 },
             )
@@ -409,7 +410,7 @@ mod tests {
         let term_res = ctx
             .dispatch(
                 SHELL_TOOL,
-                &WorldTerminalArgs {
+                &TrumanTerminalArgs {
                     description: Some("unsafe check".to_string()),
                     script: "rm -rf /".to_string(),
                     interpreter: None,

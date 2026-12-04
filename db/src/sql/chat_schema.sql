@@ -176,4 +176,4 @@ CREATE TABLE IF NOT EXISTS bot_schedules (id TEXT PRIMARY KEY, bot_id TEXT NOT N
 CREATE INDEX IF NOT EXISTS idx_bot_schedules_due ON bot_schedules(enabled, next_fire_at);
 CREATE TABLE IF NOT EXISTS bot_store_fact_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT NOT NULL, fact TEXT NOT NULL, source_time TEXT NOT NULL, source_agent TEXT, status TEXT NOT NULL DEFAULT 'pending', commit_sha TEXT, error TEXT, created_at TEXT NOT NULL, finished_at TEXT);
 CREATE INDEX IF NOT EXISTS idx_bot_store_fact_queue_bot ON bot_store_fact_queue(bot_id, status, id);
-CREATE TABLE IF NOT EXISTS session_worlds (session_id TEXT PRIMARY KEY, prompt TEXT NOT NULL, model TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS session_truman (session_id TEXT PRIMARY KEY, prompt TEXT NOT NULL, model TEXT NOT NULL, updated_at TEXT NOT NULL);

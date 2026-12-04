@@ -26,7 +26,7 @@ import type { ApiAttachment, ApiMessage } from '@/lib/types';
 import { enqueueMessage } from '@/lib/api/chat';
 import { bashTranscript, runBash } from '@/lib/api/bash';
 import { isConfigUsable } from '@/lib/api/config';
-import { setWorldModel } from '@/lib/api/profiles';
+import { setTrumanModel } from '@/lib/api/profiles';
 import { updateSession } from '@/lib/api/sessions';
 import { endSleep, parseSleepCommand, startSleep } from '@/lib/api/sleep';
 import { useRuntimeStore } from '@/lib/stores/runtime';
@@ -60,11 +60,11 @@ export function ChatView({ sessionId }: { sessionId: string }) {
   const config = useConfigStore((s) => s.config);
   const refreshConfig = useConfigStore((s) => s.refresh);
   const configLoaded = config !== null;
-  const [worldPicker, setWorldPicker] = useState<{
+  const [trumanPicker, setTrumanPicker] = useState<{
     sessionId: string;
     pendingPrompt: string | null;
   } | null>(null);
-  const [worldPickerSaving, setWorldPickerSaving] = useState(false);
+  const [trumanPickerSaving, setTrumanPickerSaving] = useState(false);
   const asleep = useRuntimeStore((s) => s.sleep?.asleep ?? false);
   const navigate = useNavigate();
   const { t } = useTranslation();
@@ -189,39 +189,39 @@ export function ChatView({ sessionId }: { sessionId: string }) {
     const trimmedContent = content.trim();
     if (
       attachments.length === 0 &&
-      (trimmedContent === '/world' || /^\/world\s+/.test(trimmedContent))
+      (trimmedContent === '/truman' || /^\/truman\s+/.test(trimmedContent))
     ) {
-      const arg = trimmedContent.slice('/world'.length).trim();
+      const arg = trimmedContent.slice('/truman'.length).trim();
       if (!arg) {
-        const currentWorld = active.runtime?.world;
-        if (currentWorld) {
-          toast.info(`World mode active (${currentWorld.model}): ${currentWorld.prompt}`);
+        const currentTruman = active.runtime?.truman;
+        if (currentTruman) {
+          toast.info(`Truman mode active (${currentTruman.model}): ${currentTruman.prompt}`);
         } else {
-          toast.info('Usage: /world <prompt> | /world model | /world off');
+          toast.info('Usage: /truman <prompt> | /truman model | /truman off');
         }
         return;
       }
       if (arg.toLowerCase() === 'off') {
         try {
-          await updateSession(sid, { world: null });
-          toast.info('World mode off');
+          await updateSession(sid, { truman: null });
+          toast.info('Truman mode off');
         } catch (err) {
           toast.error(err instanceof Error ? err.message : String(err));
         }
         return;
       }
       if (arg.toLowerCase() === 'model') {
-        setWorldPicker({ sessionId: sid, pendingPrompt: null });
+        setTrumanPicker({ sessionId: sid, pendingPrompt: null });
         return;
       }
-      const configuredWorldModel = config?.fullConfig.worldAgentModel?.trim();
-      if (!configuredWorldModel) {
-        setWorldPicker({ sessionId: sid, pendingPrompt: arg });
+      const configuredTrumanModel = config?.fullConfig.trumanModel?.trim();
+      if (!configuredTrumanModel) {
+        setTrumanPicker({ sessionId: sid, pendingPrompt: arg });
         return;
       }
       try {
-        await updateSession(sid, { world: { prompt: arg, model: configuredWorldModel } });
-        toast.info(`World mode on (${configuredWorldModel}): ${arg}`);
+        await updateSession(sid, { truman: { prompt: arg, model: configuredTrumanModel } });
+        toast.info(`Truman mode on (${configuredTrumanModel}): ${arg}`);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
       }
@@ -406,16 +406,16 @@ export function ChatView({ sessionId }: { sessionId: string }) {
                 : t('composer.bashFailed', { error: bashStatus.error })}
             </div>
           )}
-          {worldPicker && (
+          {trumanPicker && (
             <div className="mb-2 rounded-lg border border-border bg-card p-3 shadow-sm">
               <div className="flex items-center justify-between gap-2 mb-2">
-                <div className="text-sm font-medium">Select World Agent Model</div>
+                <div className="text-sm font-medium">Select Truman Model</div>
                 <Button
                   size="icon"
                   variant="ghost"
                   className="size-6"
-                  onClick={() => setWorldPicker(null)}
-                  disabled={worldPickerSaving}
+                  onClick={() => setTrumanPicker(null)}
+                  disabled={trumanPickerSaving}
                 >
                   <X className="size-3.5" />
                 </Button>
@@ -434,30 +434,28 @@ export function ChatView({ sessionId }: { sessionId: string }) {
                   <Button
                     key={model}
                     size="sm"
-                    variant={
-                      config?.fullConfig.worldAgentModel === model ? 'default' : 'outline'
-                    }
-                    disabled={worldPickerSaving}
+                    variant={config?.fullConfig.trumanModel === model ? 'default' : 'outline'}
+                    disabled={trumanPickerSaving}
                     onClick={() => {
-                      const target = worldPicker;
-                      setWorldPickerSaving(true);
+                      const target = trumanPicker;
+                      setTrumanPickerSaving(true);
                       void (async () => {
                         try {
-                          await setWorldModel(model);
+                          await setTrumanModel(model);
                           await refreshConfig();
                           if (target.pendingPrompt) {
                             await updateSession(target.sessionId, {
-                              world: { prompt: target.pendingPrompt, model },
+                              truman: { prompt: target.pendingPrompt, model },
                             });
-                            toast.info(`World mode on (${model}): ${target.pendingPrompt}`);
+                            toast.info(`Truman mode on (${model}): ${target.pendingPrompt}`);
                           } else {
-                            toast.info(`World agent model set to ${model}`);
+                            toast.info(`Truman model set to ${model}`);
                           }
-                          setWorldPicker(null);
+                          setTrumanPicker(null);
                         } catch (err) {
                           toast.error(err instanceof Error ? err.message : String(err));
                         } finally {
-                          setWorldPickerSaving(false);
+                          setTrumanPickerSaving(false);
                         }
                       })();
                     }}

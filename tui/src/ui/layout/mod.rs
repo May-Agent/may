@@ -976,7 +976,7 @@ fn render_model_select_popup(frame: &mut Frame, area: Rect, app: &App) {
     let filtered_len = filtered.len();
     let label = match app.model_select_purpose {
         crate::app::ModelSelectPurpose::SessionModel => "Select Model",
-        crate::app::ModelSelectPurpose::WorldAgentModel { .. } => "Select World Agent Model",
+        crate::app::ModelSelectPurpose::TrumanModel { .. } => "Select Truman Model",
     };
     let title = if app.model_select_query.is_empty() {
         format!("{label} ({})", app.model_select_list.len())

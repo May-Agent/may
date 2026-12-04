@@ -161,9 +161,9 @@ pub fn build_ui_full_config(config: &MayConfig) -> UiFullConfig {
             theme: config.appearance.theme.clone(),
         },
         last_model: config.last_model.as_ref().map(ToString::to_string),
-        world_agent_model: config
+        truman_model: config
             .experimental
-            .world_agent_model
+            .truman_model
             .as_ref()
             .map(ToString::to_string),
         max_iterations: config.max_iterations,
@@ -313,9 +313,9 @@ async fn run_save_full_config(state: Arc<DaemonState>, req: UiFullConfig) -> Sky
     updated.appearance.font.clone_from(&req.appearance.font);
     updated.appearance.theme = req.appearance.theme;
     updated.last_model = last_model;
-    if let Some(world_model) = &req.world_agent_model {
-        let trimmed = world_model.trim();
-        updated.experimental.world_agent_model = if trimmed.is_empty() {
+    if let Some(truman_model) = &req.truman_model {
+        let trimmed = truman_model.trim();
+        updated.experimental.truman_model = if trimmed.is_empty() {
             None
         } else {
             Some(
@@ -531,7 +531,7 @@ pub async fn set_last_model(
     Ok(Json(ApiHealth { ok: true }))
 }
 
-pub async fn set_world_model(
+pub async fn set_truman_model(
     Json(req): Json<LastModelRequest>,
     State(state): State<Arc<DaemonState>>,
 ) -> SkyResult<Json<ApiHealth>> {
@@ -542,7 +542,7 @@ pub async fn set_world_model(
     let selector = model.parse::<ModelSelector>().map_err(bad_request_error)?;
     let _ = state
         .save_and_update_config(|config| {
-            config.experimental.world_agent_model = Some(selector);
+            config.experimental.truman_model = Some(selector);
         })
         .await
         .map_err(internal_error)?;
