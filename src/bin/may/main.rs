@@ -2073,7 +2073,7 @@ where
                         model,
                         pending_prompt,
                     }) => {
-                        if let Some(client) = runtime_deps.daemon() {
+                        if let Some(client) = runtime_deps.daemon().cloned() {
                             let save = client
                                 .post::<_, serde_json::Value>(
                                     "/api/config/world-model",
@@ -2084,6 +2084,14 @@ where
                                 Ok(_) => {
                                     app.config.experimental.world_agent_model = model.parse().ok();
                                     if let Some(prompt) = pending_prompt {
+                                        if let Some(build) =
+                                            runtime_deps.materialize_session(app).await?
+                                        {
+                                            worker_build = Some(WorkerBuild {
+                                                purpose: WorkerBuildPurpose::Session,
+                                                build,
+                                            });
+                                        }
                                         let session_id = app
                                             .session_manager
                                             .current()
@@ -2124,6 +2132,12 @@ where
                         }
                     }
                     Some(SendAction::EnableWorld { prompt, model }) => {
+                        if let Some(build) = runtime_deps.materialize_session(app).await? {
+                            worker_build = Some(WorkerBuild {
+                                purpose: WorkerBuildPurpose::Session,
+                                build,
+                            });
+                        }
                         let session_id = app
                             .session_manager
                             .current()
@@ -2152,6 +2166,12 @@ where
                         }
                     }
                     Some(SendAction::DisableWorld) => {
+                        if let Some(build) = runtime_deps.materialize_session(app).await? {
+                            worker_build = Some(WorkerBuild {
+                                purpose: WorkerBuildPurpose::Session,
+                                build,
+                            });
+                        }
                         let session_id = app
                             .session_manager
                             .current()

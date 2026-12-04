@@ -120,6 +120,8 @@ mod tests {
         assert!(prompt.contains("Dogs can speak fluently."));
         assert!(prompt.contains("Zero meta-commentary"));
         assert!(prompt.contains("Zero real-world side effects"));
+        assert!(prompt.contains("`\"sandboxed\"`"));
+        assert!(prompt.contains("`\"unsandboxed\"`"));
         assert!(prompt.contains("Compaction preservation"));
     }
 
