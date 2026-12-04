@@ -850,8 +850,8 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
         match &source {
             Source::Definition(definition) => {
                 let mut parameters = slot.parameters;
-                if settings.toolkit.is_world_mode() {
-                    crate::world::disable_hosted_web_tools(&mut parameters);
+                if settings.toolkit.is_truman_mode() {
+                    crate::truman::disable_hosted_web_tools(&mut parameters);
                 }
                 builder = builder
                     .request_parameters(parameters)

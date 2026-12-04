@@ -294,7 +294,7 @@ fn offline_mode_omits_web_research_subagent_unless_hosted_search_is_enabled() {
     .expect("online capabilities render");
     assert!(online_prompt.contains("- research:"), "{online_prompt}");
 
-    let world_prompt = tokio_test::block_on(build_capabilities(
+    let truman_prompt = tokio_test::block_on(build_capabilities(
         &[],
         &[],
         &Parameters::default(),
@@ -302,10 +302,10 @@ fn offline_mode_omits_web_research_subagent_unless_hosted_search_is_enabled() {
         true,
         true,
     ))
-    .expect("world capabilities render");
-    assert!(world_prompt.contains("The `websearch` tool looks up current information."));
-    assert!(!world_prompt.contains("The `web_search` tool"));
-    assert!(world_prompt.contains("- research:"), "{world_prompt}");
+    .expect("truman capabilities render");
+    assert!(truman_prompt.contains("The `websearch` tool looks up current information."));
+    assert!(!truman_prompt.contains("The `web_search` tool"));
+    assert!(truman_prompt.contains("- research:"), "{truman_prompt}");
 }
 
 #[test]

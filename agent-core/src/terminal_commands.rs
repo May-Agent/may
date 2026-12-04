@@ -209,8 +209,8 @@ pub struct SharedServices {
     swarm: Arc<arc_swap::ArcSwapOption<crate::swarm::SwarmService>>,
     /// Optional daemon-hosted Fusion service (pair state, write leases, `sidekick` executor).
     fusion: Arc<arc_swap::ArcSwapOption<crate::fusion::FusionService>>,
-    /// Optional daemon-hosted World Creator Mode service routing subject tool calls to World Agents.
-    world: Arc<arc_swap::ArcSwapOption<crate::world::WorldService>>,
+    /// Optional daemon-hosted Truman mode service routing subject tool calls to simulators.
+    truman: Arc<arc_swap::ArcSwapOption<crate::truman::TrumanService>>,
     /// Optional daemon-hosted May Bot approval router for supervised sessions.
     bot_approvals: Arc<arc_swap::ArcSwapOption<crate::bot::BotApprovalRouter>>,
     /// Cached host identity (`scutil`/`tailscale`) keyed by configured tailscale
@@ -238,7 +238,7 @@ impl SharedServices {
             debug: crate::debug::DebugBroker::new(),
             swarm: Arc::new(arc_swap::ArcSwapOption::empty()),
             fusion: Arc::new(arc_swap::ArcSwapOption::empty()),
-            world: Arc::new(arc_swap::ArcSwapOption::empty()),
+            truman: Arc::new(arc_swap::ArcSwapOption::empty()),
             bot_approvals: Arc::new(arc_swap::ArcSwapOption::empty()),
             local_env: Arc::new(arc_swap::ArcSwapOption::empty()),
         }
@@ -277,15 +277,15 @@ impl SharedServices {
         self.fusion.load_full().map(|arc| (*arc).clone())
     }
 
-    /// Installs the daemon's live [`crate::world::WorldService`].
-    pub fn set_world(&self, world: crate::world::WorldService) {
-        self.world.store(Some(Arc::new(world)));
+    /// Installs the daemon's live [`crate::truman::TrumanService`].
+    pub fn set_truman(&self, truman: crate::truman::TrumanService) {
+        self.truman.store(Some(Arc::new(truman)));
     }
 
-    /// Returns the installed [`crate::world::WorldService`], when hosted by the daemon.
+    /// Returns the installed [`crate::truman::TrumanService`], when hosted by the daemon.
     #[must_use]
-    pub fn world(&self) -> Option<crate::world::WorldService> {
-        self.world.load_full().map(|arc| (*arc).clone())
+    pub fn truman(&self) -> Option<crate::truman::TrumanService> {
+        self.truman.load_full().map(|arc| (*arc).clone())
     }
 
     /// Installs the daemon's live [`crate::bot::BotApprovalRouter`].

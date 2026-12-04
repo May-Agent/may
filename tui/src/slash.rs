@@ -31,7 +31,7 @@ pub enum SlashCommand {
     Questions,
     Orchestrator,
     Fusion,
-    World,
+    Truman,
     Yolo,
     MemoryOff,
     Sleep,
@@ -91,7 +91,7 @@ impl SlashCommand {
         Self::Questions,
         Self::Orchestrator,
         Self::Fusion,
-        Self::World,
+        Self::Truman,
         Self::Yolo,
         Self::MemoryOff,
         Self::Sleep,
@@ -161,10 +161,10 @@ impl SlashCommand {
                 "[provider::model|off]",
                 "Toggle experimental fusion mode (frontier lead + persistent sidekick)",
             ),
-            Self::World => (
-                "/world",
+            Self::Truman => (
+                "/truman",
                 "<prompt>|model|off",
-                "Create a simulated virtual world for this session",
+                "Run this session inside Truman mode (simulated world)",
             ),
             Self::Yolo => (
                 "/yolo",

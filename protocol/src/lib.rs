@@ -110,12 +110,12 @@ pub mod task_rows;
 /// The lifecycle states of a scheduled task's run.
 pub mod task_run;
 
+/// Experimental Truman mode wire and persistence types.
+pub mod truman;
 /// The persisted trust level of one repository.
 pub mod trust;
 /// Wall-clock accounting of a turn's phases.
 pub mod wall_clock;
-/// Experimental World Creator Mode wire and persistence types.
-pub mod world;
 /// XML block serialization for prompt/context payloads.
 pub mod xml;
 

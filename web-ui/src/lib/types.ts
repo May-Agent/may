@@ -266,7 +266,7 @@ export interface PersistedAskUserRequest {
   questions: PersistedAskUserQuestion[];
 }
 
-export interface WorldModeState {
+export interface TrumanModeState {
   prompt: string;
   model: string;
 }
@@ -276,7 +276,7 @@ export interface SessionRuntimeSummary {
   planState?: SessionPlanState;
   executionMode?: ExecutionMode;
   yolo?: boolean;
-  world?: WorldModeState | null;
+  truman?: TrumanModeState | null;
   memoryOff?: boolean;
   interactions?: SessionInteractionState;
   queuedCount?: number;

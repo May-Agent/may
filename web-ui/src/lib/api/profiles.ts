@@ -50,8 +50,8 @@ export function setLastModel(model: string): Promise<void> {
   return apiPost<void>('/config/last-model', { model });
 }
 
-export function setWorldModel(model: string): Promise<void> {
-  return apiPost<void>('/config/world-model', { model });
+export function setTrumanModel(model: string): Promise<void> {
+  return apiPost<void>('/config/truman-model', { model });
 }
 
 /** The machine types a cloud session of the profile on `repo` may start on. */

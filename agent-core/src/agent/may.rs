@@ -340,8 +340,8 @@ pub struct MayAgentConfig {
     pub sleep: Option<Arc<crate::sleep::SleepState>>,
     /// Whether this agent runs as a normal user session or a hidden companion.
     pub session_role: crate::fusion::SessionRole,
-    /// Experimental World Creator Mode configuration when this is a subject main session.
-    pub world_mode: Option<crate::world::WorldModeState>,
+    /// Experimental Truman mode configuration when this is a subject main session.
+    pub truman_mode: Option<crate::truman::TrumanModeState>,
     /// Optional parent session grants mirrored into a Fusion companion sidekick.
     pub shared_grants: Option<Grants>,
     /// Shared session job registry reused across main-agent rebuilds.
@@ -448,8 +448,8 @@ pub struct MayAgentSessionInput<'a> {
     pub sleep: Option<Arc<crate::sleep::SleepState>>,
     /// Whether this agent runs as a normal user session or a hidden companion.
     pub session_role: crate::fusion::SessionRole,
-    /// Experimental World Creator Mode configuration when this is a subject main session.
-    pub world_mode: Option<crate::world::WorldModeState>,
+    /// Experimental Truman mode configuration when this is a subject main session.
+    pub truman_mode: Option<crate::truman::TrumanModeState>,
     /// Optional parent session grants mirrored into a Fusion companion sidekick.
     pub shared_grants: Option<Grants>,
     /// Shared session job registry reused across main-agent rebuilds.
@@ -559,8 +559,8 @@ pub struct MayAgent {
     live_config: Option<Arc<arc_swap::ArcSwap<MayConfig>>>,
     /// Whether this agent is a main user session or a hidden companion.
     session_role: crate::fusion::SessionRole,
-    /// Experimental World Creator Mode state active on this main session, if any.
-    world_mode: Option<crate::world::WorldModeState>,
+    /// Experimental Truman mode state active on this main session, if any.
+    truman_mode: Option<crate::truman::TrumanModeState>,
     /// Current live execution mode of this session.
     execution_mode: crate::session::ExecutionMode,
     /// Shared Fusion lead/sidekick pair state when hosted by a daemon.
@@ -887,8 +887,8 @@ impl MayAgent {
         let tools = tools?;
         let catalog = tools.catalog().clone();
 
-        let is_world_simulator = config.session_role.is_world_simulator();
-        if !is_world_simulator {
+        let is_truman_simulator = config.session_role.is_truman_simulator();
+        if !is_truman_simulator {
             sync_grants_with_workspace(
                 &grants,
                 &workspace,
@@ -945,7 +945,7 @@ impl MayAgent {
             permissions =
                 permissions.with_bot_route(bot_id.clone(), bot_router, approval_pause.clone());
         }
-        if is_world_simulator {
+        if is_truman_simulator {
             permissions = permissions.for_read_only_subagent();
         }
         // Local and container commands draw from the pool: a container
@@ -958,7 +958,7 @@ impl MayAgent {
             .job_server
             .connect()
             .map_err(|e| MayAgentError::Sandbox(e.to_string()))?;
-        let ssh_servers: Vec<SshServer> = if is_world_simulator {
+        let ssh_servers: Vec<SshServer> = if is_truman_simulator {
             Vec::new()
         } else {
             config
@@ -994,7 +994,7 @@ impl MayAgent {
                         .pairs()
                         .link_companion(parent_session_id.as_str(), config.session_id.as_str()),
                 ),
-                crate::fusion::SessionRole::WorldSimulator { .. } => None,
+                crate::fusion::SessionRole::TrumanSimulator { .. } => None,
             });
         let (write_lease, edit_tracker) = if config.session_role.is_sidekick() {
             (None, None)
@@ -1463,13 +1463,13 @@ impl MayAgent {
                 let mut toolkit = ShellToolkit::of(&budgets)
                     .with_skill_registry(skill_registry)
                     .with_read_epochs(read_epochs.clone());
-                if let Some(world) = config.world_mode.as_ref()
-                    && let Some(world_service) = config.services.world()
+                if let Some(truman) = config.truman_mode.as_ref()
+                    && let Some(truman_service) = config.services.truman()
                 {
-                    toolkit = toolkit.with_world_proxy(crate::world::WorldProxyBinding {
-                        service: world_service,
+                    toolkit = toolkit.with_truman_proxy(crate::truman::TrumanProxyBinding {
+                        service: truman_service,
                         session_id: config.session_id.as_str().to_string(),
-                        world: world.clone(),
+                        truman: truman.clone(),
                     });
                 }
                 let cache_lifetime: aither_agent::context::CacheLifetime =
@@ -1598,7 +1598,7 @@ impl MayAgent {
             remote_repo,
             indexed_search_command,
         ) = shared_terminal_commands_res?;
-        let registry = if is_world_simulator {
+        let registry = if is_truman_simulator {
             CommandRegistryBuilder::new().build()
         } else {
             commands.build()
@@ -1634,7 +1634,7 @@ impl MayAgent {
             &config.request_parameters,
             &skills_dir,
             network_restricted,
-            config.world_mode.is_some(),
+            config.truman_mode.is_some(),
         )
         .await?;
         let issue_backend = crate::issue::IssueStore::info(&issue_store);
@@ -1688,7 +1688,7 @@ impl MayAgent {
 
         let (mut runtime_system_context, browser_blocks) =
             apply_runtime_context(runtime_system_context, &config, &workspace);
-        runtime_system_context = if let Some(world_prompt) = config.session_role.world_prompt() {
+        runtime_system_context = if let Some(truman_prompt) = config.session_role.truman_prompt() {
             RuntimeSystemContext::new(
                 crate::session::MayHomePaths::new(config.may_dir.clone()).memory_file(),
                 String::new(),
@@ -1696,7 +1696,7 @@ impl MayAgent {
             .with_memory_enabled(false)
             .with_instruction(
                 tag::IDENTITY,
-                crate::world::build_world_simulator_prompt(world_prompt),
+                crate::truman::build_truman_simulator_prompt(truman_prompt),
             )
             .with_instruction(
                 tag::TIME,
@@ -1829,7 +1829,7 @@ impl MayAgent {
         let sleep_seen_epoch = Arc::new(AtomicU64::new(0));
         let swarm_service = config.services.swarm();
         let swarm_seen = crate::swarm::SwarmSeenState::new();
-        if !is_world_simulator {
+        if !is_truman_simulator {
             if let Some(notices) = edit_bypass_notices {
                 builder = builder
                     .context_source(super::edit_bypass_alerts::EditBypassAlerts::new(notices));
@@ -1960,7 +1960,7 @@ impl MayAgent {
             db: config.db,
             live_config: config.live_config,
             session_role: config.session_role,
-            world_mode: config.world_mode,
+            truman_mode: config.truman_mode,
             execution_mode: config.execution_mode,
             fusion_pair,
             edit_tracker,
@@ -2042,7 +2042,7 @@ impl MayAgent {
             model_context_window,
             sleep,
             session_role,
-            world_mode,
+            truman_mode,
             shared_grants,
             shared_jobs,
             tui_registry,
@@ -2086,15 +2086,15 @@ impl MayAgent {
         let llm = resolved_provider
             .llm
             .with_context_window(model_context_window);
-        let effective_effort = if session_role.is_world_simulator() {
+        let effective_effort = if session_role.is_truman_simulator() {
             Some(ReasoningEffort::Low)
         } else {
             reasoning_effort
         };
         let mut request_parameters =
             super::provider::session_request_parameters(providers, &selector, effective_effort);
-        if world_mode.is_some() {
-            crate::world::disable_hosted_web_tools(&mut request_parameters);
+        if truman_mode.is_some() {
+            crate::truman::disable_hosted_web_tools(&mut request_parameters);
         }
 
         let (ask_models, compaction_llm) = futures_util::future::try_join(
@@ -2130,7 +2130,7 @@ impl MayAgent {
             let may_config = Arc::new(may_config.clone());
             let pushed_providers = pushed_providers.clone();
             let redactor = redactor.clone();
-            let disable_hosted_web = world_mode.is_some();
+            let disable_hosted_web = truman_mode.is_some();
             let resolve = crate::subagent::SubagentModelResolver::new(
                 move |selector: &crate::ModelSelector, effort: Option<ReasoningEffort>| {
                     let may_config = may_config.clone();
@@ -2176,7 +2176,7 @@ impl MayAgent {
                             effort,
                         );
                         if disable_hosted_web {
-                            crate::world::disable_hosted_web_tools(&mut parameters);
+                            crate::truman::disable_hosted_web_tools(&mut parameters);
                         }
                         Ok(crate::agent::ModelSlot::new(llm, parameters))
                     })
@@ -2281,7 +2281,7 @@ impl MayAgent {
             services,
             sleep,
             session_role,
-            world_mode,
+            truman_mode,
             shared_grants,
             shared_jobs,
             tui_registry,
@@ -2992,7 +2992,7 @@ impl MayAgent {
                 &params,
                 skills_dir,
                 self.network_restricted,
-                self.world_mode.is_some(),
+                self.truman_mode.is_some(),
             ),
         )
         .await;
@@ -3035,15 +3035,15 @@ impl MayAgent {
     pub async fn sync_for_turn(&mut self, input: TurnSyncInput<'_>) -> Result<(), MayAgentError> {
         let providers = super::Providers::new(input.may_config, input.pushed_providers);
         let selector = super::provider::parse_model_selector(input.current_model)?;
-        let effective_effort = if self.session_role.is_world_simulator() {
+        let effective_effort = if self.session_role.is_truman_simulator() {
             Some(ReasoningEffort::Low)
         } else {
             input.reasoning_effort
         };
         let mut request_parameters =
             super::provider::session_request_parameters(providers, &selector, effective_effort);
-        if self.world_mode.is_some() {
-            crate::world::disable_hosted_web_tools(&mut request_parameters);
+        if self.truman_mode.is_some() {
+            crate::truman::disable_hosted_web_tools(&mut request_parameters);
         }
 
         let candidate_key =
@@ -3105,7 +3105,7 @@ impl MayAgent {
             }
         }
 
-        if self.session_role.is_world_simulator() {
+        if self.session_role.is_truman_simulator() {
             return Ok(());
         }
 

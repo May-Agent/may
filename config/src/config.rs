@@ -1600,9 +1600,9 @@ pub struct ExperimentalConfig {
     /// and as the default when toggling `/fusion` without an explicit model argument.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fusion_sidekick_model: Option<ModelSelector>,
-    /// Model `provider::model` selector used by the hidden World Agent in `/world` mode.
+    /// Model `provider::model` selector used by the hidden Truman simulator agent in `/truman` mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub world_agent_model: Option<ModelSelector>,
+    pub truman_model: Option<ModelSelector>,
     /// Grace window for open `ask_user` and approval waits while Fusion `keep_warm` stays active.
     #[serde(
         default = "default_fusion_keep_warm_grace",
@@ -1654,7 +1654,7 @@ impl Default for ExperimentalConfig {
             edit_mode: may_protocol::edit_mode::EditMode::default(),
             execution_mode: DefaultExecutionMode::Standard,
             fusion_sidekick_model: None,
-            world_agent_model: None,
+            truman_model: None,
             fusion_keep_warm_grace: default_fusion_keep_warm_grace(),
             swarm: false,
             swarm_mention_wake_limit: default_swarm_mention_wake_limit(),

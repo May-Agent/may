@@ -1258,31 +1258,31 @@ pub async fn patch_session(
                 .set_execution_mode(execution_mode);
         }
     }
-    if let Some(world_patch) = req.world {
-        let world_state = match world_patch {
-            super::types::NullableWorldPatch::Null => None,
-            super::types::NullableWorldPatch::Set(world) => {
-                if world.prompt.trim().is_empty() {
-                    return Err(bad_request_error("world prompt is required"));
+    if let Some(truman_patch) = req.truman {
+        let truman_state = match truman_patch {
+            super::types::NullableTrumanPatch::Null => None,
+            super::types::NullableTrumanPatch::Set(truman) => {
+                if truman.prompt.trim().is_empty() {
+                    return Err(bad_request_error("truman prompt is required"));
                 }
-                Some(world)
+                Some(truman)
             }
         };
         state
             .runtime_service
-            .set_world(&id, world_state.as_ref())
+            .set_truman(&id, truman_state.as_ref())
             .await
             .map_err(internal_error)?;
         state.session_prewarms.cancel(&id);
         state.parked_agents.evict_and_wait(&id).await;
-        if let Ok(Some(world_companion_id)) = db
-            .companion_session_for(&id, crate::world::WORLD_ROLE)
+        if let Ok(Some(truman_companion_id)) = db
+            .companion_session_for(&id, crate::truman::TRUMAN_ROLE)
             .await
         {
-            state.session_prewarms.cancel(&world_companion_id);
+            state.session_prewarms.cancel(&truman_companion_id);
             state
                 .parked_agents
-                .evict_and_wait(&world_companion_id)
+                .evict_and_wait(&truman_companion_id)
                 .await;
         }
     }

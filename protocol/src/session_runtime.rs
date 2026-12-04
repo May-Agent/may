@@ -3,7 +3,7 @@
 use crate::execution_mode::ExecutionMode;
 use crate::permission::PermissionRequestMode;
 use crate::session_plan::SessionPlanState;
-use crate::world::WorldModeState;
+use crate::truman::TrumanModeState;
 use crate::xml::XmlBlock;
 
 const fn is_false(value: &bool) -> bool {
@@ -364,9 +364,9 @@ pub struct SessionRuntimeSummary {
     /// Yolo switch: every approval request of the session is granted at once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub yolo: bool,
-    /// Experimental World Creator Mode state, when active for this session.
+    /// Experimental Truman mode state, when active for this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub world: Option<WorldModeState>,
+    pub truman: Option<TrumanModeState>,
     /// Memory switch: once off, the session neither reads nor contributes memories.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub memory_off: bool,
@@ -407,7 +407,7 @@ impl Default for SessionRuntimeSummary {
             plan_state: SessionPlanState::Disabled,
             execution_mode: ExecutionMode::Standard,
             yolo: false,
-            world: None,
+            truman: None,
             memory_off: false,
             interactions: SessionInteractionState::default(),
             queued_count: 0,

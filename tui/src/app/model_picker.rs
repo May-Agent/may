@@ -280,10 +280,10 @@ impl App {
         None
     }
 
-    /// Open the model select popup to choose `experimental.world_agent_model`
+    /// Open the model select popup to choose `experimental.truman_model`
     /// (and optionally activate `pending_prompt` right after selection).
-    pub fn open_world_model_select(&mut self, pending_prompt: Option<String>) {
-        self.model_select_purpose = super::ModelSelectPurpose::WorldAgentModel { pending_prompt };
+    pub fn open_truman_model_select(&mut self, pending_prompt: Option<String>) {
+        self.model_select_purpose = super::ModelSelectPurpose::TrumanModel { pending_prompt };
         self.model_select_list = self.collect_all_models();
         let catalog = std::mem::take(&mut self.model_catalog);
         self.merge_model_select_models(catalog);
@@ -293,7 +293,7 @@ impl App {
         if let Some(current) = self
             .config
             .experimental
-            .world_agent_model
+            .truman_model
             .as_ref()
             .map(ToString::to_string)
             && let Some(idx) = self.model_select_position(&current)
@@ -338,8 +338,8 @@ impl App {
                         super::ModelSelectPurpose::SessionModel => {
                             Some(SendAction::SwitchModel(model))
                         }
-                        super::ModelSelectPurpose::WorldAgentModel { pending_prompt } => {
-                            Some(SendAction::ConfigureWorldModel {
+                        super::ModelSelectPurpose::TrumanModel { pending_prompt } => {
+                            Some(SendAction::ConfigureTrumanModel {
                                 model,
                                 pending_prompt,
                             })

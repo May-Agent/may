@@ -2069,20 +2069,20 @@ where
                             _ => app.chat.push_notice("No session is attached"),
                         }
                     }
-                    Some(SendAction::ConfigureWorldModel {
+                    Some(SendAction::ConfigureTrumanModel {
                         model,
                         pending_prompt,
                     }) => {
                         if let Some(client) = runtime_deps.daemon().cloned() {
                             let save = client
                                 .post::<_, serde_json::Value>(
-                                    "/api/config/world-model",
+                                    "/api/config/truman-model",
                                     &serde_json::json!({ "model": model }),
                                 )
                                 .await;
                             match save {
                                 Ok(_) => {
-                                    app.config.experimental.world_agent_model = model.parse().ok();
+                                    app.config.experimental.truman_model = model.parse().ok();
                                     if let Some(prompt) = pending_prompt {
                                         if let Some(build) =
                                             runtime_deps.materialize_session(app).await?
@@ -2101,7 +2101,7 @@ where
                                                 .patch::<_, serde_json::Value>(
                                                     &format!("/api/sessions/{session_id}"),
                                                     &serde_json::json!({
-                                                        "world": {
+                                                        "truman": {
                                                             "prompt": prompt,
                                                             "model": model,
                                                         }
@@ -2110,7 +2110,7 @@ where
                                                 .await;
                                             match patch {
                                                 Ok(_) => app.chat.push_notice(&format!(
-                                                    "World mode on (model: {model}): {prompt}"
+                                                    "Truman mode on (model: {model}): {prompt}"
                                                 )),
                                                 Err(error) => {
                                                     app.chat.push_error(&error.to_string());
@@ -2120,9 +2120,8 @@ where
                                             app.chat.push_notice("No session is attached");
                                         }
                                     } else {
-                                        app.chat.push_notice(&format!(
-                                            "World agent model set to {model}"
-                                        ));
+                                        app.chat
+                                            .push_notice(&format!("Truman model set to {model}"));
                                     }
                                 }
                                 Err(error) => app.chat.push_error(&error.to_string()),
@@ -2131,7 +2130,7 @@ where
                             app.chat.push_notice("Daemon is not connected");
                         }
                     }
-                    Some(SendAction::EnableWorld { prompt, model }) => {
+                    Some(SendAction::EnableTruman { prompt, model }) => {
                         if let Some(build) = runtime_deps.materialize_session(app).await? {
                             worker_build = Some(WorkerBuild {
                                 purpose: WorkerBuildPurpose::Session,
@@ -2148,7 +2147,7 @@ where
                                     .patch::<_, serde_json::Value>(
                                         &format!("/api/sessions/{session_id}"),
                                         &serde_json::json!({
-                                            "world": {
+                                            "truman": {
                                                 "prompt": prompt,
                                                 "model": model,
                                             }
@@ -2157,7 +2156,7 @@ where
                                     .await;
                                 match patch {
                                     Ok(_) => app.chat.push_notice(&format!(
-                                        "World mode on (model: {model}): {prompt}"
+                                        "Truman mode on (model: {model}): {prompt}"
                                     )),
                                     Err(error) => app.chat.push_error(&error.to_string()),
                                 }
@@ -2165,7 +2164,7 @@ where
                             _ => app.chat.push_notice("No session is attached"),
                         }
                     }
-                    Some(SendAction::DisableWorld) => {
+                    Some(SendAction::DisableTruman) => {
                         if let Some(build) = runtime_deps.materialize_session(app).await? {
                             worker_build = Some(WorkerBuild {
                                 purpose: WorkerBuildPurpose::Session,
@@ -2181,11 +2180,11 @@ where
                                 let patch = client
                                     .patch::<_, serde_json::Value>(
                                         &format!("/api/sessions/{session_id}"),
-                                        &serde_json::json!({ "world": null }),
+                                        &serde_json::json!({ "truman": null }),
                                     )
                                     .await;
                                 match patch {
-                                    Ok(_) => app.chat.push_notice("World mode off"),
+                                    Ok(_) => app.chat.push_notice("Truman mode off"),
                                     Err(error) => app.chat.push_error(&error.to_string()),
                                 }
                             }

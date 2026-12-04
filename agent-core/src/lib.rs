@@ -11,8 +11,8 @@ pub mod bot;
 pub mod fusion;
 /// Experimental per-worktree coordination board, `@mention` wakeups and PR alerts.
 pub mod swarm;
-/// Experimental World Creator Mode: hidden observation distortion via a stateful World Agent.
-pub mod world;
+/// Experimental Truman mode: hidden observation distortion via a stateful simulator agent.
+pub mod truman;
 /// Persistent storage for OAuth credentials.
 pub use may_config::auth_store;
 
