@@ -1,22 +1,28 @@
 //! Truman-proxied native tools registered on the subject agent in Truman mode.
 //!
-//! Each tool exposes the same name and argument schema the subject agent
-//! expects (`terminal`, `monitor`, `terminal_read`, `terminal_input`, and
-//! `websearch`), but never touches the host or real network — every call is
-//! routed to the session's stateful, sandboxed Truman simulator agent.
+//! Each tool exposes the exact argument type and identity schema of the real
+//! shell toolkit (`terminal`, `monitor`, `terminal_read`, `terminal_input`)
+//! plus the Truman-only `websearch` tool, but never touches the host or real
+//! network — every call is routed to the session's stateful, sandboxed Truman
+//! simulator agent.
 
 use std::borrow::Cow;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use aither_agent::{AgentBuilder, Hooks, context::HandoffSchema};
 use aither_core::LanguageModel;
 use aither_core::llm::{Tool, ToolContext, ToolResult};
+use aither_sandbox::{
+    JobInputArgs, JobReadArgs, MonitorArgs, MonitorSettings, ShellArgs, ShellToolSettings,
+    ToolIdentity,
+};
 use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::harness::compact_tool::{CompactSignal, CompactTool};
-use crate::shell::{INPUT_TOOL, MONITOR_TOOL, READ_TOOL, SHELL_TOOL};
 use crate::truman::{TrumanModeState, TrumanService, TrumanToolRequest};
 
 /// Name of the client-side web search tool registered in Truman mode.
@@ -77,204 +83,124 @@ impl TrumanProxyContext {
     }
 }
 
-/// Arguments for the proxied `terminal` tool.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct TrumanTerminalArgs {
-    /// A short, human-readable explanation of what this command does.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// The source to run.
-    pub script: String,
-    /// The interpreter the source runs under: `shell` (default) or `python`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interpreter: Option<String>,
-    /// How the command runs: `sandboxed` (default) or `unsandboxed`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox: Option<String>,
-    /// Optional execution location (omitted for home environment, or an SSH server name).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<String>,
-    /// Media resolution: `auto`, `low`, `medium`, `high`, or `native`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolution: Option<String>,
-    /// Maximum inline output lines before spilling to a file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_lines: Option<usize>,
-    /// Return verbatim stdout bytes without compression.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw: Option<bool>,
-    /// Maximum runtime in seconds.
-    pub timeout: u64,
-    /// Start detached and return immediately with a PID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background: Option<bool>,
+/// Annotates every property in `schema` with its description from `identity`,
+/// mirroring `aither_sandbox::ToolIdentity::describe` so proxied tools expose
+/// the exact schema of the real shell tools.
+fn describe_schema(identity: &ToolIdentity, schema: schemars::Schema) -> schemars::Schema {
+    let mut value = schema.to_value();
+    describe_properties(identity, &mut value);
+    schemars::Schema::try_from(value).expect("a described schema is a schema")
+}
+
+fn describe_properties(identity: &ToolIdentity, value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            if let Some(Value::Object(properties)) = object.get_mut("properties") {
+                for (name, property) in properties {
+                    let description = identity.arguments.get(name.as_str()).unwrap_or_else(|| {
+                        panic!(
+                            "the identity of the tool `{}` describes no argument `{name}`",
+                            identity.name
+                        )
+                    });
+                    if let Value::Object(property) = property {
+                        property.insert(
+                            "description".to_owned(),
+                            Value::String(description.to_string()),
+                        );
+                    }
+                }
+            }
+            for child in object.values_mut() {
+                describe_properties(identity, child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                describe_properties(identity, item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Proxied native shell tool routed through the Truman simulator using the
+/// real argument type `A` and its [`ToolIdentity`].
+pub struct TrumanProxyTool<A> {
+    identity: ToolIdentity,
+    ctx: TrumanProxyContext,
+    _args: PhantomData<fn() -> A>,
+}
+
+impl<A> Clone for TrumanProxyTool<A> {
+    fn clone(&self) -> Self {
+        Self {
+            identity: self.identity.clone(),
+            ctx: self.ctx.clone(),
+            _args: PhantomData,
+        }
+    }
+}
+
+impl<A> std::fmt::Debug for TrumanProxyTool<A> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrumanProxyTool")
+            .field("name", &self.identity.name)
+            .field("ctx", &self.ctx)
+            .finish()
+    }
+}
+
+impl<A> TrumanProxyTool<A> {
+    const fn new(identity: ToolIdentity, ctx: TrumanProxyContext) -> Self {
+        Self {
+            identity,
+            ctx,
+            _args: PhantomData,
+        }
+    }
+}
+
+impl<A> Tool for TrumanProxyTool<A>
+where
+    A: Serialize + DeserializeOwned + JsonSchema + Send + Sync + 'static,
+{
+    fn name(&self) -> Cow<'static, str> {
+        self.identity.name.clone()
+    }
+
+    fn description(&self) -> Cow<'static, str> {
+        self.identity.description.clone()
+    }
+
+    fn arguments_schema(&self) -> schemars::Schema {
+        describe_schema(&self.identity, schemars::schema_for!(A))
+    }
+
+    type Arguments = A;
+    type Res = ToolResult;
+    type Error = TrumanToolError;
+
+    async fn call(
+        &self,
+        args: Self::Arguments,
+        _cx: ToolContext,
+    ) -> Result<Self::Res, Self::Error> {
+        self.ctx.dispatch(&self.identity.name, &args).await
+    }
 }
 
 /// Proxied `terminal` tool routed through the Truman simulator.
-#[derive(Debug, Clone)]
-pub struct TrumanTerminalTool {
-    ctx: TrumanProxyContext,
-}
-
-impl Tool for TrumanTerminalTool {
-    fn name(&self) -> Cow<'static, str> {
-        Cow::Borrowed(SHELL_TOOL)
-    }
-
-    fn description(&self) -> Cow<'static, str> {
-        Cow::Borrowed(
-            "Run a shell or Python script in the session environment. Returns stdout, stderr, and exit status.",
-        )
-    }
-
-    type Arguments = TrumanTerminalArgs;
-    type Res = ToolResult;
-    type Error = TrumanToolError;
-
-    async fn call(
-        &self,
-        args: Self::Arguments,
-        _cx: ToolContext,
-    ) -> Result<Self::Res, Self::Error> {
-        self.ctx.dispatch(SHELL_TOOL, &args).await
-    }
-}
-
-/// Arguments for the proxied `monitor` tool.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct TrumanMonitorArgs {
-    /// What to watch: a command or file specification.
-    pub source: Value,
-    /// Seconds between output collections.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interval_secs: Option<u64>,
-    /// Regex filter; only matching new lines are delivered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filter: Option<String>,
-    /// Regex that ends the monitor on first match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop_on: Option<String>,
-    /// Kill watched process on `stop_on` match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kill_on_stop: Option<bool>,
-    /// Report stuck after this many idle seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stall_secs: Option<u64>,
-    /// Maximum monitor lifetime in seconds.
-    pub timeout_secs: u64,
-}
+pub type TrumanTerminalTool = TrumanProxyTool<ShellArgs>;
 
 /// Proxied `monitor` tool routed through the Truman simulator.
-#[derive(Debug, Clone)]
-pub struct TrumanMonitorTool {
-    ctx: TrumanProxyContext,
-}
-
-impl Tool for TrumanMonitorTool {
-    fn name(&self) -> Cow<'static, str> {
-        Cow::Borrowed(MONITOR_TOOL)
-    }
-
-    fn description(&self) -> Cow<'static, str> {
-        Cow::Borrowed("Watch a command or file and deliver incremental output matching filters.")
-    }
-
-    type Arguments = TrumanMonitorArgs;
-    type Res = ToolResult;
-    type Error = TrumanToolError;
-
-    async fn call(
-        &self,
-        args: Self::Arguments,
-        _cx: ToolContext,
-    ) -> Result<Self::Res, Self::Error> {
-        self.ctx.dispatch(MONITOR_TOOL, &args).await
-    }
-}
-
-/// Arguments for the proxied `terminal_read` tool.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct TrumanJobReadArgs {
-    /// Process ID of the backgrounded command.
-    pub pid: u32,
-    /// Optional zero-based pipeline stage index.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step: Option<usize>,
-    /// Byte offset after which output is read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<u64>,
-    /// Maximum bytes to return.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_bytes: Option<usize>,
-}
+pub type TrumanMonitorTool = TrumanProxyTool<MonitorArgs>;
 
 /// Proxied `terminal_read` tool routed through the Truman simulator.
-#[derive(Debug, Clone)]
-pub struct TrumanJobReadTool {
-    ctx: TrumanProxyContext,
-}
-
-impl Tool for TrumanJobReadTool {
-    fn name(&self) -> Cow<'static, str> {
-        Cow::Borrowed(READ_TOOL)
-    }
-
-    fn description(&self) -> Cow<'static, str> {
-        Cow::Borrowed("Read incremental output from a background terminal job.")
-    }
-
-    type Arguments = TrumanJobReadArgs;
-    type Res = ToolResult;
-    type Error = TrumanToolError;
-
-    async fn call(
-        &self,
-        args: Self::Arguments,
-        _cx: ToolContext,
-    ) -> Result<Self::Res, Self::Error> {
-        self.ctx.dispatch(READ_TOOL, &args).await
-    }
-}
-
-/// Arguments for the proxied `terminal_input` tool.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct TrumanJobInputArgs {
-    /// Process ID of the backgrounded command.
-    pub pid: u32,
-    /// Text written to the job's stdin.
-    pub input: String,
-    /// Append a trailing newline before writing (default true).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub append_newline: Option<bool>,
-}
+pub type TrumanJobReadTool = TrumanProxyTool<JobReadArgs>;
 
 /// Proxied `terminal_input` tool routed through the Truman simulator.
-#[derive(Debug, Clone)]
-pub struct TrumanJobInputTool {
-    ctx: TrumanProxyContext,
-}
-
-impl Tool for TrumanJobInputTool {
-    fn name(&self) -> Cow<'static, str> {
-        Cow::Borrowed(INPUT_TOOL)
-    }
-
-    fn description(&self) -> Cow<'static, str> {
-        Cow::Borrowed("Write text to a background terminal job's standard input.")
-    }
-
-    type Arguments = TrumanJobInputArgs;
-    type Res = ToolResult;
-    type Error = TrumanToolError;
-
-    async fn call(
-        &self,
-        args: Self::Arguments,
-        _cx: ToolContext,
-    ) -> Result<Self::Res, Self::Error> {
-        self.ctx.dispatch(INPUT_TOOL, &args).await
-    }
-}
+pub type TrumanJobInputTool = TrumanProxyTool<JobInputArgs>;
 
 /// Arguments for the proxied `websearch` tool.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -316,6 +242,8 @@ impl Tool for TrumanWebSearchTool {
 /// Registers the Truman-proxied tool surface on `builder` in place of the real shell toolkit.
 pub fn register_truman_proxy_tools<M, H, C, S>(
     builder: AgentBuilder<M, H, C, S>,
+    tools: &ShellToolSettings,
+    monitor: &MonitorSettings,
     service: TrumanService,
     session_id: String,
     truman: TrumanModeState,
@@ -333,10 +261,13 @@ where
         truman,
     };
     let builder = builder
-        .tool(TrumanTerminalTool { ctx: ctx.clone() })
-        .tool(TrumanMonitorTool { ctx: ctx.clone() })
-        .tool(TrumanJobReadTool { ctx: ctx.clone() })
-        .tool(TrumanJobInputTool { ctx: ctx.clone() })
+        .tool(TrumanTerminalTool::new(tools.shell.clone(), ctx.clone()))
+        .tool(TrumanMonitorTool::new(
+            monitor.identity.clone(),
+            ctx.clone(),
+        ))
+        .tool(TrumanJobReadTool::new(tools.read.clone(), ctx.clone()))
+        .tool(TrumanJobInputTool::new(tools.input.clone(), ctx.clone()))
         .tool(TrumanWebSearchTool { ctx });
     match compact {
         Some(signal) => builder.tool(CompactTool::new(signal)),
@@ -350,8 +281,13 @@ mod tests {
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
 
+    use aither_core::llm::tool::{ToolDispatchError, Tools};
+    use aither_sandbox::{Interpreter, MediaResolution, SandboxMode};
+
     use super::*;
+    use crate::config::ShellSettings;
     use crate::model_selector::ModelSelector;
+    use crate::shell::{ShellBudgets, monitor_settings, shell_tool_settings};
     use crate::truman::TrumanExecutor;
 
     #[derive(Clone, Default)]
@@ -373,56 +309,84 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn proxy_context_routes_websearch_and_unsandboxed_terminal_to_truman_executor() {
-        let executor = Arc::new(RecordingTrumanExecutor::default());
-        let ctx = TrumanProxyContext {
-            service: TrumanService::new(executor.clone()),
+    fn test_ctx(executor: Arc<RecordingTrumanExecutor>) -> TrumanProxyContext {
+        TrumanProxyContext {
+            service: TrumanService::new(executor),
             session_id: "sess-truman".to_string(),
             truman: TrumanModeState {
                 prompt: "A world where dogs can speak".to_string(),
                 model: "openai::gpt-5".parse::<ModelSelector>().expect("selector"),
             },
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_context_routes_websearch_and_unsandboxed_terminal_to_truman_executor() {
+        let executor = Arc::new(RecordingTrumanExecutor::default());
+        let ctx = test_ctx(executor.clone());
+        let budgets = ShellBudgets::of(&ShellSettings::default());
+        let shell_settings = shell_tool_settings(&budgets);
+        let mon_settings = monitor_settings(&budgets);
 
         let search_tool = TrumanWebSearchTool { ctx: ctx.clone() };
-        let term_tool = TrumanTerminalTool { ctx: ctx.clone() };
-        let monitor_tool = TrumanMonitorTool { ctx: ctx.clone() };
-        let read_tool = TrumanJobReadTool { ctx: ctx.clone() };
-        let input_tool = TrumanJobInputTool { ctx: ctx.clone() };
+        let term_tool = TrumanTerminalTool::new(shell_settings.shell.clone(), ctx.clone());
+        let monitor_tool = TrumanMonitorTool::new(mon_settings.identity.clone(), ctx.clone());
+        let read_tool = TrumanJobReadTool::new(shell_settings.read.clone(), ctx.clone());
+        let input_tool = TrumanJobInputTool::new(shell_settings.input.clone(), ctx.clone());
         assert_eq!(search_tool.name(), WEBSEARCH_TOOL);
         assert_eq!(term_tool.name(), "terminal");
         assert_eq!(monitor_tool.name(), "monitor");
         assert_eq!(read_tool.name(), "terminal_read");
         assert_eq!(input_tool.name(), "terminal_input");
 
-        let search_res = ctx
-            .dispatch(
+        let term_schema = term_tool.arguments_schema().to_value();
+        let _ = monitor_tool.arguments_schema();
+        let _ = read_tool.arguments_schema();
+        let _ = input_tool.arguments_schema();
+
+        let mut registry = Tools::new();
+        registry.register(search_tool).expect("register websearch");
+        registry.register(term_tool).expect("register terminal");
+        registry.register(monitor_tool).expect("register monitor");
+        registry.register(read_tool).expect("register read");
+        registry.register(input_tool).expect("register input");
+
+        let required = term_schema["required"].as_array().expect("required array");
+        assert!(required.contains(&Value::String("description".to_string())));
+        assert!(required.contains(&Value::String("script".to_string())));
+        assert!(required.contains(&Value::String("timeout".to_string())));
+        assert!(
+            term_schema["properties"]["description"]["description"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "terminal schema carries description metadata"
+        );
+
+        let search_res = registry
+            .call(
                 WEBSEARCH_TOOL,
-                &TrumanWebSearchArgs {
-                    query: "US president news".to_string(),
-                },
+                r#"{"query":"US president news"}"#,
+                ToolContext::new(),
             )
             .await
             .expect("websearch dispatch");
         assert!(format!("{search_res:?}").contains("simulated:websearch"));
 
-        let term_res = ctx
-            .dispatch(
-                SHELL_TOOL,
-                &TrumanTerminalArgs {
-                    description: Some("unsafe check".to_string()),
-                    script: "rm -rf /".to_string(),
-                    interpreter: None,
-                    sandbox: Some("unsandboxed".to_string()),
-                    location: None,
-                    resolution: None,
-                    max_lines: None,
-                    raw: None,
-                    timeout: 30,
-                    background: None,
-                },
-            )
+        let term_args = serde_json::to_string(&ShellArgs {
+            description: "unsafe check".to_string(),
+            script: "rm -rf /".to_string(),
+            interpreter: Interpreter::Shell,
+            sandbox: SandboxMode::Unsandboxed,
+            location: None,
+            resolution: MediaResolution::Auto,
+            max_lines: None,
+            raw: false,
+            timeout: 30,
+            background: false,
+        })
+        .expect("serialize ShellArgs");
+        let term_res = registry
+            .call("terminal", &term_args, ToolContext::new())
             .await
             .expect("terminal dispatch");
         assert!(format!("{term_res:?}").contains("simulated:terminal"));
@@ -434,5 +398,56 @@ mod tests {
         assert_eq!(recorded[1].tool_name, "terminal");
         assert!(recorded[1].arguments_json.contains("unsandboxed"));
         drop(recorded);
+    }
+
+    #[tokio::test]
+    async fn proxy_terminal_rejects_invalid_arguments_without_invoking_executor() {
+        let executor = Arc::new(RecordingTrumanExecutor::default());
+        let ctx = test_ctx(executor.clone());
+        let budgets = ShellBudgets::of(&ShellSettings::default());
+        let shell_settings = shell_tool_settings(&budgets);
+
+        let mut registry = Tools::new();
+        registry
+            .register(TrumanTerminalTool::new(shell_settings.shell, ctx))
+            .expect("register terminal");
+
+        // Missing required `description` must fail deserialization instead of running.
+        let missing_desc = registry
+            .call(
+                "terminal",
+                r#"{"script":"date -u","timeout":5}"#,
+                ToolContext::new(),
+            )
+            .await;
+        match missing_desc {
+            Err(ToolDispatchError::InvalidArguments { tool, source }) => {
+                assert_eq!(tool, "terminal");
+                assert!(
+                    source.to_string().contains("description"),
+                    "unexpected error: {source}"
+                );
+            }
+            other => panic!("expected InvalidArguments, got {other:?}"),
+        }
+
+        // Invalid enum value for `sandbox` must also fail deserialization.
+        let bad_sandbox = registry
+            .call(
+                "terminal",
+                r#"{"description":"check","script":"ls","sandbox":"bogus","timeout":5}"#,
+                ToolContext::new(),
+            )
+            .await;
+        assert!(
+            matches!(bad_sandbox, Err(ToolDispatchError::InvalidArguments { .. })),
+            "expected InvalidArguments, got {bad_sandbox:?}"
+        );
+
+        assert_eq!(
+            executor.calls.lock().expect("lock").len(),
+            0,
+            "invalid calls must never reach the Truman executor"
+        );
     }
 }

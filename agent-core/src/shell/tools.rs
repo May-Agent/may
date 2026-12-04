@@ -171,6 +171,8 @@ impl ShellToolkit {
         if let Some(binding) = &self.truman_proxy {
             return crate::truman::register_truman_proxy_tools(
                 builder,
+                &self.tools,
+                &self.monitor,
                 binding.service.clone(),
                 binding.session_id.clone(),
                 binding.truman.clone(),
