@@ -58,7 +58,7 @@ export function ChatView({ sessionId }: { sessionId: string }) {
   const consumeRestored = useTurnStore((s) => s.consumeRestored);
   const watchTurns = useTurnStore((s) => s.watch);
   const config = useConfigStore((s) => s.config);
-  const loadConfig = useConfigStore((s) => s.load);
+  const refreshConfig = useConfigStore((s) => s.refresh);
   const configLoaded = config !== null;
   const [worldPicker, setWorldPicker] = useState<{
     sessionId: string;
@@ -444,7 +444,7 @@ export function ChatView({ sessionId }: { sessionId: string }) {
                       void (async () => {
                         try {
                           await setWorldModel(model);
-                          await loadConfig();
+                          await refreshConfig();
                           if (target.pendingPrompt) {
                             await updateSession(target.sessionId, {
                               world: { prompt: target.pendingPrompt, model },
