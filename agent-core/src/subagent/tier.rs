@@ -58,10 +58,13 @@ impl TryFrom<ModelTier> for Tier {
     }
 }
 
-/// The model and request parameters of each tier.
+/// The model and request parameters of each tier, plus the session's own slot.
 #[derive(Debug, Clone)]
 pub struct TierModels<LLM> {
-    /// The session's own model: a fork continues the main agent on it.
+    /// The session's own model and request parameters: a fork continues the
+    /// main agent on it.
+    pub session: ModelSlot<LLM>,
+    /// The advanced/flagship tier.
     pub advanced: ModelSlot<LLM>,
     /// The balanced tier.
     pub balanced: ModelSlot<LLM>,

@@ -15,7 +15,11 @@ pub enum PersistLastModelError {
 }
 
 pub fn preferred_advanced_model(config: &MayConfig) -> Option<String> {
-    config.models.advanced.first().map(ToString::to_string)
+    config
+        .models
+        .advanced
+        .first()
+        .map(|entry| entry.model.to_string())
 }
 
 /// Resolve the effective model: prefer `preferred`, then `last_model`, then first advanced model.

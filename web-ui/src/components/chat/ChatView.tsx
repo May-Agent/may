@@ -424,9 +424,9 @@ export function ChatView({ sessionId }: { sessionId: string }) {
                 {Array.from(
                   new Set(
                     [
-                      ...(config?.fullConfig.models.advanced ?? []),
-                      ...(config?.fullConfig.models.balanced ?? []),
-                      ...(config?.fullConfig.models.fast ?? []),
+                      ...(config?.fullConfig.models.advanced ?? []).map((m) => m.split('#')[0]),
+                      ...(config?.fullConfig.models.balanced ?? []).map((m) => m.split('#')[0]),
+                      ...(config?.fullConfig.models.fast ?? []).map((m) => m.split('#')[0]),
                       active.model,
                     ].filter((m): m is string => typeof m === 'string' && m.length > 0),
                   ),

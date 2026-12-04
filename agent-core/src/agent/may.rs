@@ -2102,6 +2102,8 @@ impl MayAgent {
                 providers,
                 &provider_id,
                 selector.model_id(),
+                &llm,
+                effective_effort,
                 &redactor,
             ),
             super::provider::resolve_compaction_model(
@@ -2130,7 +2132,7 @@ impl MayAgent {
             let redactor = redactor.clone();
             let disable_hosted_web = world_mode.is_some();
             let resolve = crate::subagent::SubagentModelResolver::new(
-                move |selector: &crate::ModelSelector| {
+                move |selector: &crate::ModelSelector, effort: Option<ReasoningEffort>| {
                     let may_config = may_config.clone();
                     let pushed_providers = pushed_providers.clone();
                     let redactor = redactor.clone();
@@ -2143,6 +2145,15 @@ impl MayAgent {
                                 "provider '{provider_id}' is not configured; run `models` to see the models a call may run on"
                             )
                         })?;
+                        if let Some(effort) = effort {
+                            let provider_type = provider.instance.resolve_type(&provider_id);
+                            may_config::effort::validate_model_effort(
+                                &selector,
+                                Some(provider_type),
+                                effort,
+                            )
+                            .map_err(|error| anyhow::anyhow!("{error}"))?;
+                        }
                         let llm = super::provider::build_cloud_provider_from_instance(
                             &provider_id,
                             &provider,
@@ -2162,7 +2173,7 @@ impl MayAgent {
                             &provider_id,
                             Some(&provider.instance),
                             selector.model_id(),
-                            None,
+                            effort,
                         );
                         if disable_hosted_web {
                             crate::world::disable_hosted_web_tools(&mut parameters);
@@ -2173,19 +2184,35 @@ impl MayAgent {
             );
             Some(resolve)
         };
+        let tier_listings: Vec<_> = [
+            crate::subagent::Tier::Advanced,
+            crate::subagent::Tier::Balanced,
+            crate::subagent::Tier::Fast,
+        ]
+        .into_iter()
+        .map(|tier| (tier, providers.tier_entries(tier.as_model_tier())))
+        .collect();
+        let mut provider_types = std::collections::BTreeMap::new();
+        for pid in std::iter::once(provider_id.as_str()).chain(tier_listings.iter().flat_map(
+            |(_, entries)| {
+                entries
+                    .iter()
+                    .map(may_protocol::model_selector::TierModel::provider_id)
+            },
+        )) {
+            if !provider_types.contains_key(pid)
+                && let Some(resolved) = providers.get(pid)
+            {
+                provider_types.insert(pid.to_string(), resolved.instance.resolve_type(pid));
+            }
+        }
         let model_listing = crate::agent::models_tool::ModelListing {
             session: crate::ModelSelector::new(
                 provider_id.clone(),
                 selector.model_id().to_string(),
             ),
-            tiers: [
-                crate::subagent::Tier::Advanced,
-                crate::subagent::Tier::Balanced,
-                crate::subagent::Tier::Fast,
-            ]
-            .into_iter()
-            .map(|tier| (tier, providers.tier(tier.as_model_tier())))
-            .collect(),
+            tiers: tier_listings,
+            provider_types,
         };
         Ok(MayAgentConfig {
             subagent_tracker,

@@ -56,7 +56,7 @@ use std::time::Duration;
 
 use aither_sandbox::network_policy::NetworkPolicyConfig;
 use may_protocol::cache_lifetime::CacheLifetime;
-use may_protocol::model_selector::ModelSelector;
+use may_protocol::model_selector::{ModelSelector, TierModel};
 
 pub use aither_models::{ModelTier, tier as get_model_tier};
 
@@ -140,6 +140,15 @@ pub enum ConfigError {
         host: String,
         /// What is wrong with the configuration.
         reason: String,
+    },
+    /// Invalid reasoning effort configured on a `[models]` tier entry.
+    #[error("invalid effort in `[models].{tier}`: {source}")]
+    InvalidModelTierEffort {
+        /// Tier name (`advanced`, `balanced`, `fast`).
+        tier: &'static str,
+        /// Why the effort level is rejected for that model.
+        #[source]
+        source: crate::effort::ModelEffortError,
     },
 }
 
@@ -705,18 +714,19 @@ impl ProviderInstance {
 
 /// Model preferences per tier.
 ///
-/// Each tier has a list of explicit provider/model selectors in priority order.
+/// Each reasoning tier holds a priority list of [`TierModel`] entries
+/// (`provider::model`, optionally paired with a reasoning effort level).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelsConfig {
     /// Advanced/flagship models in priority order
     #[serde(default)]
-    pub advanced: Vec<ModelSelector>,
+    pub advanced: Vec<TierModel>,
     /// Balanced models in priority order
     #[serde(default)]
-    pub balanced: Vec<ModelSelector>,
+    pub balanced: Vec<TierModel>,
     /// Fast models in priority order
     #[serde(default)]
-    pub fast: Vec<ModelSelector>,
+    pub fast: Vec<TierModel>,
     /// Image generation models in priority order
     #[serde(default)]
     pub image_generation: Vec<ModelSelector>,
@@ -727,24 +737,27 @@ pub struct ModelsConfig {
 }
 
 impl ModelsConfig {
-    /// Get models for a tier.
+    /// Configured tier entries (model + optional effort) for a reasoning tier.
+    ///
+    /// Image generation has no reasoning effort and returns an empty slice.
     #[must_use]
-    pub fn models_for_tier(&self, tier: ModelTier) -> &[ModelSelector] {
+    pub fn tier_entries(&self, tier: ModelTier) -> &[TierModel] {
         match tier {
             ModelTier::Advanced => &self.advanced,
             ModelTier::Balanced => &self.balanced,
             ModelTier::Fast => &self.fast,
-            ModelTier::ImageGeneration => &self.image_generation,
+            ModelTier::ImageGeneration => &[],
         }
     }
 
-    /// Get mutable models for a tier.
-    pub const fn models_for_tier_mut(&mut self, tier: ModelTier) -> &mut Vec<ModelSelector> {
+    /// Model selectors for a tier, dropping per-entry effort metadata.
+    #[must_use]
+    pub fn models_for_tier(&self, tier: ModelTier) -> Vec<ModelSelector> {
         match tier {
-            ModelTier::Advanced => &mut self.advanced,
-            ModelTier::Balanced => &mut self.balanced,
-            ModelTier::Fast => &mut self.fast,
-            ModelTier::ImageGeneration => &mut self.image_generation,
+            ModelTier::Advanced => self.advanced.iter().map(|e| e.model.clone()).collect(),
+            ModelTier::Balanced => self.balanced.iter().map(|e| e.model.clone()).collect(),
+            ModelTier::Fast => self.fast.iter().map(|e| e.model.clone()).collect(),
+            ModelTier::ImageGeneration => self.image_generation.clone(),
         }
     }
 
@@ -768,11 +781,29 @@ impl ModelsConfig {
         self.add_selector(tier, ModelSelector::new(provider_id, model_id));
     }
 
-    /// Add `selector` to `tier` unless already present.
+    /// Add `selector` to `tier` unless an entry for `selector` is already present.
     pub fn add_selector(&mut self, tier: ModelTier, selector: ModelSelector) {
-        let list = self.models_for_tier_mut(tier);
-        if !list.contains(&selector) {
-            list.push(selector);
+        match tier {
+            ModelTier::Advanced => {
+                if !self.advanced.iter().any(|e| e.model == selector) {
+                    self.advanced.push(TierModel::from_selector(selector));
+                }
+            }
+            ModelTier::Balanced => {
+                if !self.balanced.iter().any(|e| e.model == selector) {
+                    self.balanced.push(TierModel::from_selector(selector));
+                }
+            }
+            ModelTier::Fast => {
+                if !self.fast.iter().any(|e| e.model == selector) {
+                    self.fast.push(TierModel::from_selector(selector));
+                }
+            }
+            ModelTier::ImageGeneration => {
+                if !self.image_generation.contains(&selector) {
+                    self.image_generation.push(selector);
+                }
+            }
         }
     }
 }
@@ -2467,6 +2498,26 @@ impl MayConfig {
         for (host, entry) in &self.forge {
             Self::validate_forge_entry(host, entry)?;
         }
+        for (tier_name, entries) in [
+            ("advanced", &self.models.advanced),
+            ("balanced", &self.models.balanced),
+            ("fast", &self.models.fast),
+        ] {
+            for entry in entries {
+                if let Some(effort) = entry.effort {
+                    let provider_type = self
+                        .provider
+                        .get(entry.provider_id())
+                        .map(|instance| instance.resolve_type(entry.provider_id()))
+                        .or_else(|| Some(ProviderType::from_id(entry.provider_id())));
+                    crate::effort::validate_model_effort(&entry.model, provider_type, effort)
+                        .map_err(|source| ConfigError::InvalidModelTierEffort {
+                            tier: tier_name,
+                            source,
+                        })?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2645,7 +2696,12 @@ impl MayConfig {
     /// Get the first available model for a tier.
     #[must_use]
     pub fn default_model_for_tier(&self, tier: ModelTier) -> Option<&ModelSelector> {
-        self.models.models_for_tier(tier).first()
+        match tier {
+            ModelTier::Advanced => self.models.advanced.first().map(TierModel::selector),
+            ModelTier::Balanced => self.models.balanced.first().map(TierModel::selector),
+            ModelTier::Fast => self.models.fast.first().map(TierModel::selector),
+            ModelTier::ImageGeneration => self.models.image_generation.first(),
+        }
     }
 
     /// Get all available models from configured providers.
@@ -3334,12 +3390,76 @@ mod tests {
             "anthropic",
             ProviderInstance::default().with_api_key("test-key"),
         );
-        config.models.balanced = vec![ModelSelector::new("anthropic", "claude-sonnet-4")];
+        config.models.balanced = vec![TierModel::from_selector(ModelSelector::new(
+            "anthropic",
+            "claude-sonnet-4",
+        ))];
 
         let toml = toml::to_string_pretty(&config).unwrap();
         assert!(toml.contains("[provider.anthropic]"));
         assert!(toml.contains("[models]"));
         assert!(toml.contains("anthropic::claude-sonnet-4"));
+    }
+
+    #[test]
+    fn tier_entries_parse_and_validate_per_model_effort() {
+        let valid: MayConfig = toml::from_str(
+            r#"
+[provider.anthropic]
+api_key = "sk-ant"
+[provider.google]
+api_key = "g-key"
+[models]
+advanced = [{ model = "anthropic::claude-opus-4", effort = "max" }]
+balanced = ["google::gemini-2.5-pro#high"]
+fast = [{ model = "google::gemini-2.5-flash", effort = "low" }]
+"#,
+        )
+        .unwrap();
+        assert!(valid.validate().is_ok());
+        assert_eq!(
+            valid.models.advanced[0].effort,
+            Some(aither_core::llm::model::ReasoningEffort::Max)
+        );
+        assert_eq!(
+            valid.models.balanced[0].effort,
+            Some(aither_core::llm::model::ReasoningEffort::High)
+        );
+        assert_eq!(
+            valid.models.fast[0].effort,
+            Some(aither_core::llm::model::ReasoningEffort::Low)
+        );
+
+        let invalid_google: MayConfig = toml::from_str(
+            r#"
+[provider.google]
+api_key = "g-key"
+[models]
+advanced = [{ model = "google::gemini-2.5-pro", effort = "max" }]
+"#,
+        )
+        .unwrap();
+        let err = invalid_google.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("minimal, low, medium, high"),
+            "{err}"
+        );
+
+        let invalid_claude: MayConfig = toml::from_str(
+            r#"
+[provider.anthropic]
+api_key = "sk-ant"
+[models]
+fast = [{ model = "anthropic::claude-sonnet-4", effort = "minimal" }]
+"#,
+        )
+        .unwrap();
+        let err = invalid_claude.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("none, low, medium, high, xhigh, max"),
+            "{err}"
+        );
     }
 
     #[cfg(unix)]

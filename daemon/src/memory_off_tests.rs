@@ -19,7 +19,9 @@ fn test_config() -> MayConfig {
             .with_api_key("test-key")
             .with_base_url("http://127.0.0.1:1/v1"),
     );
-    config.models.advanced = vec![ModelSelector::new("test", "test-model")];
+    config.models.advanced = vec![may_protocol::model_selector::TierModel::from_selector(
+        ModelSelector::new("test", "test-model"),
+    )];
     config.last_model = Some(ModelSelector::new("test", "test-model"));
     config
 }

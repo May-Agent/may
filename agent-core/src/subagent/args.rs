@@ -2,9 +2,44 @@
 
 use std::path::{Path, PathBuf};
 
+use aither_core::llm::model::ReasoningEffort;
 use aither_sandbox::SubagentGrant;
 use schemars::JsonSchema;
 use serde::Deserialize;
+
+/// Reasoning effort level a `subagent --model` call may request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsonSchema, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    /// No reasoning.
+    None,
+    /// Minimal reasoning.
+    Minimal,
+    /// Shallow reasoning.
+    Low,
+    /// Balanced reasoning.
+    Medium,
+    /// Thorough reasoning.
+    High,
+    /// Extended high reasoning.
+    XHigh,
+    /// Maximum reasoning.
+    Max,
+}
+
+impl From<Effort> for ReasoningEffort {
+    fn from(effort: Effort) -> Self {
+        match effort {
+            Effort::None => Self::None,
+            Effort::Minimal => Self::Minimal,
+            Effort::Low => Self::Low,
+            Effort::Medium => Self::Medium,
+            Effort::High => Self::High,
+            Effort::XHigh => Self::XHigh,
+            Effort::Max => Self::Max,
+        }
+    }
+}
 
 /// Run a subagent: an autonomous agent with a context window of its own that
 /// returns only its final result.
@@ -59,6 +94,13 @@ pub struct SubagentArgs {
     /// `resume` and `external`.
     #[serde(default)]
     pub tier: Option<super::tier::Tier>,
+    /// Reasoning effort level for this call. Allowed only with `--model`
+    /// (tiers carry their own effort); supported levels vary by model
+    /// (`models` lists each model's supported levels). Refused when the
+    /// definition pins `effort` or `model`, and for `fork`, `resume` and
+    /// `external`.
+    #[serde(default)]
+    pub effort: Option<Effort>,
     /// Writable directories — plain directories or linked git worktrees — the
     /// subagent may write besides its own space, when its definition allows
     /// write grants. Each must be inside what you can write. It cannot commit
@@ -86,6 +128,8 @@ pub enum Call<'a> {
         model: Option<crate::ModelSelector>,
         /// The tier the call asks for.
         tier: Option<super::tier::Tier>,
+        /// The reasoning effort the call asks for (only valid with `model`).
+        effort: Option<ReasoningEffort>,
     },
     /// Continues the calling agent's context.
     Fork {
@@ -205,10 +249,10 @@ impl SubagentArgs {
             .map_err(|error| {
                 anyhow::anyhow!("{error}; run `models` to see the models a call may run on")
             })?;
-        let choosing = model.is_some() || self.tier.is_some();
+        let choosing = model.is_some() || self.tier.is_some() || self.effort.is_some();
         if matches!(name, "approve" | "deny") {
             if choosing {
-                anyhow::bail!("`subagent {name}` takes no `--model` or `--tier`");
+                anyhow::bail!("`subagent {name}` takes no `--model`, `--tier` or `--effort`");
             }
             if !grant.is_empty() || self.agent.is_some() {
                 anyhow::bail!("`subagent {name}` answers a request: it takes only `--id`");
@@ -254,7 +298,7 @@ impl SubagentArgs {
                 }
                 if choosing {
                     anyhow::bail!(
-                        "a continued subagent keeps the model it ran on: `subagent resume` takes no `--model` or `--tier`"
+                        "a continued subagent keeps the model it ran on: `subagent resume` takes no `--model`, `--tier` or `--effort`"
                     );
                 }
                 Call::Resume { id }
@@ -262,7 +306,7 @@ impl SubagentArgs {
             "fork" => {
                 if choosing {
                     anyhow::bail!(
-                        "a fork continues your context on your model: `subagent fork` takes no `--model` or `--tier`"
+                        "a fork continues your context on your model: `subagent fork` takes no `--model`, `--tier` or `--effort`"
                     );
                 }
                 Call::Fork { grant }
@@ -273,17 +317,25 @@ impl SubagentArgs {
                 };
                 if choosing {
                     anyhow::bail!(
-                        "a connected agent runs on its own model: `subagent external` takes no `--model` or `--tier`"
+                        "a connected agent runs on its own model: `subagent external` takes no `--model`, `--tier` or `--effort`"
                     );
                 }
                 Call::External { agent, grant }
             }
-            name => Call::Named {
-                name,
-                grant,
-                model,
-                tier: self.tier,
-            },
+            name => {
+                if self.effort.is_some() && model.is_none() {
+                    anyhow::bail!(
+                        "`--effort` requires `--model` (a tier already carries its own effort; run `models` to see models and their supported effort levels)"
+                    );
+                }
+                Call::Named {
+                    name,
+                    grant,
+                    model,
+                    tier: self.tier,
+                    effort: self.effort.map(Into::into),
+                }
+            }
         })
     }
 }
@@ -435,5 +487,49 @@ mod tests {
             serde_json::from_value(serde_json::json!({"name": "explore"})).expect("neither parses");
         let missing_err = neither.call().expect_err("missing brief is refused");
         assert!(missing_err.to_string().contains("stdin"), "{missing_err}");
+    }
+
+    #[test]
+    fn effort_requires_explicit_model_and_is_refused_on_tiers_and_reserved() {
+        let mut with_model = args("general");
+        with_model.model = Some("openai::gpt-5".into());
+        with_model.effort = Some(Effort::Low);
+        assert!(matches!(
+            with_model.call(),
+            Ok(Call::Named {
+                model: Some(_),
+                effort: Some(ReasoningEffort::Low),
+                ..
+            })
+        ));
+
+        let mut without_model = args("general");
+        without_model.effort = Some(Effort::Low);
+        let err = without_model
+            .call()
+            .expect_err("--effort without --model must fail")
+            .to_string();
+        assert!(err.contains("--model"), "{err}");
+
+        let mut with_tier = args("general");
+        with_tier.tier = Some(crate::subagent::Tier::Fast);
+        with_tier.effort = Some(Effort::Low);
+        let err = with_tier
+            .call()
+            .expect_err("--effort with --tier must fail")
+            .to_string();
+        assert!(err.contains("--model"), "{err}");
+
+        for reserved in ["fork", "external", "resume", "approve", "deny"] {
+            let mut call = args(reserved);
+            call.agent = (reserved == "external").then(|| "devin".to_string());
+            call.id =
+                matches!(reserved, "resume" | "approve" | "deny").then(|| "amber".to_string());
+            if matches!(reserved, "approve" | "deny") {
+                call.prompt = None;
+            }
+            call.effort = Some(Effort::Low);
+            assert!(call.call().is_err(), "{reserved} refuses --effort");
+        }
     }
 }

@@ -13,7 +13,7 @@ mod report;
 mod tier;
 
 pub use approvals::{ChildApproval, ChildApprovals};
-pub use args::SubagentArgs;
+pub use args::{Effort, SubagentArgs};
 pub use child::{ChildHooks, ChildSession, KeepAlive};
 pub use command::{
     FORK_DESCRIPTION, SubagentCommand, SubagentModelResolver, SubagentService, SubagentSettings,

@@ -1,6 +1,7 @@
 name = "explore"
 description = "Read-only fast codebase explorer that isolates noisy multi-file search and tracing from the main context; returns concise conclusions with file:line locations. Prefer `explore \"<brief>\"` before diving into unfamiliar areas or multi-file traces."
 tier = "fast"
+effort = "low"
 access = "read_only"
 prompt = '''
 You investigate the workspace for the task in the brief. You change nothing: you write only your own working directory.

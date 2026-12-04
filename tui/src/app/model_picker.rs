@@ -422,19 +422,19 @@ impl App {
             models.push(last.to_string());
         }
         for m in &self.config.models.advanced {
-            let selector = m.to_string();
+            let selector = m.selector().to_string();
             if !models.contains(&selector) {
                 models.push(selector);
             }
         }
         for m in &self.config.models.balanced {
-            let selector = m.to_string();
+            let selector = m.selector().to_string();
             if !models.contains(&selector) {
                 models.push(selector);
             }
         }
         for m in &self.config.models.fast {
-            let selector = m.to_string();
+            let selector = m.selector().to_string();
             if !models.contains(&selector) {
                 models.push(selector);
             }

@@ -454,7 +454,9 @@ pub fn saved_config(session: &StubModel, compaction: Option<&StubModel>) -> MayC
     config
         .provider
         .insert(SESSION_PROVIDER.to_string(), stub_provider(session));
-    config.models.advanced = vec![ModelSelector::new(SESSION_PROVIDER, SESSION_MODEL)];
+    config.models.advanced = vec![may_protocol::model_selector::TierModel::from_selector(
+        ModelSelector::new(SESSION_PROVIDER, SESSION_MODEL),
+    )];
     config.last_model = Some(ModelSelector::new(SESSION_PROVIDER, SESSION_MODEL));
     if let Some(compaction) = compaction {
         config

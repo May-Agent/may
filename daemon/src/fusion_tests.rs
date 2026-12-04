@@ -189,8 +189,12 @@ fn config_with_stub(base_url: &str) -> MayConfig {
         .with_api_key("test-key")
         .with_base_url(base_url.to_string());
     config.provider.insert(PROVIDER_ID.to_string(), provider);
-    config.models.advanced = vec![ModelSelector::new(PROVIDER_ID, LEAD_MODEL)];
-    config.models.balanced = vec![ModelSelector::new(PROVIDER_ID, SIDEKICK_MODEL)];
+    config.models.advanced = vec![may_protocol::model_selector::TierModel::from_selector(
+        ModelSelector::new(PROVIDER_ID, LEAD_MODEL),
+    )];
+    config.models.balanced = vec![may_protocol::model_selector::TierModel::from_selector(
+        ModelSelector::new(PROVIDER_ID, SIDEKICK_MODEL),
+    )];
     config.last_model = Some(ModelSelector::new(PROVIDER_ID, LEAD_MODEL));
     config
 }

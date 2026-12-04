@@ -1027,15 +1027,8 @@ impl RuntimeDeps {
             // An absent reasoningEffort leaves the stored level untouched; a
             // serialized null would read as "clear" on the daemon's tri-state.
             if let Some(effort) = reasoning_effort {
-                body["reasoningEffort"] = serde_json::json!(match effort {
-                    ReasoningEffort::None => "none",
-                    ReasoningEffort::Minimal => "minimal",
-                    ReasoningEffort::Low => "low",
-                    ReasoningEffort::Medium => "medium",
-                    ReasoningEffort::High => "high",
-                    ReasoningEffort::XHigh => "xhigh",
-                    ReasoningEffort::Max => "max",
-                });
+                body["reasoningEffort"] =
+                    serde_json::json!(may_protocol::model_selector::reasoning_effort_label(effort));
             }
             let _: serde_json::Value = client
                 .patch(&format!("/api/sessions/{}", session_id.as_str()), &body)
@@ -1338,16 +1331,7 @@ pub async fn discard_ephemeral_session(app: &mut App) {
 
 /// Reasoning-effort strings as the effort ladder carries them.
 fn parse_reasoning_effort(value: &str) -> Option<ReasoningEffort> {
-    Some(match value {
-        "none" => ReasoningEffort::None,
-        "minimal" => ReasoningEffort::Minimal,
-        "low" => ReasoningEffort::Low,
-        "medium" => ReasoningEffort::Medium,
-        "high" => ReasoningEffort::High,
-        "xhigh" => ReasoningEffort::XHigh,
-        "max" => ReasoningEffort::Max,
-        _ => return None,
-    })
+    may_protocol::model_selector::parse_reasoning_effort(value)
 }
 
 /// Context needed to generate a session title once a run finishes.

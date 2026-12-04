@@ -1,10 +1,43 @@
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
-use serde::de::{Error as DeError, Visitor};
+use aither_core::llm::model::ReasoningEffort;
+use serde::de::{Error as DeError, MapAccess, Visitor};
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 const SELECTOR_SEPARATOR: &str = "::";
+const EFFORT_SEPARATOR: char = '#';
+
+/// Parses a case-insensitive reasoning-effort label (`none`, `minimal`, `low`,
+/// `medium`, `high`, `xhigh`, `max`).
+#[must_use]
+pub fn parse_reasoning_effort(value: &str) -> Option<ReasoningEffort> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(ReasoningEffort::None),
+        "minimal" => Some(ReasoningEffort::Minimal),
+        "low" => Some(ReasoningEffort::Low),
+        "medium" => Some(ReasoningEffort::Medium),
+        "high" => Some(ReasoningEffort::High),
+        "xhigh" => Some(ReasoningEffort::XHigh),
+        "max" => Some(ReasoningEffort::Max),
+        _ => None,
+    }
+}
+
+/// Canonical lowercase label for a [`ReasoningEffort`] level.
+#[must_use]
+pub const fn reasoning_effort_label(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::None => "none",
+        ReasoningEffort::Minimal => "minimal",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::XHigh => "xhigh",
+        ReasoningEffort::Max => "max",
+    }
+}
 
 /// The model id of a `provider::model` selector string, or the whole string
 /// when it carries no provider prefix.
@@ -159,9 +192,209 @@ pub enum ModelSelectorParseError {
     },
 }
 
+/// Error type for parsing a [`TierModel`] (`provider::model` or
+/// `provider::model#<effort>`).
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+pub enum TierModelParseError {
+    /// The `provider::model` selector part is invalid.
+    #[error(transparent)]
+    Selector(#[from] ModelSelectorParseError),
+    /// The `#<effort>` suffix does not name a known effort level.
+    #[error(
+        "invalid reasoning effort '{effort}' in '{value}': expected one of none, minimal, low, medium, high, xhigh, max"
+    )]
+    InvalidEffort {
+        /// Raw entry text that failed to parse.
+        value: String,
+        /// The unrecognized effort token.
+        effort: String,
+    },
+}
+
+/// A model tier entry: a `provider::model` selector paired with an optional
+/// reasoning effort level.
+///
+/// In TOML and JSON, deserializes from a plain `"provider::model"` string,
+/// `"provider::model#<effort>"`, or a table/object
+/// `{ model = "provider::model", effort = "<level>" }`. Serializes as a plain
+/// string when `effort` is absent and as `{ model, effort }` when set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierModel {
+    /// The concrete `provider::model` selector.
+    pub model: ModelSelector,
+    /// Optional reasoning effort pinned for this tier entry.
+    pub effort: Option<ReasoningEffort>,
+}
+
+impl TierModel {
+    /// Creates a tier entry from `model` and optional `effort`.
+    #[must_use]
+    pub const fn new(model: ModelSelector, effort: Option<ReasoningEffort>) -> Self {
+        Self { model, effort }
+    }
+
+    /// Creates a tier entry with no pinned effort.
+    #[must_use]
+    pub const fn from_selector(model: ModelSelector) -> Self {
+        Self {
+            model,
+            effort: None,
+        }
+    }
+
+    /// The concrete `provider::model` selector.
+    #[must_use]
+    pub const fn selector(&self) -> &ModelSelector {
+        &self.model
+    }
+
+    /// The provider part of the selector.
+    #[must_use]
+    pub fn provider_id(&self) -> &str {
+        self.model.provider_id()
+    }
+
+    /// The model part of the selector.
+    #[must_use]
+    pub fn model_id(&self) -> &str {
+        self.model.model_id()
+    }
+
+    /// The configured effort, if any.
+    #[must_use]
+    pub const fn effort(&self) -> Option<ReasoningEffort> {
+        self.effort
+    }
+}
+
+impl From<ModelSelector> for TierModel {
+    fn from(model: ModelSelector) -> Self {
+        Self::from_selector(model)
+    }
+}
+
+impl AsRef<ModelSelector> for TierModel {
+    fn as_ref(&self) -> &ModelSelector {
+        &self.model
+    }
+}
+
+impl Display for TierModel {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self.effort {
+            Some(effort) => write!(
+                f,
+                "{}{}{}",
+                self.model,
+                EFFORT_SEPARATOR,
+                reasoning_effort_label(effort)
+            ),
+            None => Display::fmt(&self.model, f),
+        }
+    }
+}
+
+impl FromStr for TierModel {
+    type Err = TierModelParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (selector_str, effort) = match value.rsplit_once(EFFORT_SEPARATOR) {
+            Some((left, right)) => {
+                let parsed = parse_reasoning_effort(right).ok_or_else(|| {
+                    TierModelParseError::InvalidEffort {
+                        value: value.to_string(),
+                        effort: right.to_string(),
+                    }
+                })?;
+                (left, Some(parsed))
+            }
+            None => (value, None),
+        };
+        let model = selector_str.parse::<ModelSelector>()?;
+        Ok(Self { model, effort })
+    }
+}
+
+impl Serialize for TierModel {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self.effort {
+            None => serializer.serialize_str(&self.model.to_string()),
+            Some(effort) => {
+                let mut state = serializer.serialize_struct("TierModel", 2)?;
+                state.serialize_field("model", &self.model)?;
+                state.serialize_field("effort", &effort)?;
+                state.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TierModel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TierModelVisitor;
+
+        impl<'de> Visitor<'de> for TierModelVisitor {
+            type Value = TierModel;
+
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(
+                    "a model selector string ('<provider>::<model>' or '<provider>::<model>#<effort>') or a table { model = '<provider>::<model>', effort = '<level>' }",
+                )
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: DeError,
+            {
+                value.parse().map_err(E::custom)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut model: Option<ModelSelector> = None;
+                let mut effort: Option<ReasoningEffort> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "model" => {
+                            if model.is_some() {
+                                return Err(DeError::duplicate_field("model"));
+                            }
+                            model = Some(map.next_value()?);
+                        }
+                        "effort" => {
+                            if effort.is_some() {
+                                return Err(DeError::duplicate_field("effort"));
+                            }
+                            effort = map.next_value()?;
+                        }
+                        other => {
+                            return Err(DeError::unknown_field(other, &["model", "effort"]));
+                        }
+                    }
+                }
+                let model = model.ok_or_else(|| DeError::missing_field("model"))?;
+                Ok(TierModel { model, effort })
+            }
+        }
+
+        deserializer.deserialize_any(TierModelVisitor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ModelSelector, ModelSelectorParseError};
+    use super::{
+        ModelSelector, ModelSelectorParseError, ReasoningEffort, TierModel, TierModelParseError,
+        parse_reasoning_effort, reasoning_effort_label,
+    };
 
     #[test]
     fn parses_selector() {
@@ -180,5 +413,50 @@ mod tests {
                 value: "gpt-5".to_string()
             }
         );
+    }
+
+    #[test]
+    fn tier_model_roundtrips_plain_and_effort_forms() {
+        let plain: TierModel = "openai::gpt-5".parse().unwrap();
+        assert_eq!(plain.provider_id(), "openai");
+        assert_eq!(plain.model_id(), "gpt-5");
+        assert_eq!(plain.effort(), None);
+        assert_eq!(plain.to_string(), "openai::gpt-5");
+        assert_eq!(serde_json::to_string(&plain).unwrap(), "\"openai::gpt-5\"");
+
+        let with_effort: TierModel = "openai::gpt-5#low".parse().unwrap();
+        assert_eq!(with_effort.effort(), Some(ReasoningEffort::Low));
+        assert_eq!(with_effort.to_string(), "openai::gpt-5#low");
+        let json = serde_json::to_value(&with_effort).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"model": "openai::gpt-5", "effort": "low"})
+        );
+        let from_obj: TierModel = serde_json::from_value(json).unwrap();
+        assert_eq!(from_obj, with_effort);
+
+        let err = "openai::gpt-5#turbo".parse::<TierModel>().unwrap_err();
+        assert!(matches!(err, TierModelParseError::InvalidEffort { .. }));
+    }
+
+    #[test]
+    fn effort_label_and_parse_roundtrip() {
+        for effort in [
+            ReasoningEffort::None,
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+            ReasoningEffort::Max,
+        ] {
+            let label = reasoning_effort_label(effort);
+            assert_eq!(parse_reasoning_effort(label), Some(effort));
+            assert_eq!(
+                parse_reasoning_effort(&label.to_ascii_uppercase()),
+                Some(effort)
+            );
+        }
+        assert_eq!(parse_reasoning_effort("invalid"), None);
     }
 }

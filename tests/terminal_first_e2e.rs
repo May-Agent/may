@@ -1473,13 +1473,19 @@ impl TestHarness {
                 .with_base_url(config_base_url),
         );
         if tier_models.is_some() {
-            config.models.advanced =
-                vec![ModelSelector::new(TEST_PROVIDER_ID, TIER_FLAGSHIP_MODEL)];
-            config.models.balanced =
-                vec![ModelSelector::new(TEST_PROVIDER_ID, TIER_BALANCED_MODEL)];
-            config.models.fast = vec![ModelSelector::new(TEST_PROVIDER_ID, TIER_FAST_MODEL)];
+            config.models.advanced = vec![may_protocol::model_selector::TierModel::from_selector(
+                ModelSelector::new(TEST_PROVIDER_ID, TIER_FLAGSHIP_MODEL),
+            )];
+            config.models.balanced = vec![may_protocol::model_selector::TierModel::from_selector(
+                ModelSelector::new(TEST_PROVIDER_ID, TIER_BALANCED_MODEL),
+            )];
+            config.models.fast = vec![may_protocol::model_selector::TierModel::from_selector(
+                ModelSelector::new(TEST_PROVIDER_ID, TIER_FAST_MODEL),
+            )];
         } else {
-            config.models.advanced = vec![ModelSelector::new(TEST_PROVIDER_ID, TEST_MODEL)];
+            config.models.advanced = vec![may_protocol::model_selector::TierModel::from_selector(
+                ModelSelector::new(TEST_PROVIDER_ID, TEST_MODEL),
+            )];
         }
         config.last_model = Some(ModelSelector::new(
             TEST_PROVIDER_ID,
@@ -6503,6 +6509,15 @@ async fn explore_runs_read_only_on_the_fast_model() {
         [TIER_FAST_MODEL],
         "explore runs on the fast model"
     );
+    let child_efforts: Vec<Option<&str>> = requests
+        .iter()
+        .filter(|req| req["model"].as_str() == Some(TIER_FAST_MODEL))
+        .map(|req| req["reasoning_effort"].as_str())
+        .collect();
+    assert!(
+        !child_efforts.is_empty() && child_efforts.iter().all(|effort| *effort == Some("low")),
+        "explore must lock reasoning_effort to low: {child_efforts:?}"
+    );
     let result = files.get("sub.out");
     assert!(
         result.contains("Subagent 'explore' completed (fast tier"),
@@ -6527,6 +6542,49 @@ async fn explore_runs_read_only_on_the_fast_model() {
     assert_eq!(code("ISSUE_LIST_RC="), 0, "reads stay open: {outputs:?}");
     assert!(!files.0.contains_key("workspace.txt"));
     assert_eq!(files.get("tasks.before"), "## Notes\noriginal\n");
+}
+
+#[tokio::test]
+async fn subagent_explicit_model_applies_effort_and_explore_refuses_override() {
+    let (files, mock) = run_subagent_probe(SubagentProbe {
+        setup: "",
+        launch: "subagent general --model mock::tier-fast --effort low - < prompt.md",
+        child_script: "echo CHILD_EFFORT_OK",
+        final_script: "subagent general --effort low 'no model' > no_model.out 2>&1; echo NO_MODEL_RC=$? >> no_model.out; subagent explore --model mock::tier-fast --effort high 'override' > explore_effort.out 2>&1; echo EXPLORE_EFFORT_RC=$? >> explore_effort.out; explore --effort high 'override' > explore_flag.out 2>&1; echo EXPLORE_FLAG_RC=$? >> explore_flag.out; echo MAIN_FINAL",
+    })
+    .await;
+
+    let requests = mock.agent_requests().await;
+    assert_eq!(
+        child_request_models(&requests),
+        [TIER_FAST_MODEL],
+        "explicit --model ran on TIER_FAST_MODEL"
+    );
+    let child_efforts: Vec<Option<&str>> = requests
+        .iter()
+        .filter(|req| req["model"].as_str() == Some(TIER_FAST_MODEL))
+        .map(|req| req["reasoning_effort"].as_str())
+        .collect();
+    assert!(
+        !child_efforts.is_empty() && child_efforts.iter().all(|effort| *effort == Some("low")),
+        "explicit --model --effort low must send reasoning_effort=low: {child_efforts:?}"
+    );
+    let no_model = files.get("no_model.out");
+    assert!(
+        no_model.contains("--model") && !no_model.contains("NO_MODEL_RC=0"),
+        "--effort without --model must fail: {no_model}"
+    );
+    let explore_effort = files.get("explore_effort.out");
+    assert!(
+        explore_effort.contains("pins its effort to 'low'")
+            && !explore_effort.contains("EXPLORE_EFFORT_RC=0"),
+        "subagent explore --effort must fail: {explore_effort}"
+    );
+    let explore_flag = files.get("explore_flag.out");
+    assert!(
+        !explore_flag.contains("EXPLORE_FLAG_RC=0"),
+        "explore command must refuse --effort: {explore_flag}"
+    );
 }
 
 /// What the alert that the daemon exited unexpectedly opens with.

@@ -31,7 +31,7 @@ Anthropic and Google use their own wire formats; every other type speaks the Ope
 
 `[provider.<id>]` keys: `type`, `api_key`, `base_url`, `display_name`, `enabled` (default true; a disabled provider is unusable), `cache_lifetime` (the prompt-cache lifetime of the main conversation on that provider, such as `"1h"`, `"5m"` or permanent), `api` (custom providers only: `chat-completions` default, or `responses`), `[provider.<id>.native_tools]` with `web_search` and `web_fetch` booleans (hosted provider tools; a custom provider needs `api = "responses"` to use them; hosted fetch removes the `webfetch` command).
 
-`[models]`: `advanced`, `balanced`, `fast`, `image_generation` are lists of `provider::model` selectors in priority order; `compaction_model` is the model compaction runs on instead of the session's (idle compaction is off while it is set). `last_model` and `last_effort` (top level) are written when you choose with `/model` and `/effort`.
+`[models]`: `advanced`, `balanced`, `fast` are lists of `provider::model` selectors in priority order, optionally paired with a model-supported reasoning effort (`{ model = "provider::model", effort = "low" }`, or `"provider::model#low"` in TUI `/config`); `image_generation` is a list of `provider::model` selectors; `compaction_model` is the model compaction runs on instead of the session's (idle compaction is off while it is set). `last_model` and `last_effort` (top level) are written when you choose with `/model` and `/effort`. In subagent calls, `--effort` is permitted only with an explicit `--model` (tiers carry their own effort), while `explore` is locked to `low` effort.
 
 ## Agent behaviour
 

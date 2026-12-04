@@ -19,6 +19,7 @@ use aither_agent::{
     SubagentRuns,
 };
 use aither_core::LanguageModel;
+use aither_core::llm::model::ReasoningEffort;
 use aither_core::llm::tool::{CancelSignal, ToolContext};
 use aither_core::llm::{AgentIdentity, Approval, CallIdentity, Tool, ToolResult};
 use aither_sandbox::{CommitLedger, CommitMark, SubagentGrant};
@@ -54,12 +55,13 @@ const FORK: &str = "fork";
 /// The builder a [`SubagentModelResolver`] wraps.
 type ResolveModel<LLM> = dyn Fn(
         &crate::ModelSelector,
+        Option<ReasoningEffort>,
     ) -> futures::future::BoxFuture<'static, anyhow::Result<crate::agent::ModelSlot<LLM>>>
     + Send
     + Sync;
 
-/// Resolves a `provider::model` selector into a model slot, for a call's
-/// `--model` or a definition's `model` pin.
+/// Resolves a `provider::model` selector (with an optional reasoning effort)
+/// into a model slot, for a call's `--model` or a definition's `model` pin.
 #[derive(Clone)]
 pub struct SubagentModelResolver<LLM> {
     /// The builder.
@@ -78,6 +80,7 @@ impl<LLM> SubagentModelResolver<LLM> {
     where
         F: Fn(
                 &crate::ModelSelector,
+                Option<ReasoningEffort>,
             )
                 -> futures::future::BoxFuture<'static, anyhow::Result<crate::agent::ModelSlot<LLM>>>
             + Send
@@ -89,15 +92,16 @@ impl<LLM> SubagentModelResolver<LLM> {
         }
     }
 
-    /// The slot `selector` builds on.
+    /// The slot `selector` builds on with optional `effort`.
     ///
     /// # Errors
     /// Returns what `build` rejected.
     pub async fn resolve(
         &self,
         selector: &crate::ModelSelector,
+        effort: Option<ReasoningEffort>,
     ) -> anyhow::Result<crate::agent::ModelSlot<LLM>> {
-        (self.build)(selector).await
+        (self.build)(selector, effort).await
     }
 }
 
@@ -592,18 +596,19 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
         })
     }
 
-    /// The slot an explicit `provider::model` builds on, and the name the
-    /// run reports.
+    /// The slot an explicit `provider::model` builds on (with optional
+    /// reasoning effort), and the name the run reports.
     async fn explicit_slot(
         &self,
         selector: &crate::ModelSelector,
+        effort: Option<ReasoningEffort>,
     ) -> anyhow::Result<(ModelSlot<LLM>, String)> {
         let Some(resolve) = &self.settings().models else {
             anyhow::bail!(
                 "this session builds no explicit models; run `models` to see the models a call may run on"
             );
         };
-        let slot = resolve.resolve(selector).await?;
+        let slot = resolve.resolve(selector, effort).await?;
         let model = slot
             .llm
             .profile()
@@ -630,6 +635,7 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
                 grant,
                 model,
                 tier,
+                effort,
             } => {
                 let definition = self.lookup(caller).resolve(name).await?;
                 if definition.access == SubagentAccess::ReadOnly && !grant.is_empty() {
@@ -643,10 +649,10 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
                 // the choice, and a call naming a concrete model brings
                 // information the class cannot hold, so `--model` still wins.
                 if let Some(pinned) = &definition.model
-                    && (model.is_some() || tier.is_some())
+                    && (model.is_some() || tier.is_some() || effort.is_some())
                 {
                     anyhow::bail!(
-                        "subagent '{name}' pins its model to '{pinned}': a call chooses no model"
+                        "subagent '{name}' pins its model to '{pinned}': a call chooses no model or effort"
                     );
                 }
                 if let Some(pinned) = definition.tier
@@ -657,12 +663,20 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
                         pinned.short_name()
                     );
                 }
+                if let Some(pinned) = definition.effort
+                    && effort.is_some()
+                {
+                    anyhow::bail!(
+                        "subagent '{name}' pins its effort to '{}': omit `--effort`",
+                        may_protocol::model_selector::reasoning_effort_label(pinned)
+                    );
+                }
                 let declared = definition.tier.map(Tier::try_from).transpose()?;
                 (
                     Source::Definition(Box::new(definition.clone())),
                     grant,
                     definition.name,
-                    Some((declared, model, tier)),
+                    Some((declared, model, tier, effort)),
                 )
             }
             Call::External { .. } | Call::Resume { .. } => {
@@ -674,26 +688,40 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
         };
         let tiers = &self.settings().tiers;
         let (tier, slot, model) = match &source {
-            // A fork runs on the main agent's model.
+            // A fork runs on the main agent's own model and effort.
             Source::Fork(snapshot) => {
-                let (tier, model) = tiers.select(prompt, Some(Tier::Advanced)).await?;
-                if model != snapshot.model() {
+                let profile = tiers.session.llm.profile().await.map_err(|error| {
+                    anyhow::anyhow!("failed to fetch the session model profile: {error}")
+                })?;
+                if profile.name != snapshot.model() {
                     return Err(Self::refuse_fork(&ForkRefusal::OtherModel {
                         main: snapshot.model().to_string(),
-                        fork: model,
+                        fork: profile.name,
                     }));
                 }
-                (Some(tier), tiers.slot(tier).clone(), model)
+                (Some(Tier::Advanced), tiers.session.clone(), profile.name)
             }
             Source::Definition(definition) => {
-                let (declared, call_model, call_tier) =
+                let (declared, call_model, call_tier, call_effort) =
                     request.expect("a named call carries its choice");
                 if let Some(selector) = definition.model.as_ref().or(call_model.as_ref()) {
-                    let (slot, model) = self.explicit_slot(selector).await?;
+                    let effective_effort = definition.effort.or(call_effort);
+                    let (slot, model) = self.explicit_slot(selector, effective_effort).await?;
                     (None, slot, model)
                 } else {
                     let (tier, model) = tiers.select(prompt, call_tier.or(declared)).await?;
-                    (Some(tier), tiers.slot(tier).clone(), model)
+                    let mut slot = tiers.slot(tier).clone();
+                    if let Some(pinned_effort) = definition.effort {
+                        slot.parameters.reasoning_effort =
+                            if may_config::effort::model_supports_reasoning_effort(&model)
+                                == Some(false)
+                            {
+                                None
+                            } else {
+                                Some(pinned_effort)
+                            };
+                    }
+                    (Some(tier), slot, model)
                 }
             }
         };

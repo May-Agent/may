@@ -22,6 +22,8 @@ pub mod bash;
 pub mod commit_signing;
 /// Configuration loading and types.
 pub mod config;
+/// Per-provider and per-model reasoning-effort ladders and validation.
+pub mod effort;
 /// Forge coordinates and per-host authentication (GitHub, GitLab).
 pub mod forge;
 /// Shared filesystem helpers.

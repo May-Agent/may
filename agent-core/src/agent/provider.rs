@@ -28,7 +28,7 @@ use crate::config::{
     MayConfig, ModelTier, NativeToolsConfig, ProviderApi, ProviderInstance, ProviderType,
 };
 use crate::copilot::clear_copilot_credentials;
-use crate::model_selector::ModelSelector;
+use crate::model_selector::{ModelSelector, TierModel};
 use crate::secrets::SecretRedactor;
 
 const ERR_NO_MODELS: &str = include_str!("../texts/agent_err_no_models.txt");
@@ -72,16 +72,30 @@ impl<'a> Providers<'a> {
         self.config
     }
 
+    /// The tier entries (model + optional effort) of `tier`, in priority order:
+    /// the configured ones, or, when the configuration has none, those a
+    /// fronting daemon pushed.
+    #[must_use]
+    pub fn tier_entries(&self, tier: ModelTier) -> Vec<TierModel> {
+        let configured = self.config.models.tier_entries(tier);
+        if configured.is_empty() {
+            self.pushed.tiers().entries(tier).to_vec()
+        } else {
+            configured.to_vec()
+        }
+    }
+
     /// The models of `tier`, in priority order: the configured ones, or,
     /// when the configuration has none, those a fronting daemon pushed.
     #[must_use]
     pub fn tier(&self, tier: ModelTier) -> Vec<ModelSelector> {
-        let configured = self.config.models.models_for_tier(tier);
-        if configured.is_empty() {
-            self.pushed.tiers().models(tier).to_vec()
-        } else {
-            configured.to_vec()
+        if tier == ModelTier::ImageGeneration {
+            return self.config.models.image_generation.clone();
         }
+        self.tier_entries(tier)
+            .into_iter()
+            .map(|entry| entry.model)
+            .collect()
     }
 
     /// Provider `id`: the pushed one when there is one, else the configured.
@@ -695,6 +709,8 @@ pub async fn resolve_ask_tier_models(
     providers: Providers<'_>,
     session_provider_id: &str,
     session_model_id: &str,
+    session_llm: &ProviderLlm,
+    session_effort: Option<ReasoningEffort>,
     redactor: &SecretRedactor,
 ) -> Result<AskTierModels, MayAgentError> {
     let (flagship, balanced, fast) = futures_util::future::try_join3(
@@ -703,6 +719,8 @@ pub async fn resolve_ask_tier_models(
             ModelTier::Advanced,
             session_provider_id,
             session_model_id,
+            session_llm,
+            session_effort,
             redactor,
         ),
         resolve_ask_tier_model(
@@ -710,6 +728,8 @@ pub async fn resolve_ask_tier_models(
             ModelTier::Balanced,
             session_provider_id,
             session_model_id,
+            session_llm,
+            session_effort,
             redactor,
         ),
         resolve_ask_tier_model(
@@ -717,6 +737,8 @@ pub async fn resolve_ask_tier_models(
             ModelTier::Fast,
             session_provider_id,
             session_model_id,
+            session_llm,
+            session_effort,
             redactor,
         ),
     )
@@ -729,21 +751,26 @@ pub async fn resolve_ask_tier_models(
 }
 
 /// Builds the model configured for `tier` wrapped in the [`Parameters`] of
-/// its own provider instance. `None` means the session model answers the
-/// tier: nothing is configured for it, or it resolves to the session's own
-/// model.
+/// its own provider instance and configured tier effort. `None` means the
+/// session model answers the tier: nothing is configured for it, or it
+/// resolves to the session's own model with no distinct tier effort.
 async fn resolve_ask_tier_model(
     providers: Providers<'_>,
     tier: ModelTier,
     session_provider_id: &str,
     session_model_id: &str,
+    session_llm: &ProviderLlm,
+    session_effort: Option<ReasoningEffort>,
     redactor: &SecretRedactor,
 ) -> Result<Option<ModelSlot<ProviderLlm>>, MayAgentError> {
-    let Some(selector) = providers.tier(tier).into_iter().next() else {
+    let Some(entry) = providers.tier_entries(tier).into_iter().next() else {
         return Ok(None);
     };
+    let selector = entry.selector();
     let provider_id = selector.provider_id();
-    if provider_id == session_provider_id && selector.model_id() == session_model_id {
+    let effort = entry.effort();
+    let same_model = provider_id == session_provider_id && selector.model_id() == session_model_id;
+    if same_model && (effort.is_none() || effort == session_effort) {
         return Ok(None);
     }
     let Some(provider) = providers.get(provider_id) else {
@@ -752,21 +779,29 @@ async fn resolve_ask_tier_model(
              which is not configured"
         )));
     };
-    let llm =
+    if let Some(effort) = effort {
+        let provider_type = provider.instance.resolve_type(provider_id);
+        may_config::effort::validate_model_effort(selector, Some(provider_type), effort)
+            .map_err(|error| MayAgentError::Llm(error.to_string()))?;
+    }
+    let llm = if same_model {
+        session_llm.clone()
+    } else {
         build_cloud_provider_from_instance(provider_id, &provider, selector.model_id(), redactor)
             .await
             .map_err(|error| {
                 MayAgentError::Llm(format!(
                     "failed to build ask {tier:?} tier model '{selector}': {error}"
                 ))
-            })?;
+            })?
+    };
     Ok(Some(ModelSlot::new(
         llm,
         request_parameters_for(
             provider_id,
             Some(&provider.instance),
             selector.model_id(),
-            None,
+            effort,
         ),
     )))
 }
@@ -1273,11 +1308,26 @@ mod tests {
             .models
             .add_model(ModelTier::Balanced, "gemini-3-flash-preview", "google");
 
+        let redactor = SecretRedactor::new(std::path::Path::new("/nonexistent"));
+        let pushed = PushedProviders::default();
+        let providers = Providers::new(&config, &pushed);
+        let session_provider = providers.get("google").expect("google provider");
+        let session_llm = build_cloud_provider_from_instance(
+            "google",
+            &session_provider,
+            "gemini-3-flash-preview",
+            &redactor,
+        )
+        .await
+        .expect("session llm");
+
         let models = resolve_ask_tier_models(
-            Providers::new(&config, &PushedProviders::default()),
+            providers,
             "google",
             "gemini-3-flash-preview",
-            &SecretRedactor::new(std::path::Path::new("/nonexistent")),
+            &session_llm,
+            Some(ReasoningEffort::High),
+            &redactor,
         )
         .await
         .expect("tier models resolve");
@@ -1298,6 +1348,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ask_tier_models_apply_configured_effort_even_on_session_model() {
+        let mut config = MayConfig::default();
+        config.upsert_provider(
+            "google",
+            ProviderInstance::new(ProviderType::Google).with_api_key("google-key"),
+        );
+        config.models.fast = vec![TierModel::new(
+            ModelSelector::new("google", "gemini-2.5-pro"),
+            Some(ReasoningEffort::Low),
+        )];
+        config.models.balanced = vec![TierModel::new(
+            ModelSelector::new("google", "gemini-2.5-pro"),
+            Some(ReasoningEffort::Medium),
+        )];
+        let redactor = SecretRedactor::new(std::path::Path::new("/nonexistent"));
+        let pushed = PushedProviders::default();
+        let providers = Providers::new(&config, &pushed);
+        let session_provider = providers.get("google").expect("google provider");
+        let session_llm = build_cloud_provider_from_instance(
+            "google",
+            &session_provider,
+            "gemini-2.5-pro",
+            &redactor,
+        )
+        .await
+        .expect("session llm");
+
+        let models = resolve_ask_tier_models(
+            providers,
+            "google",
+            "gemini-2.5-pro",
+            &session_llm,
+            Some(ReasoningEffort::High),
+            &redactor,
+        )
+        .await
+        .expect("tier models resolve");
+
+        assert_eq!(
+            models.fast.expect("fast slot").parameters.reasoning_effort,
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            models
+                .balanced
+                .expect("balanced slot")
+                .parameters
+                .reasoning_effort,
+            Some(ReasoningEffort::Medium)
+        );
+        assert!(models.flagship.is_none());
+    }
+
+    #[tokio::test]
     async fn ask_tier_model_with_unknown_provider_fails() {
         let mut config = MayConfig::default();
         config.upsert_provider(
@@ -1308,11 +1412,26 @@ mod tests {
             .models
             .add_model(ModelTier::Fast, "some-model", "ghost");
 
+        let redactor = SecretRedactor::new(std::path::Path::new("/nonexistent"));
+        let pushed = PushedProviders::default();
+        let providers = Providers::new(&config, &pushed);
+        let session_provider = providers.get("google").expect("google provider");
+        let session_llm = build_cloud_provider_from_instance(
+            "google",
+            &session_provider,
+            "gemini-3-flash-preview",
+            &redactor,
+        )
+        .await
+        .expect("session llm");
+
         let error = resolve_ask_tier_models(
-            Providers::new(&config, &PushedProviders::default()),
+            providers,
             "google",
             "gemini-3-flash-preview",
-            &SecretRedactor::new(std::path::Path::new("/nonexistent")),
+            &session_llm,
+            None,
+            &redactor,
         )
         .await
         .expect_err("an unknown tier provider must fail resolution");
