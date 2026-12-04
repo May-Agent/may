@@ -404,6 +404,7 @@ impl SessionParts {
             model_context_window: None,
             sleep: None,
             session_role: crate::fusion::SessionRole::Main,
+            world_mode: None,
             shared_grants: None,
             shared_jobs: None,
             tui_registry: None,

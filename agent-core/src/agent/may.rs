@@ -338,8 +338,10 @@ pub struct MayAgentConfig {
     pub services: crate::terminal_commands::SharedServices,
     /// Daemon-wide sleep state observed by the session's sleep context source.
     pub sleep: Option<Arc<crate::sleep::SleepState>>,
-    /// Whether this agent runs as a normal user session or a hidden Fusion companion.
+    /// Whether this agent runs as a normal user session or a hidden companion.
     pub session_role: crate::fusion::SessionRole,
+    /// Experimental World Creator Mode configuration when this is a subject main session.
+    pub world_mode: Option<crate::world::WorldModeState>,
     /// Optional parent session grants mirrored into a Fusion companion sidekick.
     pub shared_grants: Option<Grants>,
     /// Shared session job registry reused across main-agent rebuilds.
@@ -444,8 +446,10 @@ pub struct MayAgentSessionInput<'a> {
     pub model_context_window: Option<u32>,
     /// Daemon-wide sleep state observed before each request.
     pub sleep: Option<Arc<crate::sleep::SleepState>>,
-    /// Whether this agent runs as a normal user session or a hidden Fusion companion.
+    /// Whether this agent runs as a normal user session or a hidden companion.
     pub session_role: crate::fusion::SessionRole,
+    /// Experimental World Creator Mode configuration when this is a subject main session.
+    pub world_mode: Option<crate::world::WorldModeState>,
     /// Optional parent session grants mirrored into a Fusion companion sidekick.
     pub shared_grants: Option<Grants>,
     /// Shared session job registry reused across main-agent rebuilds.
@@ -553,8 +557,10 @@ pub struct MayAgent {
     db: ChatDb,
     /// Live configuration for reading live-configurable Fusion grace windows.
     live_config: Option<Arc<arc_swap::ArcSwap<MayConfig>>>,
-    /// Whether this agent is a main user session or a hidden Fusion companion sidekick.
+    /// Whether this agent is a main user session or a hidden companion.
     session_role: crate::fusion::SessionRole,
+    /// Experimental World Creator Mode state active on this main session, if any.
+    world_mode: Option<crate::world::WorldModeState>,
     /// Current live execution mode of this session.
     execution_mode: crate::session::ExecutionMode,
     /// Shared Fusion lead/sidekick pair state when hosted by a daemon.
@@ -881,16 +887,19 @@ impl MayAgent {
         let tools = tools?;
         let catalog = tools.catalog().clone();
 
-        sync_grants_with_workspace(
-            &grants,
-            &workspace,
-            &config.sandbox_dir,
-            (!config.memory_off).then_some(memories_dir.as_path()),
-            &skills_dir,
-            &[],
-        );
-        if let Some(parent_sandbox) = config.session_role.parent_sandbox_dir() {
-            mirror_parent_grants(&grants, parent_sandbox, config.shared_grants.as_ref());
+        let is_world_simulator = config.session_role.is_world_simulator();
+        if !is_world_simulator {
+            sync_grants_with_workspace(
+                &grants,
+                &workspace,
+                &config.sandbox_dir,
+                (!config.memory_off).then_some(memories_dir.as_path()),
+                &skills_dir,
+                &[],
+            );
+            if let Some(parent_sandbox) = config.session_role.parent_sandbox_dir() {
+                mirror_parent_grants(&grants, parent_sandbox, config.shared_grants.as_ref());
+            }
         }
 
         let call_interpreters = super::hooks::CallInterpreters::default();
@@ -936,6 +945,9 @@ impl MayAgent {
             permissions =
                 permissions.with_bot_route(bot_id.clone(), bot_router, approval_pause.clone());
         }
+        if is_world_simulator {
+            permissions = permissions.for_read_only_subagent();
+        }
         // Local and container commands draw from the pool: a container
         // command's fifo is made in the container's kernel and brokered by
         // aither's relay over its exec, so it works on VM-backed runtimes
@@ -946,14 +958,18 @@ impl MayAgent {
             .job_server
             .connect()
             .map_err(|e| MayAgentError::Sandbox(e.to_string()))?;
-        let ssh_servers: Vec<SshServer> = config
-            .ssh_servers
-            .iter()
-            .map(|s| SshServer {
-                name: s.name.clone(),
-                target: s.target.clone(),
-            })
-            .collect();
+        let ssh_servers: Vec<SshServer> = if is_world_simulator {
+            Vec::new()
+        } else {
+            config
+                .ssh_servers
+                .iter()
+                .map(|s| SshServer {
+                    name: s.name.clone(),
+                    target: s.target.clone(),
+                })
+                .collect()
+        };
         // The session's runtime service owns one refused-read record so the
         // UI can tell a refused read from a failed call.
         let refused_reads = config
@@ -967,15 +983,18 @@ impl MayAgent {
         let fusion_pair = config
             .services
             .fusion()
-            .map(|fusion| match &config.session_role {
+            .and_then(|fusion| match &config.session_role {
                 crate::fusion::SessionRole::Main => {
-                    fusion.pairs().for_parent(config.session_id.as_str())
+                    Some(fusion.pairs().for_parent(config.session_id.as_str()))
                 }
                 crate::fusion::SessionRole::FusionSidekick {
                     parent_session_id, ..
-                } => fusion
-                    .pairs()
-                    .link_companion(parent_session_id.as_str(), config.session_id.as_str()),
+                } => Some(
+                    fusion
+                        .pairs()
+                        .link_companion(parent_session_id.as_str(), config.session_id.as_str()),
+                ),
+                crate::fusion::SessionRole::WorldSimulator { .. } => None,
             });
         let (write_lease, edit_tracker) = if config.session_role.is_sidekick() {
             (None, None)
@@ -1570,7 +1589,11 @@ impl MayAgent {
             remote_repo,
             indexed_search_command,
         ) = shared_terminal_commands_res?;
-        let registry = commands.build();
+        let registry = if is_world_simulator {
+            CommandRegistryBuilder::new().build()
+        } else {
+            commands.build()
+        };
         shared_terminal_commands
             .registry_slot
             .bind(registry.clone());
@@ -1653,10 +1676,29 @@ impl MayAgent {
             )
         });
 
-        let (runtime_system_context, browser_blocks) =
+        let (mut runtime_system_context, browser_blocks) =
             apply_runtime_context(runtime_system_context, &config, &workspace);
-        let runtime_system_context =
-            runtime_system_context.with_instruction(tag::BROWSER, browser_blocks);
+        runtime_system_context = if let Some(world_prompt) = config.session_role.world_prompt() {
+            RuntimeSystemContext::new(
+                crate::session::MayHomePaths::new(config.may_dir.clone()).memory_file(),
+                String::new(),
+            )
+            .with_memory_enabled(false)
+            .with_instruction(
+                tag::IDENTITY,
+                crate::world::build_world_simulator_prompt(world_prompt),
+            )
+            .with_instruction(
+                tag::TIME,
+                build_time(
+                    &config.request_parameters,
+                    &config.timezone,
+                    config.location.as_ref(),
+                ),
+            )
+        } else {
+            runtime_system_context.with_instruction(tag::BROWSER, browser_blocks)
+        };
 
         let valve = Arc::new(CompactSignal::with_floor(
             config.context_policy.compaction_floor,
@@ -1774,73 +1816,87 @@ impl MayAgent {
                     providers,
                 )
             });
-        if let Some(notices) = edit_bypass_notices {
-            builder =
-                builder.context_source(super::edit_bypass_alerts::EditBypassAlerts::new(notices));
+        let sleep_seen_epoch = Arc::new(AtomicU64::new(0));
+        let swarm_service = config.services.swarm();
+        let swarm_seen = crate::swarm::SwarmSeenState::new();
+        if !is_world_simulator {
+            if let Some(notices) = edit_bypass_notices {
+                builder = builder
+                    .context_source(super::edit_bypass_alerts::EditBypassAlerts::new(notices));
+            }
+            let spec = crate::tasks_md::schema::document_spec(&config.limits.tasks_lines());
+            builder = builder.context_source(LanguageAlerts::new(
+                language_guard.clone(),
+                Some(DocumentFile::new(shell.working_dir(), spec.file())),
+            ));
+            if let Some(runtime) = hook_runtime.clone() {
+                builder = builder
+                    .context_source(super::ask_user_tool::OpenQuestionsContext::new(
+                        runtime.clone(),
+                        config.session_id.as_str(),
+                    ))
+                    .context_source(super::ci_alert::CiAlertContext::new(
+                        runtime.db(),
+                        config.session_id.as_str(),
+                    ));
+            }
+            // `tasks.md` follows what the commands above record, and reads the
+            // state of the issues and PRs its rows name. Its subagents keep their
+            // own under the same schema and stop rule.
+            let mut document = WorkingDocument::new(&spec, shell.working_dir(), task_events)
+                .with_continue_reminder(crate::tasks_md::schema::continue_reminder())
+                .with_work_tracker(AnyWorkTracker::new(
+                    super::work_tracker::MayWorkTracker::new(
+                        issue_store.clone(),
+                        config.db.clone(),
+                        &config.sandbox_dir,
+                        config.session_id.as_str(),
+                        config.cwd.clone(),
+                    ),
+                ));
+            if let Some(runtime) = hook_runtime {
+                document = document.with_blocker_resolver(AnyBlockerResolver::new(
+                    super::ask_user_tool::AskUserBlockerResolver::new(
+                        runtime,
+                        config.session_id.as_str(),
+                    ),
+                ));
+            }
+            if let Some(sleep) = config.sleep.clone() {
+                builder = builder.context_source(crate::sleep::SleepConditions::new(
+                    sleep,
+                    config.session_id.as_str(),
+                    sleep_seen_epoch.clone(),
+                ));
+            }
+            if let Some(swarm) = swarm_service.clone() {
+                builder = builder.context_source(crate::swarm::SwarmConditions::new(
+                    swarm,
+                    config.session_id.as_str(),
+                    swarm_seen.clone(),
+                ));
+            }
+            builder = builder.context_source(document);
         }
         if let Some(clock) = config.clock.clone() {
             builder = builder.clock(clock);
         }
-        let spec = crate::tasks_md::schema::document_spec(&config.limits.tasks_lines());
-        builder = builder.context_source(LanguageAlerts::new(
-            language_guard.clone(),
-            Some(DocumentFile::new(shell.working_dir(), spec.file())),
-        ));
-        if let Some(runtime) = hook_runtime.clone() {
-            builder = builder
-                .context_source(super::ask_user_tool::OpenQuestionsContext::new(
-                    runtime.clone(),
-                    config.session_id.as_str(),
-                ))
-                .context_source(super::ci_alert::CiAlertContext::new(
-                    runtime.db(),
-                    config.session_id.as_str(),
-                ));
-        }
-        // `tasks.md` follows what the commands above record, and reads the
-        // state of the issues and PRs its rows name. Its subagents keep their
-        // own under the same schema and stop rule.
-        let mut document = WorkingDocument::new(&spec, shell.working_dir(), task_events)
-            .with_continue_reminder(crate::tasks_md::schema::continue_reminder())
-            .with_work_tracker(AnyWorkTracker::new(
-                super::work_tracker::MayWorkTracker::new(
-                    issue_store.clone(),
-                    config.db.clone(),
-                    &config.sandbox_dir,
-                    config.session_id.as_str(),
-                    config.cwd.clone(),
-                ),
-            ));
-        if let Some(runtime) = hook_runtime {
-            document = document.with_blocker_resolver(AnyBlockerResolver::new(
-                super::ask_user_tool::AskUserBlockerResolver::new(
-                    runtime,
-                    config.session_id.as_str(),
-                ),
-            ));
-        }
-        let sleep_seen_epoch = Arc::new(AtomicU64::new(0));
-        if let Some(sleep) = config.sleep.clone() {
-            builder = builder.context_source(crate::sleep::SleepConditions::new(
-                sleep,
-                config.session_id.as_str(),
-                sleep_seen_epoch.clone(),
-            ));
-        }
-        let swarm_service = config.services.swarm();
-        let swarm_seen = crate::swarm::SwarmSeenState::new();
-        if let Some(swarm) = swarm_service.clone() {
-            builder = builder.context_source(crate::swarm::SwarmConditions::new(
-                swarm,
-                config.session_id.as_str(),
-                swarm_seen.clone(),
-            ));
-        }
-        builder = builder.context_source(document);
         if let Some(compaction) = config.compaction_llm.clone() {
             builder = builder.compaction_model(compaction.llm, compaction.parameters);
         }
-        let builder = toolkit.register(builder, &shell, Some(valve));
+        let builder = if let Some(world) = config.world_mode.as_ref()
+            && let Some(world_service) = config.services.world()
+        {
+            crate::world::register_world_proxy_tools(
+                builder,
+                world_service,
+                config.session_id.as_str().to_string(),
+                world.clone(),
+                Some(valve),
+            )
+        } else {
+            toolkit.register(builder, &shell, Some(valve))
+        };
         let native_tools = builder.tool_definitions();
         let mut agent = builder.build();
         runtime_system_context.reconcile(agent.context_mut());
@@ -1906,6 +1962,7 @@ impl MayAgent {
             db: config.db,
             live_config: config.live_config,
             session_role: config.session_role,
+            world_mode: config.world_mode,
             execution_mode: config.execution_mode,
             fusion_pair,
             edit_tracker,
@@ -1987,6 +2044,7 @@ impl MayAgent {
             model_context_window,
             sleep,
             session_role,
+            world_mode,
             shared_grants,
             shared_jobs,
             tui_registry,
@@ -2030,8 +2088,14 @@ impl MayAgent {
         let llm = resolved_provider
             .llm
             .with_context_window(model_context_window);
-        let request_parameters =
+        let mut request_parameters =
             super::provider::session_request_parameters(providers, &selector, reasoning_effort);
+        if world_mode.is_some() {
+            request_parameters.websearch = false;
+            request_parameters.native_tools.claude.web_search = false;
+            request_parameters.native_tools.claude.web_fetch = false;
+            request_parameters.native_tools.gemini.url_context = false;
+        }
 
         let (ask_models, compaction_llm) = futures_util::future::try_join(
             super::provider::resolve_ask_tier_models(
@@ -2188,6 +2252,7 @@ impl MayAgent {
             services,
             sleep,
             session_role,
+            world_mode,
             shared_grants,
             shared_jobs,
             tui_registry,
@@ -2940,11 +3005,17 @@ impl MayAgent {
     pub async fn sync_for_turn(&mut self, input: TurnSyncInput<'_>) -> Result<(), MayAgentError> {
         let providers = super::Providers::new(input.may_config, input.pushed_providers);
         let selector = super::provider::parse_model_selector(input.current_model)?;
-        let request_parameters = super::provider::session_request_parameters(
+        let mut request_parameters = super::provider::session_request_parameters(
             providers,
             &selector,
             input.reasoning_effort,
         );
+        if self.world_mode.is_some() {
+            request_parameters.websearch = false;
+            request_parameters.native_tools.claude.web_search = false;
+            request_parameters.native_tools.claude.web_fetch = false;
+            request_parameters.native_tools.gemini.url_context = false;
+        }
 
         let candidate_key =
             super::provider::candidate_provider_key(providers, &selector, input.provider_attempt);
@@ -3003,6 +3074,10 @@ impl MayAgent {
             if self.inner.claude_cache_ttl() != ttl {
                 self.inner.set_claude_cache_ttl(ttl);
             }
+        }
+
+        if self.session_role.is_world_simulator() {
+            return Ok(());
         }
 
         let skills_dir = profile_skills_dir(&self.may_dir, input.profile_id);

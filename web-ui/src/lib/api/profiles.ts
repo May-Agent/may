@@ -50,6 +50,10 @@ export function setLastModel(model: string): Promise<void> {
   return apiPost<void>('/config/last-model', { model });
 }
 
+export function setWorldModel(model: string): Promise<void> {
+  return apiPost<void>('/config/world-model', { model });
+}
+
 /** The machine types a cloud session of the profile on `repo` may start on. */
 export async function getCloudCatalog(
   profileId: string,

@@ -1,5 +1,5 @@
 import type { TranscriptPage } from '../transcript';
-import type { ApiSession } from '../types';
+import type { ApiSession, WorldModeState } from '../types';
 import { apiDelete, apiGet, apiPatch, apiPost } from './client';
 
 export interface SessionListResponse {
@@ -45,6 +45,7 @@ export interface UpdateSessionPatch {
    * specific level to set. The backend mirrors this semantics.
    */
   reasoningEffort?: ReasoningEffortPatch;
+  world?: WorldModeState | null;
 }
 
 export async function updateSession(

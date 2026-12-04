@@ -1258,6 +1258,32 @@ pub async fn patch_session(
                 .set_execution_mode(execution_mode);
         }
     }
+    if let Some(world_patch) = req.world {
+        let world_state = match world_patch {
+            super::types::NullableWorldPatch::Null => None,
+            super::types::NullableWorldPatch::Set(world) => {
+                if world.prompt.trim().is_empty() {
+                    return Err(bad_request_error("world prompt is required"));
+                }
+                Some(world)
+            }
+        };
+        state
+            .runtime_service
+            .set_world(&id, world_state.as_ref())
+            .await
+            .map_err(internal_error)?;
+        state.parked_agents.evict_and_wait(&id).await;
+        if let Ok(Some(world_companion_id)) = db
+            .companion_session_for(&id, crate::world::WORLD_ROLE)
+            .await
+        {
+            state
+                .parked_agents
+                .evict_and_wait(&world_companion_id)
+                .await;
+        }
+    }
 
     if list_visible_changed {
         state.notify_ui_events(UiEventTopics::PROFILE_SESSIONS);

@@ -5547,33 +5547,65 @@ fn build_session_agent<'a>(
 
         let subagents = state.session_background.subagents(ctx.session_id.as_str());
         cards::forward_updates(state, ctx.session_id.as_str(), subagents.cards());
-        let (session_role, shared_grants) =
-            match state.db().parent_session_of(ctx.session_id.as_str()).await {
-                Ok(Some(link)) if link.role == crate::fusion::SIDEKICK_ROLE => {
-                    let store = SessionStore::new(MayHomePaths::new(state.may_dir.clone()));
-                    let parent_sandbox_dir =
-                        store.sandbox_dir(&link.parent_session_id, ctx.profile_id.as_deref());
-                    let grants = state
-                        .runtime_service
-                        .terminal_grants(&link.parent_session_id);
-                    (
-                        crate::fusion::SessionRole::FusionSidekick {
-                            parent_session_id: SessionId::from_string(
-                                link.parent_session_id.as_str(),
-                            ),
-                            parent_sandbox_dir,
-                        },
-                        grants,
-                    )
-                }
-                _ => (crate::fusion::SessionRole::Main, None),
-            };
+        let (session_role, shared_grants, world_mode) = match state
+            .db()
+            .parent_session_of(ctx.session_id.as_str())
+            .await
+        {
+            Ok(Some(link)) if link.role == crate::fusion::SIDEKICK_ROLE => {
+                let store = SessionStore::new(MayHomePaths::new(state.may_dir.clone()));
+                let parent_sandbox_dir =
+                    store.sandbox_dir(&link.parent_session_id, ctx.profile_id.as_deref());
+                let grants = state
+                    .runtime_service
+                    .terminal_grants(&link.parent_session_id);
+                (
+                    crate::fusion::SessionRole::FusionSidekick {
+                        parent_session_id: SessionId::from_string(link.parent_session_id.as_str()),
+                        parent_sandbox_dir,
+                    },
+                    grants,
+                    None,
+                )
+            }
+            Ok(Some(link)) if link.role == crate::world::WORLD_ROLE => {
+                let world_prompt = state
+                    .db()
+                    .session_world(&link.parent_session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or_default(|world| world.prompt);
+                (
+                    crate::fusion::SessionRole::WorldSimulator {
+                        parent_session_id: SessionId::from_string(link.parent_session_id.as_str()),
+                        world_prompt,
+                    },
+                    None,
+                    None,
+                )
+            }
+            _ => {
+                let world = state
+                    .db()
+                    .session_world(ctx.session_id.as_str())
+                    .await
+                    .ok()
+                    .flatten();
+                (crate::fusion::SessionRole::Main, None, world)
+            }
+        };
+        let is_world_simulator = session_role.is_world_simulator();
         let mut agent = MayAgent::from_config_with_model_and_permissions(
             config,
             crate::agent::MayAgentSessionInput {
                 sandbox_dir: ctx.sandbox_dir.clone(),
                 may_dir: state.may_dir.clone(),
-                cwd: ctx.cwd.clone(),
+                cwd: if is_world_simulator {
+                    ctx.sandbox_dir.clone()
+                } else {
+                    ctx.cwd.clone()
+                },
                 session_id: ctx.session_id.clone(),
                 workspace_request_broker: brokers.workspace,
                 ask_user_broker: brokers.ask_user,
@@ -5586,35 +5618,56 @@ fn build_session_agent<'a>(
                     let approver = state
                         .permission_approver
                         .for_session(ctx.session_id.as_str().to_string());
-                    if ctx.non_interactive {
+                    if is_world_simulator {
+                        approver.without_interactive_approval("sandboxed world simulator")
+                    } else if ctx.non_interactive {
                         approver.without_interactive_approval("restricted oneshot mode")
                     } else {
                         approver
                     }
                 }),
                 live_config: Some(state.config.clone()),
-                agent_messaging: Some(agent_messaging(state)),
-                profile_persona: ctx.profile_persona.clone(),
-                profile_memories: ctx.profile_memories.clone(),
-                memory_off: ctx.memory_off,
-                non_interactive: ctx.non_interactive,
-                plan_state: ctx.plan_state,
-                execution_mode: ctx.execution_mode.clone(),
+                agent_messaging: (!is_world_simulator).then(|| agent_messaging(state)),
+                profile_persona: if is_world_simulator {
+                    None
+                } else {
+                    ctx.profile_persona.clone()
+                },
+                profile_memories: if is_world_simulator {
+                    None
+                } else {
+                    ctx.profile_memories.clone()
+                },
+                memory_off: is_world_simulator || ctx.memory_off,
+                non_interactive: is_world_simulator || ctx.non_interactive,
+                plan_state: if is_world_simulator {
+                    crate::session::SessionPlanState::Disabled
+                } else {
+                    ctx.plan_state
+                },
+                execution_mode: if is_world_simulator {
+                    crate::session::ExecutionMode::Standard
+                } else {
+                    ctx.execution_mode.clone()
+                },
                 location,
-                task_broker: Some(brokers.task),
-                session_prompts: Some(state.session_prompts.clone()),
-                tunnel_broker: Some(brokers.tunnel),
-                browser_broker: state.browser_manager().map(|_| brokers.browser),
-                acp_host: Some(state.acp_host.clone()),
+                task_broker: (!is_world_simulator).then_some(brokers.task),
+                session_prompts: (!is_world_simulator).then(|| state.session_prompts.clone()),
+                tunnel_broker: (!is_world_simulator).then_some(brokers.tunnel),
+                browser_broker: (!is_world_simulator)
+                    .then(|| state.browser_manager().map(|_| brokers.browser))
+                    .flatten(),
+                acp_host: (!is_world_simulator).then(|| state.acp_host.clone()),
                 #[cfg(target_os = "macos")]
-                computer: (!matches!(
-                    environment,
-                    crate::agent::AgentEnvironment::Container { .. }
-                ))
+                computer: (!is_world_simulator
+                    && !matches!(
+                        environment,
+                        crate::agent::AgentEnvironment::Container { .. }
+                    ))
                 .then(|| crate::agent::computer_tool::ComputerHandles {
                     agent: state.computer.clone(),
                 }),
-                register_skills_broker: Some(brokers.register_skills),
+                register_skills_broker: (!is_world_simulator).then_some(brokers.register_skills),
                 environment,
                 tool_distribution: state.tool_distribution.clone(),
                 tool_environments: state.tool_environments.clone(),
@@ -5629,12 +5682,17 @@ fn build_session_agent<'a>(
                 }),
                 subagent_tracker: Some(subagents),
                 connectivity: state.connectivity.clone(),
-                rules_import: ctx.rules_import.clone(),
+                rules_import: if is_world_simulator {
+                    None
+                } else {
+                    ctx.rules_import.clone()
+                },
                 limits: state.live_limits.clone(),
                 services: state.services.clone(),
                 model_context_window,
-                sleep: Some(state.sleep.clone()),
+                sleep: (!is_world_simulator).then(|| state.sleep.clone()),
                 session_role,
+                world_mode,
                 shared_grants,
                 shared_jobs: state
                     .session_background

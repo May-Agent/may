@@ -26,6 +26,8 @@ import type { ApiAttachment, ApiMessage } from '@/lib/types';
 import { enqueueMessage } from '@/lib/api/chat';
 import { bashTranscript, runBash } from '@/lib/api/bash';
 import { isConfigUsable } from '@/lib/api/config';
+import { setWorldModel } from '@/lib/api/profiles';
+import { updateSession } from '@/lib/api/sessions';
 import { endSleep, parseSleepCommand, startSleep } from '@/lib/api/sleep';
 import { useRuntimeStore } from '@/lib/stores/runtime';
 import { cn } from '@/lib/utils';
@@ -56,7 +58,13 @@ export function ChatView({ sessionId }: { sessionId: string }) {
   const consumeRestored = useTurnStore((s) => s.consumeRestored);
   const watchTurns = useTurnStore((s) => s.watch);
   const config = useConfigStore((s) => s.config);
+  const loadConfig = useConfigStore((s) => s.load);
   const configLoaded = config !== null;
+  const [worldPicker, setWorldPicker] = useState<{
+    sessionId: string;
+    pendingPrompt: string | null;
+  } | null>(null);
+  const [worldPickerSaving, setWorldPickerSaving] = useState(false);
   const asleep = useRuntimeStore((s) => s.sleep?.asleep ?? false);
   const navigate = useNavigate();
   const { t } = useTranslation();
@@ -175,6 +183,47 @@ export function ChatView({ sessionId }: { sessionId: string }) {
         toast.error(
           t('sleep.failed', { message: err instanceof Error ? err.message : String(err) }),
         );
+      }
+      return;
+    }
+    const trimmedContent = content.trim();
+    if (
+      attachments.length === 0 &&
+      (trimmedContent === '/world' || /^\/world\s+/.test(trimmedContent))
+    ) {
+      const arg = trimmedContent.slice('/world'.length).trim();
+      if (!arg) {
+        const currentWorld = active.runtime?.world;
+        if (currentWorld) {
+          toast.info(`World mode active (${currentWorld.model}): ${currentWorld.prompt}`);
+        } else {
+          toast.info('Usage: /world <prompt> | /world model | /world off');
+        }
+        return;
+      }
+      if (arg.toLowerCase() === 'off') {
+        try {
+          await updateSession(sid, { world: null });
+          toast.info('World mode off');
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+      if (arg.toLowerCase() === 'model') {
+        setWorldPicker({ sessionId: sid, pendingPrompt: null });
+        return;
+      }
+      const configuredWorldModel = config?.fullConfig.worldAgentModel?.trim();
+      if (!configuredWorldModel) {
+        setWorldPicker({ sessionId: sid, pendingPrompt: arg });
+        return;
+      }
+      try {
+        await updateSession(sid, { world: { prompt: arg, model: configuredWorldModel } });
+        toast.info(`World mode on (${configuredWorldModel}): ${arg}`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
       }
       return;
     }
@@ -355,6 +404,68 @@ export function ChatView({ sessionId }: { sessionId: string }) {
               {'command' in bashStatus
                 ? t('composer.bashRunning', { command: bashStatus.command })
                 : t('composer.bashFailed', { error: bashStatus.error })}
+            </div>
+          )}
+          {worldPicker && (
+            <div className="mb-2 rounded-lg border border-border bg-card p-3 shadow-sm">
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <div className="text-sm font-medium">Select World Agent Model</div>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="size-6"
+                  onClick={() => setWorldPicker(null)}
+                  disabled={worldPickerSaving}
+                >
+                  <X className="size-3.5" />
+                </Button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {Array.from(
+                  new Set(
+                    [
+                      ...(config?.fullConfig.models.advanced ?? []),
+                      ...(config?.fullConfig.models.balanced ?? []),
+                      ...(config?.fullConfig.models.fast ?? []),
+                      active.model,
+                    ].filter((m): m is string => typeof m === 'string' && m.length > 0),
+                  ),
+                ).map((model) => (
+                  <Button
+                    key={model}
+                    size="sm"
+                    variant={
+                      config?.fullConfig.worldAgentModel === model ? 'default' : 'outline'
+                    }
+                    disabled={worldPickerSaving}
+                    onClick={() => {
+                      const target = worldPicker;
+                      setWorldPickerSaving(true);
+                      void (async () => {
+                        try {
+                          await setWorldModel(model);
+                          await loadConfig();
+                          if (target.pendingPrompt) {
+                            await updateSession(target.sessionId, {
+                              world: { prompt: target.pendingPrompt, model },
+                            });
+                            toast.info(`World mode on (${model}): ${target.pendingPrompt}`);
+                          } else {
+                            toast.info(`World agent model set to ${model}`);
+                          }
+                          setWorldPicker(null);
+                        } catch (err) {
+                          toast.error(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setWorldPickerSaving(false);
+                        }
+                      })();
+                    }}
+                  >
+                    {model}
+                  </Button>
+                ))}
+              </div>
             </div>
           )}
           {config && <NewYearBanner timeZone={config.timezone} now={now} />}

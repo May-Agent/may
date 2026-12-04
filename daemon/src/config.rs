@@ -148,6 +148,11 @@ pub fn build_ui_full_config(config: &MayConfig) -> UiFullConfig {
             theme: config.appearance.theme.clone(),
         },
         last_model: config.last_model.as_ref().map(ToString::to_string),
+        world_agent_model: config
+            .experimental
+            .world_agent_model
+            .as_ref()
+            .map(ToString::to_string),
         max_iterations: config.max_iterations,
         browser: UiBrowserConfig {
             enabled: config.browser.enabled,
@@ -295,6 +300,18 @@ async fn run_save_full_config(state: Arc<DaemonState>, req: UiFullConfig) -> Sky
     updated.appearance.font.clone_from(&req.appearance.font);
     updated.appearance.theme = req.appearance.theme;
     updated.last_model = last_model;
+    if let Some(world_model) = &req.world_agent_model {
+        let trimmed = world_model.trim();
+        updated.experimental.world_agent_model = if trimmed.is_empty() {
+            None
+        } else {
+            Some(
+                trimmed
+                    .parse::<ModelSelector>()
+                    .map_err(bad_request_error)?,
+            )
+        };
+    }
     updated.max_iterations = req.max_iterations;
     updated.sandbox.command_priority = req.sandbox.command_priority;
     updated.sandbox.job_pool_size = job_pool_size;
@@ -498,6 +515,25 @@ pub async fn set_last_model(
             }
             super::model_resolution::PersistLastModelError::Save(err) => internal_error(err),
         })?;
+    Ok(Json(ApiHealth { ok: true }))
+}
+
+pub async fn set_world_model(
+    Json(req): Json<LastModelRequest>,
+    State(state): State<Arc<DaemonState>>,
+) -> SkyResult<Json<ApiHealth>> {
+    let model = req.model.trim();
+    if model.is_empty() {
+        return Err(bad_request_error("model is required"));
+    }
+    let selector = model.parse::<ModelSelector>().map_err(bad_request_error)?;
+    let _ = state
+        .save_and_update_config(|config| {
+            config.experimental.world_agent_model = Some(selector);
+        })
+        .await
+        .map_err(internal_error)?;
+    state.notify_ui_events(UiEventTopics::CONFIG);
     Ok(Json(ApiHealth { ok: true }))
 }
 

@@ -31,6 +31,7 @@ pub enum SlashCommand {
     Questions,
     Orchestrator,
     Fusion,
+    World,
     Yolo,
     MemoryOff,
     Sleep,
@@ -67,7 +68,7 @@ pub struct SlashSpec {
 
 impl SlashCommand {
     /// Every command, in the order completion and help list them.
-    pub const ALL: [Self; if cfg!(feature = "ui") { 42 } else { 41 }] = [
+    pub const ALL: [Self; if cfg!(feature = "ui") { 43 } else { 42 }] = [
         Self::Help,
         Self::Session,
         Self::Archive,
@@ -90,6 +91,7 @@ impl SlashCommand {
         Self::Questions,
         Self::Orchestrator,
         Self::Fusion,
+        Self::World,
         Self::Yolo,
         Self::MemoryOff,
         Self::Sleep,
@@ -158,6 +160,11 @@ impl SlashCommand {
                 "/fusion",
                 "[provider::model|off]",
                 "Toggle experimental fusion mode (frontier lead + persistent sidekick)",
+            ),
+            Self::World => (
+                "/world",
+                "<prompt>|model|off",
+                "Create a simulated virtual world for this session",
             ),
             Self::Yolo => (
                 "/yolo",

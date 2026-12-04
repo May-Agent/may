@@ -441,6 +441,9 @@ pub struct SessionRuntimeSnapshot {
     /// Yolo switch: every approval request is granted at once.
     #[serde(default)]
     pub yolo: bool,
+    /// Experimental World Creator Mode state, when active for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world: Option<may_protocol::world::WorldModeState>,
     /// Memory switch: once off, the session neither reads nor contributes memories.
     #[serde(default)]
     pub memory_off: bool,
@@ -476,6 +479,7 @@ impl Default for SessionRuntimeSnapshot {
             plan_state: may_protocol::session_plan::SessionPlanState::Disabled,
             execution_mode: may_protocol::execution_mode::ExecutionMode::Standard,
             yolo: false,
+            world: None,
             memory_off: false,
             interactions: SessionInteractionSnapshot::default(),
             queued_count: 0,
