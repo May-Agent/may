@@ -2069,6 +2069,109 @@ where
                             _ => app.chat.push_notice("No session is attached"),
                         }
                     }
+                    Some(SendAction::ConfigureWorldModel {
+                        model,
+                        pending_prompt,
+                    }) => {
+                        if let Some(client) = runtime_deps.daemon() {
+                            let save = client
+                                .post::<_, serde_json::Value>(
+                                    "/api/config/world-model",
+                                    &serde_json::json!({ "model": model }),
+                                )
+                                .await;
+                            match save {
+                                Ok(_) => {
+                                    app.config.experimental.world_agent_model = model.parse().ok();
+                                    if let Some(prompt) = pending_prompt {
+                                        let session_id = app
+                                            .session_manager
+                                            .current()
+                                            .map(|session| session.id.clone());
+                                        if let Some(session_id) = session_id {
+                                            let patch = client
+                                                .patch::<_, serde_json::Value>(
+                                                    &format!("/api/sessions/{session_id}"),
+                                                    &serde_json::json!({
+                                                        "world": {
+                                                            "prompt": prompt,
+                                                            "model": model,
+                                                        }
+                                                    }),
+                                                )
+                                                .await;
+                                            match patch {
+                                                Ok(_) => app.chat.push_notice(&format!(
+                                                    "World mode on (model: {model}): {prompt}"
+                                                )),
+                                                Err(error) => {
+                                                    app.chat.push_error(&error.to_string());
+                                                }
+                                            }
+                                        } else {
+                                            app.chat.push_notice("No session is attached");
+                                        }
+                                    } else {
+                                        app.chat.push_notice(&format!(
+                                            "World agent model set to {model}"
+                                        ));
+                                    }
+                                }
+                                Err(error) => app.chat.push_error(&error.to_string()),
+                            }
+                        } else {
+                            app.chat.push_notice("Daemon is not connected");
+                        }
+                    }
+                    Some(SendAction::EnableWorld { prompt, model }) => {
+                        let session_id = app
+                            .session_manager
+                            .current()
+                            .map(|session| session.id.clone());
+                        match (runtime_deps.daemon(), session_id) {
+                            (Some(client), Some(session_id)) => {
+                                let patch = client
+                                    .patch::<_, serde_json::Value>(
+                                        &format!("/api/sessions/{session_id}"),
+                                        &serde_json::json!({
+                                            "world": {
+                                                "prompt": prompt,
+                                                "model": model,
+                                            }
+                                        }),
+                                    )
+                                    .await;
+                                match patch {
+                                    Ok(_) => app.chat.push_notice(&format!(
+                                        "World mode on (model: {model}): {prompt}"
+                                    )),
+                                    Err(error) => app.chat.push_error(&error.to_string()),
+                                }
+                            }
+                            _ => app.chat.push_notice("No session is attached"),
+                        }
+                    }
+                    Some(SendAction::DisableWorld) => {
+                        let session_id = app
+                            .session_manager
+                            .current()
+                            .map(|session| session.id.clone());
+                        match (runtime_deps.daemon(), session_id) {
+                            (Some(client), Some(session_id)) => {
+                                let patch = client
+                                    .patch::<_, serde_json::Value>(
+                                        &format!("/api/sessions/{session_id}"),
+                                        &serde_json::json!({ "world": null }),
+                                    )
+                                    .await;
+                                match patch {
+                                    Ok(_) => app.chat.push_notice("World mode off"),
+                                    Err(error) => app.chat.push_error(&error.to_string()),
+                                }
+                            }
+                            _ => app.chat.push_notice("No session is attached"),
+                        }
+                    }
                     Some(SendAction::ToggleYolo) => {
                         let session_id = app
                             .session_manager

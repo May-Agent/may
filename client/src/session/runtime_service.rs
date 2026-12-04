@@ -423,6 +423,30 @@ impl SessionRuntimeService {
         Ok(summary)
     }
 
+    /// Persist or clear a session's World Creator Mode configuration.
+    ///
+    /// Enabling World Mode also turns on `yolo` so the main agent perceives
+    /// unrestricted permissions while every tool call is routed to the sandboxed
+    /// World Agent.
+    ///
+    /// # Errors
+    /// Returns [`may_db::ChatDbError`] on storage failure.
+    pub async fn set_world(
+        &self,
+        session_id: &str,
+        world: Option<&may_protocol::world::WorldModeState>,
+    ) -> Result<SessionRuntimeSummary, may_db::ChatDbError> {
+        let summary = match world {
+            Some(world) => {
+                let _ = self.db.set_session_yolo(session_id, true).await?;
+                self.db.set_session_world(session_id, world).await?
+            }
+            None => self.db.clear_session_world(session_id).await?,
+        };
+        self.publish_runtime_change(session_id);
+        Ok(summary)
+    }
+
     /// Persist turning off memory for the rest of a session.
     ///
     /// # Errors

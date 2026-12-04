@@ -460,6 +460,11 @@ pub async fn start(
         .set_fusion(super::daemon_fusion::DaemonSidekickExecutor::service(
             state.clone(),
         ));
+    state
+        .services
+        .set_world(super::daemon_world::DaemonWorldExecutor::service(
+            state.clone(),
+        ));
     if let Err(error) = swarm.reconcile().await {
         tracing::warn!(%error, "failed initial swarm board reconciliation");
     }
@@ -627,7 +632,7 @@ fn api_routes() -> Route {
         add_mcp_server, add_ssh_server, copilot_logout, copilot_start, copilot_status,
         copilot_stream, delete_skill, get_memory, get_ui_config, install_skill, list_mcp_servers,
         list_skills, reconnect_mcp_server, remove_mcp_server, remove_ssh_server, save_full_config,
-        save_memory, set_job_pool, set_last_model, set_update_channel,
+        save_memory, set_job_pool, set_last_model, set_update_channel, set_world_model,
     };
     use super::daemon_sleep::{end_sleep, get_sleep, start_sleep};
     use super::events::stream_events;
@@ -794,6 +799,7 @@ fn api_routes() -> Route {
                 "".at(get_ui_config),
                 "/full".post(save_full_config),
                 "/last-model".post(set_last_model),
+                "/world-model".post(set_world_model),
                 "/job-pool".put(set_job_pool),
                 "/update-channel".put(set_update_channel),
             ))),

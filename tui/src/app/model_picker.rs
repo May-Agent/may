@@ -251,6 +251,7 @@ impl App {
     /// the picker with `query` already in the search line, narrowing
     /// further as the catalog fetch lands.
     pub fn open_model_select(&mut self, query: &str) -> Option<SendAction> {
+        self.model_select_purpose = super::ModelSelectPurpose::SessionModel;
         self.model_select_list = self.collect_all_models();
         // Seed with the catalog remembered from the last fetch so a
         // warm open paints the full list at once; the in-flight
@@ -279,6 +280,29 @@ impl App {
         None
     }
 
+    /// Open the model select popup to choose `experimental.world_agent_model`
+    /// (and optionally activate `pending_prompt` right after selection).
+    pub fn open_world_model_select(&mut self, pending_prompt: Option<String>) {
+        self.model_select_purpose = super::ModelSelectPurpose::WorldAgentModel { pending_prompt };
+        self.model_select_list = self.collect_all_models();
+        let catalog = std::mem::take(&mut self.model_catalog);
+        self.merge_model_select_models(catalog);
+        self.model_select_rx = self.fetch_provider_models();
+        self.model_select_query.clear();
+        self.model_select_index = 0;
+        if let Some(current) = self
+            .config
+            .experimental
+            .world_agent_model
+            .as_ref()
+            .map(ToString::to_string)
+            && let Some(idx) = self.model_select_position(&current)
+        {
+            self.model_select_index = idx;
+        }
+        self.mode = AppMode::ModelSelect;
+    }
+
     /// Handle key in model select popup. Typing narrows the list; `j`/`k`
     /// navigate only while the query is empty, like the session picker.
     pub(super) fn handle_model_select_key(&mut self, code: KeyCode) -> Option<SendAction> {
@@ -286,6 +310,7 @@ impl App {
         match code {
             KeyCode::Esc => {
                 if self.model_select_query.is_empty() {
+                    self.model_select_purpose = super::ModelSelectPurpose::SessionModel;
                     self.mode = AppMode::Chat;
                 } else {
                     self.model_select_query.clear();
@@ -304,8 +329,22 @@ impl App {
                 if let Some(&(idx, _)) = self.filtered_model_select().get(self.model_select_index)
                     && let Some(model) = self.model_select_list.get(idx).cloned()
                 {
+                    let purpose = std::mem::replace(
+                        &mut self.model_select_purpose,
+                        super::ModelSelectPurpose::SessionModel,
+                    );
                     self.mode = AppMode::Chat;
-                    return Some(SendAction::SwitchModel(model));
+                    return match purpose {
+                        super::ModelSelectPurpose::SessionModel => {
+                            Some(SendAction::SwitchModel(model))
+                        }
+                        super::ModelSelectPurpose::WorldAgentModel { pending_prompt } => {
+                            Some(SendAction::ConfigureWorldModel {
+                                model,
+                                pending_prompt,
+                            })
+                        }
+                    };
                 }
             }
             KeyCode::Backspace => {

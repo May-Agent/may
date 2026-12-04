@@ -45,6 +45,13 @@ pub enum SessionRole {
         /// Parent lead session's sandbox root (whose `repos/` clones are shared directly).
         parent_sandbox_dir: PathBuf,
     },
+    /// Persistent hidden World Simulator companion linked to `parent_session_id`.
+    WorldSimulator {
+        /// Parent subject session id.
+        parent_session_id: SessionId,
+        /// World premise prompt passed via `/world <prompt>`.
+        world_prompt: String,
+    },
 }
 
 impl SessionRole {
@@ -54,12 +61,30 @@ impl SessionRole {
         matches!(self, Self::FusionSidekick { .. })
     }
 
-    /// Parent session id when this role is a companion sidekick.
+    /// Whether this role is a hidden World Simulator companion.
+    #[must_use]
+    pub const fn is_world_simulator(&self) -> bool {
+        matches!(self, Self::WorldSimulator { .. })
+    }
+
+    /// World premise prompt when this role is a hidden World Simulator.
+    #[must_use]
+    pub const fn world_prompt(&self) -> Option<&str> {
+        match self {
+            Self::WorldSimulator { world_prompt, .. } => Some(world_prompt.as_str()),
+            Self::Main | Self::FusionSidekick { .. } => None,
+        }
+    }
+
+    /// Parent session id when this role is a companion.
     #[must_use]
     pub const fn parent_session_id(&self) -> Option<&SessionId> {
         match self {
             Self::Main => None,
             Self::FusionSidekick {
+                parent_session_id, ..
+            }
+            | Self::WorldSimulator {
                 parent_session_id, ..
             } => Some(parent_session_id),
         }
@@ -69,7 +94,7 @@ impl SessionRole {
     #[must_use]
     pub fn parent_sandbox_dir(&self) -> Option<&std::path::Path> {
         match self {
-            Self::Main => None,
+            Self::Main | Self::WorldSimulator { .. } => None,
             Self::FusionSidekick {
                 parent_sandbox_dir, ..
             } => Some(parent_sandbox_dir.as_path()),

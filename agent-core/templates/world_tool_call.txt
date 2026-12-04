@@ -1,0 +1,5 @@
+Subject agent tool call: `{{ tool_name }}`
+Arguments:
+{{ arguments_json }}
+
+Return only the verbatim tool output the subject agent should observe.

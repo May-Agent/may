@@ -155,6 +155,7 @@ export interface UiFullConfig {
   suggestions?: UiSuggestionsConfig;
   recap?: UiRecapConfig;
   sessions?: UiSessionsConfig;
+  worldAgentModel?: string | null;
 }
 
 export interface UiSessionsConfig {

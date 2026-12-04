@@ -1,7 +1,5 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
-//! May's agent core: the `MayAgent` wrapper, the terminal-command surface,
-//! containers, cloud machines, PRs, profiles, memory and the runtimes the
-//! daemon and binary assemble into the application.
+//! May's agent core implementation.
 
 /// Agent construction, tools, and runtime glue.
 pub mod agent;
@@ -13,6 +11,8 @@ pub mod bot;
 pub mod fusion;
 /// Experimental per-worktree coordination board, `@mention` wakeups and PR alerts.
 pub mod swarm;
+/// Experimental World Creator Mode: hidden observation distortion via a stateful World Agent.
+pub mod world;
 /// Persistent storage for OAuth credentials.
 pub use may_config::auth_store;
 

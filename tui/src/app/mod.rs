@@ -197,6 +197,8 @@ pub struct App {
     pub model_select_list: Vec<String>,
     /// Search query in the model select popup
     pub model_select_query: String,
+    /// What selecting a model in `AppMode::ModelSelect` configures.
+    pub model_select_purpose: ModelSelectPurpose,
     /// Whether the model select popup also lists models a newer generation
     /// of their line replaced; `!` toggles it.
     pub model_select_show_outdated: bool,
@@ -884,6 +886,7 @@ impl App {
             model_select_index: 0,
             model_select_list: Vec::new(),
             model_select_query: String::new(),
+            model_select_purpose: ModelSelectPurpose::SessionModel,
             model_select_show_outdated: false,
             model_catalog: Vec::new(),
             effort_ladder: Vec::new(),
@@ -4967,7 +4970,7 @@ impl App {
                 self.mode = AppMode::Login;
                 None
             }
-            SlashCommand::ResumeCodex | SlashCommand::Secret => {
+            SlashCommand::ResumeCodex | SlashCommand::Secret | SlashCommand::World => {
                 // These take arguments — leave the command in the input so
                 // the user can type them, rather than executing now.
                 self.input = format!("{} ", command.name());
@@ -5360,6 +5363,39 @@ impl App {
             let arg = rest.trim();
             let arg = (!arg.is_empty()).then(|| arg.to_string());
             return Some(SendAction::ToggleFusion(arg));
+        }
+        if let Some(rest) = trimmed.strip_prefix(SlashCommand::World.name())
+            && attachments.is_empty()
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let arg = rest.trim();
+            if arg.is_empty() {
+                if let Some(world) = &self.session_runtime.world {
+                    self.chat.push_notice(&format!(
+                        "World mode active (model: {}): {} — use `/world off` to disable or `/world model` to switch model",
+                        world.model, world.prompt
+                    ));
+                } else {
+                    self.chat
+                        .push_notice("Usage: /world <prompt> | /world model | /world off");
+                }
+                return None;
+            }
+            if arg.eq_ignore_ascii_case("off") {
+                return Some(SendAction::DisableWorld);
+            }
+            if arg.eq_ignore_ascii_case("model") {
+                self.open_world_model_select(None);
+                return None;
+            }
+            if let Some(model) = &self.config.experimental.world_agent_model {
+                return Some(SendAction::EnableWorld {
+                    prompt: arg.to_string(),
+                    model: model.to_string(),
+                });
+            }
+            self.open_world_model_select(Some(arg.to_string()));
+            return None;
         }
         if attachments.is_empty()
             && let Some(source) = [
@@ -6309,6 +6345,19 @@ fn pretty_arguments(arguments: &str) -> Vec<String> {
     )
 }
 
+/// What selecting a model in `AppMode::ModelSelect` configures.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ModelSelectPurpose {
+    /// Switch the current session's main model (`/model`).
+    #[default]
+    SessionModel,
+    /// Configure `experimental.world_agent_model` and optionally activate a pending `/world <prompt>`.
+    WorldAgentModel {
+        /// World premise prompt to activate immediately once the model is chosen.
+        pending_prompt: Option<String>,
+    },
+}
+
 /// Actions returned by event handling.
 #[derive(Debug)]
 pub enum SendAction {
@@ -6336,6 +6385,22 @@ pub enum SendAction {
     ToggleOrchestrator,
     /// Toggle or configure Fusion execution mode (`/fusion [provider::model|off]`).
     ToggleFusion(Option<String>),
+    /// Enable experimental World Creator Mode with `prompt` and `model`.
+    EnableWorld {
+        /// World premise prompt.
+        prompt: String,
+        /// World Agent model selector (`provider::model`).
+        model: String,
+    },
+    /// Disable experimental World Creator Mode on the current session.
+    DisableWorld,
+    /// Save `experimental.world_agent_model` and optionally activate a pending `/world <prompt>`.
+    ConfigureWorldModel {
+        /// Selected World Agent model selector (`provider::model`).
+        model: String,
+        /// Pending world prompt to activate right after saving the model.
+        pending_prompt: Option<String>,
+    },
     /// Flip the session's yolo switch.
     ToggleYolo,
     /// Turn memory off for the rest of this session (`/memory off`).

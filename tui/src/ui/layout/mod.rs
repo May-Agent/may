@@ -974,13 +974,14 @@ fn render_model_select_popup(frame: &mut Frame, area: Rect, app: &App) {
 
     let filtered = app.filtered_model_select();
     let filtered_len = filtered.len();
+    let label = match app.model_select_purpose {
+        crate::app::ModelSelectPurpose::SessionModel => "Select Model",
+        crate::app::ModelSelectPurpose::WorldAgentModel { .. } => "Select World Agent Model",
+    };
     let title = if app.model_select_query.is_empty() {
-        format!("Select Model ({})", app.model_select_list.len())
+        format!("{label} ({})", app.model_select_list.len())
     } else {
-        format!(
-            "Select Model ({filtered_len}/{})",
-            app.model_select_list.len()
-        )
+        format!("{label} ({filtered_len}/{})", app.model_select_list.len())
     };
     let title = if app.model_select_rx.is_some() {
         format!("{title} — fetching…")

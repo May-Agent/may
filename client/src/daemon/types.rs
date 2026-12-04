@@ -1436,6 +1436,28 @@ pub struct SessionPatch {
     /// New execution mode for the session.
     #[serde(default)]
     pub execution_mode: Option<may_protocol::execution_mode::ExecutionMode>,
+    /// Tri-state World Creator Mode patch: absent leaves unchanged, `null` disables, value enables/updates.
+    #[serde(default, deserialize_with = "deserialize_present_world_patch")]
+    pub world: Option<NullableWorldPatch>,
+}
+
+fn deserialize_present_world_patch<'de, D>(
+    deserializer: D,
+) -> Result<Option<NullableWorldPatch>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <NullableWorldPatch as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+/// Tri-state payload for updating World Creator Mode on a session.
+#[derive(Debug, Clone, serde::Deserialize, skyzen::ToSchema)]
+#[serde(untagged)]
+pub enum NullableWorldPatch {
+    /// Explicit `null` — disable World Creator Mode.
+    Null,
+    /// Concrete world configuration — enable or update World Creator Mode.
+    Set(may_protocol::world::WorldModeState),
 }
 
 /// Deserialize a field that is present in the body, keeping an explicit `null`
@@ -1766,6 +1788,7 @@ impl From<may_protocol::session_runtime::SessionRuntimeSummary> for SessionRunti
             plan_state: summary.plan_state,
             execution_mode: summary.execution_mode,
             yolo: summary.yolo,
+            world: summary.world,
             memory_off: summary.memory_off,
             interactions: SessionInteractionResponse {
                 browser: BrowserInteractionResponse {
@@ -1895,6 +1918,9 @@ pub struct SessionRuntimeResponse {
     pub execution_mode: may_protocol::execution_mode::ExecutionMode,
     /// Whether unattended approvals are on.
     pub yolo: bool,
+    /// Experimental World Creator Mode state, when active for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world: Option<may_protocol::world::WorldModeState>,
     /// Whether memory is disabled for the session.
     pub memory_off: bool,
     /// The session's live interactions.
@@ -1928,6 +1954,7 @@ impl Default for SessionRuntimeResponse {
             plan_state: SessionPlanState::Disabled,
             execution_mode: may_protocol::execution_mode::ExecutionMode::Standard,
             yolo: false,
+            world: None,
             memory_off: false,
             interactions: SessionInteractionResponse::default(),
             queued_count: 0,
@@ -2349,6 +2376,9 @@ pub struct UiFullConfig {
     pub appearance: UiAppearanceConfig,
     /// The model last selected.
     pub last_model: Option<String>,
+    /// Model selector (`provider::model`) configured for the experimental World Agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_agent_model: Option<String>,
     /// The turn's iteration cap.
     pub max_iterations: usize,
     /// The managed browser's settings.

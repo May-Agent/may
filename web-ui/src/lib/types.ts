@@ -266,11 +266,17 @@ export interface PersistedAskUserRequest {
   questions: PersistedAskUserQuestion[];
 }
 
+export interface WorldModeState {
+  prompt: string;
+  model: string;
+}
+
 export interface SessionRuntimeSummary {
   state?: SessionRuntimeState;
   planState?: SessionPlanState;
   executionMode?: ExecutionMode;
   yolo?: boolean;
+  world?: WorldModeState | null;
   memoryOff?: boolean;
   interactions?: SessionInteractionState;
   queuedCount?: number;

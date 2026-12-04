@@ -42,11 +42,16 @@ mod daemon_config;
 /// agent-core re-exports occupy).
 #[path = "fusion.rs"]
 mod daemon_fusion;
+/// Daemon-side World Creator Mode companion runtime (renamed off `world`, which
+/// the agent-core re-exports occupy).
+#[path = "world.rs"]
+mod daemon_world;
 pub mod disk_exhaustion;
 mod error;
 mod error_chain;
 mod events;
 pub use may_agent_core::fusion;
+pub use may_agent_core::world;
 /// Forge-authentication routes and their wire types.
 ///
 /// Exposed publicly so the CLI and TUI share the daemon's request and

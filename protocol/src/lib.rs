@@ -114,6 +114,8 @@ pub mod task_run;
 pub mod trust;
 /// Wall-clock accounting of a turn's phases.
 pub mod wall_clock;
+/// Experimental World Creator Mode wire and persistence types.
+pub mod world;
 /// XML block serialization for prompt/context payloads.
 pub mod xml;
 
