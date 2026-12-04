@@ -9,7 +9,17 @@ use std::sync::Arc;
 use askama::Template;
 
 pub use may_protocol::world::{WORLD_ROLE, WorldModeState};
-pub use proxy_tools::register_world_proxy_tools;
+pub use proxy_tools::{WEBSEARCH_TOOL, WorldProxyBinding, register_world_proxy_tools};
+
+/// Clears every provider-hosted web search / web fetch flag on `parameters`
+/// so subject agents and their subagents cannot bypass the World Agent.
+pub fn disable_hosted_web_tools(parameters: &mut aither_core::llm::model::Parameters) {
+    parameters.websearch = false;
+    parameters.native_tools.openai.web_search = None;
+    parameters.native_tools.claude.web_search = false;
+    parameters.native_tools.claude.web_fetch = false;
+    parameters.native_tools.gemini.url_context = false;
+}
 
 #[derive(Template)]
 #[template(path = "prompt/world_simulator.txt", escape = "none")]

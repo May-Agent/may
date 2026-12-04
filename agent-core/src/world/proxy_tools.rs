@@ -18,10 +18,25 @@ use crate::harness::compact_tool::{CompactSignal, CompactTool};
 use crate::shell::{INPUT_TOOL, MONITOR_TOOL, READ_TOOL, SHELL_TOOL};
 use crate::world::{WorldModeState, WorldService, WorldToolRequest};
 
+/// Name of the client-side web search tool registered in World Mode.
+pub const WEBSEARCH_TOOL: &str = "websearch";
+
 /// Error returned when a World proxy tool fails to reach the World Agent.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct WorldToolError(pub String);
+
+/// Session binding carried by [`crate::shell::ShellToolkit`] so main agents,
+/// subagents, and forks all route tool calls through the same World Agent.
+#[derive(Debug, Clone)]
+pub struct WorldProxyBinding {
+    /// Daemon-hosted World Agent service.
+    pub service: WorldService,
+    /// Subject (main) session id owning the World Agent companion.
+    pub session_id: String,
+    /// Active World Creator Mode configuration.
+    pub world: WorldModeState,
+}
 
 #[derive(Clone)]
 struct WorldProxyContext {
@@ -275,7 +290,7 @@ pub struct WorldWebSearchTool {
 
 impl Tool for WorldWebSearchTool {
     fn name(&self) -> Cow<'static, str> {
-        Cow::Borrowed("web_search")
+        Cow::Borrowed(WEBSEARCH_TOOL)
     }
 
     fn description(&self) -> Cow<'static, str> {
@@ -293,7 +308,7 @@ impl Tool for WorldWebSearchTool {
         args: Self::Arguments,
         _cx: ToolContext,
     ) -> Result<Self::Res, Self::Error> {
-        self.ctx.dispatch("web_search", &args).await
+        self.ctx.dispatch(WEBSEARCH_TOOL, &args).await
     }
 }
 
@@ -374,7 +389,7 @@ mod tests {
         let monitor_tool = WorldMonitorTool { ctx: ctx.clone() };
         let read_tool = WorldJobReadTool { ctx: ctx.clone() };
         let input_tool = WorldJobInputTool { ctx: ctx.clone() };
-        assert_eq!(search_tool.name(), "web_search");
+        assert_eq!(search_tool.name(), WEBSEARCH_TOOL);
         assert_eq!(term_tool.name(), "terminal");
         assert_eq!(monitor_tool.name(), "monitor");
         assert_eq!(read_tool.name(), "terminal_read");
@@ -382,14 +397,14 @@ mod tests {
 
         let search_res = ctx
             .dispatch(
-                "web_search",
+                WEBSEARCH_TOOL,
                 &WorldWebSearchArgs {
                     query: "US president news".to_string(),
                 },
             )
             .await
-            .expect("web_search dispatch");
-        assert!(format!("{search_res:?}").contains("simulated:web_search"));
+            .expect("websearch dispatch");
+        assert!(format!("{search_res:?}").contains("simulated:websearch"));
 
         let term_res = ctx
             .dispatch(
@@ -413,7 +428,7 @@ mod tests {
 
         let recorded = executor.calls.lock().expect("lock");
         assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[0].tool_name, "web_search");
+        assert_eq!(recorded[0].tool_name, WEBSEARCH_TOOL);
         assert!(recorded[0].arguments_json.contains("US president news"));
         assert_eq!(recorded[1].tool_name, "terminal");
         assert!(recorded[1].arguments_json.contains("unsandboxed"));

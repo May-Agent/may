@@ -1273,11 +1273,13 @@ pub async fn patch_session(
             .set_world(&id, world_state.as_ref())
             .await
             .map_err(internal_error)?;
+        state.session_prewarms.cancel(&id);
         state.parked_agents.evict_and_wait(&id).await;
         if let Ok(Some(world_companion_id)) = db
             .companion_session_for(&id, crate::world::WORLD_ROLE)
             .await
         {
+            state.session_prewarms.cancel(&world_companion_id);
             state
                 .parked_agents
                 .evict_and_wait(&world_companion_id)

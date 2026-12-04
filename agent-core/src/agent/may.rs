@@ -1460,9 +1460,18 @@ impl MayAgent {
                     .map_or_else(WorkEvents::new, |runtime| {
                         runtime.task_events(config.session_id.as_str())
                     });
-                let toolkit = ShellToolkit::of(&budgets)
+                let mut toolkit = ShellToolkit::of(&budgets)
                     .with_skill_registry(skill_registry)
                     .with_read_epochs(read_epochs.clone());
+                if let Some(world) = config.world_mode.as_ref()
+                    && let Some(world_service) = config.services.world()
+                {
+                    toolkit = toolkit.with_world_proxy(crate::world::WorldProxyBinding {
+                        service: world_service,
+                        session_id: config.session_id.as_str().to_string(),
+                        world: world.clone(),
+                    });
+                }
                 let cache_lifetime: aither_agent::context::CacheLifetime =
                     config.cache_lifetime.into();
                 let keep_alive = matches!(
@@ -1625,6 +1634,7 @@ impl MayAgent {
             &config.request_parameters,
             &skills_dir,
             network_restricted,
+            config.world_mode.is_some(),
         )
         .await?;
         let issue_backend = crate::issue::IssueStore::info(&issue_store);
@@ -1884,19 +1894,7 @@ impl MayAgent {
         if let Some(compaction) = config.compaction_llm.clone() {
             builder = builder.compaction_model(compaction.llm, compaction.parameters);
         }
-        let builder = if let Some(world) = config.world_mode.as_ref()
-            && let Some(world_service) = config.services.world()
-        {
-            crate::world::register_world_proxy_tools(
-                builder,
-                world_service,
-                config.session_id.as_str().to_string(),
-                world.clone(),
-                Some(valve),
-            )
-        } else {
-            toolkit.register(builder, &shell, Some(valve))
-        };
+        let builder = toolkit.register(builder, &shell, Some(valve));
         let native_tools = builder.tool_definitions();
         let mut agent = builder.build();
         runtime_system_context.reconcile(agent.context_mut());
@@ -2091,10 +2089,7 @@ impl MayAgent {
         let mut request_parameters =
             super::provider::session_request_parameters(providers, &selector, reasoning_effort);
         if world_mode.is_some() {
-            request_parameters.websearch = false;
-            request_parameters.native_tools.claude.web_search = false;
-            request_parameters.native_tools.claude.web_fetch = false;
-            request_parameters.native_tools.gemini.url_context = false;
+            crate::world::disable_hosted_web_tools(&mut request_parameters);
         }
 
         let (ask_models, compaction_llm) = futures_util::future::try_join(
@@ -2128,6 +2123,7 @@ impl MayAgent {
             let may_config = Arc::new(may_config.clone());
             let pushed_providers = pushed_providers.clone();
             let redactor = redactor.clone();
+            let disable_hosted_web = world_mode.is_some();
             let resolve = crate::subagent::SubagentModelResolver::new(
                 move |selector: &crate::ModelSelector| {
                     let may_config = may_config.clone();
@@ -2157,15 +2153,16 @@ impl MayAgent {
                                 selector.model_id(),
                             ),
                         );
-                        Ok(crate::agent::ModelSlot::new(
-                            llm,
-                            super::provider::request_parameters_for(
-                                &provider_id,
-                                Some(&provider.instance),
-                                selector.model_id(),
-                                None,
-                            ),
-                        ))
+                        let mut parameters = super::provider::request_parameters_for(
+                            &provider_id,
+                            Some(&provider.instance),
+                            selector.model_id(),
+                            None,
+                        );
+                        if disable_hosted_web {
+                            crate::world::disable_hosted_web_tools(&mut parameters);
+                        }
+                        Ok(crate::agent::ModelSlot::new(llm, parameters))
                     })
                 },
             );
@@ -2963,6 +2960,7 @@ impl MayAgent {
                 &params,
                 skills_dir,
                 self.network_restricted,
+                self.world_mode.is_some(),
             ),
         )
         .await;
@@ -3011,10 +3009,7 @@ impl MayAgent {
             input.reasoning_effort,
         );
         if self.world_mode.is_some() {
-            request_parameters.websearch = false;
-            request_parameters.native_tools.claude.web_search = false;
-            request_parameters.native_tools.claude.web_fetch = false;
-            request_parameters.native_tools.gemini.url_context = false;
+            crate::world::disable_hosted_web_tools(&mut request_parameters);
         }
 
         let candidate_key =

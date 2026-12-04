@@ -92,6 +92,7 @@ pub struct ShellToolkit {
     output: OutputPolicy,
     skill_registry: Option<Arc<SkillRegistry>>,
     read_epochs: FileReadEpochs,
+    world_proxy: Option<crate::world::WorldProxyBinding>,
 }
 
 impl ShellToolkit {
@@ -104,7 +105,23 @@ impl ShellToolkit {
             output: budgets.output(),
             skill_registry: None,
             read_epochs: FileReadEpochs::default(),
+            world_proxy: None,
         }
+    }
+
+    /// Attaches a World Creator Mode proxy binding so every agent built with
+    /// this toolkit (main agent, subagents, and forks) routes tool calls through
+    /// the session's World Agent and gets the client-side `websearch` tool.
+    #[must_use]
+    pub fn with_world_proxy(mut self, binding: crate::world::WorldProxyBinding) -> Self {
+        self.world_proxy = Some(binding);
+        self
+    }
+
+    /// Whether this toolkit routes tools through a World Agent.
+    #[must_use]
+    pub const fn is_world_mode(&self) -> bool {
+        self.world_proxy.is_some()
     }
 
     /// Attaches `registry` so agents built through this toolkit can restore
@@ -144,12 +161,25 @@ impl ShellToolkit {
         H: Hooks,
         S: HandoffSchema,
     {
-        let wording = AnyShellWording::new(MayShellWording);
-        let jobs = shell.jobs();
         let mut builder = builder
             .restore_roots(shell_restore_roots(shell))
             .spill_dir(shell.output_store().dir().to_path_buf())
-            .file_references(ShellFileReferences)
+            .file_references(ShellFileReferences);
+        if let Some(registry) = &self.skill_registry {
+            builder = builder.skill_registry(registry.clone());
+        }
+        if let Some(binding) = &self.world_proxy {
+            return crate::world::register_world_proxy_tools(
+                builder,
+                binding.service.clone(),
+                binding.session_id.clone(),
+                binding.world.clone(),
+                compact,
+            );
+        }
+        let wording = AnyShellWording::new(MayShellWording);
+        let jobs = shell.jobs();
+        let builder = builder
             .tool(shell.tool())
             .tool(MonitorTool::new(shell.clone(), self.monitor.clone()))
             .tool(JobReadTool::new(
@@ -159,9 +189,6 @@ impl ShellToolkit {
                 self.output.clone(),
             ))
             .tool(JobInputTool::new(self.tools.input.clone(), jobs, wording));
-        if let Some(registry) = &self.skill_registry {
-            builder = builder.skill_registry(registry.clone());
-        }
         match compact {
             Some(signal) => builder.tool(CompactTool::new(signal)),
             None => builder,

@@ -1076,6 +1076,7 @@ struct CatalogSubagent {
 #[derive(Template)]
 #[template(path = "prompt/capabilities.md", escape = "none")]
 struct CapabilitiesTemplate {
+    has_world_websearch: bool,
     has_hosted_web_search: bool,
     has_hosted_web_fetch: bool,
     has_browser_command: bool,
@@ -1097,6 +1098,7 @@ pub async fn build_capabilities(
     request_parameters: &Parameters,
     skills_dir: &Path,
     offline: bool,
+    has_world_websearch: bool,
 ) -> Result<String, MayAgentError> {
     let has_browser_command = commands.iter().any(|(name, _)| name == "browser");
 
@@ -1120,7 +1122,8 @@ pub async fn build_capabilities(
         })
         .collect::<Vec<_>>();
 
-    let can_web_research = !offline || request_parameters.hosted_web_search();
+    let can_web_research =
+        !offline || has_world_websearch || request_parameters.hosted_web_search();
     let mut subagents: Vec<CatalogSubagent> = crate::bundle::Bundle::subagent_definitions()
         .into_iter()
         .filter(|definition| can_web_research || definition.name != "research")
@@ -1136,6 +1139,7 @@ pub async fn build_capabilities(
     subagents.sort_by(|left, right| left.id.cmp(&right.id));
 
     CapabilitiesTemplate {
+        has_world_websearch,
         has_hosted_web_search: request_parameters.hosted_web_search(),
         has_hosted_web_fetch: request_parameters.hosted_web_fetch(),
         has_browser_command,

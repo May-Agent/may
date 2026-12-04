@@ -3,9 +3,10 @@ The commands in `<commands>` run as CLI commands inside `terminal`, never as too
 {% for command in core_commands %}<usage command="{{ command.name }}">
 {{ command.usage|trim }}
 </usage>
-{% endfor %}{% if has_hosted_web_search %}The `web_search` tool looks up current information.
+{% endfor %}{% if has_world_websearch %}The `websearch` tool looks up current information.
+{% else if has_hosted_web_search %}The `web_search` tool looks up current information.
 {% endif %}{% if has_hosted_web_fetch %}The `web_fetch` tool reads a known URL.
-{% endif %}{% if has_browser_command && (has_hosted_web_search || has_hosted_web_fetch) %}The `browser` command interacts with pages and reaches what search and fetch cannot.
+{% endif %}{% if has_browser_command && (has_world_websearch || has_hosted_web_search || has_hosted_web_fetch) %}The `browser` command interacts with pages and reaches what search and fetch cannot.
 {% endif %}When the user names a command, skill or subagent, use that one and answer from its result.
 {% if !skills.is_empty() %}<skills>
 A skill is a folder of instructions for one kind of task. When a request matches a skill, read its SKILL.md in full, and finish that read before running anything that depends on it; then follow it, including the subagents it prescribes.
