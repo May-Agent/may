@@ -310,6 +310,8 @@ pub struct SessionParts {
     pub profile_memories: Option<crate::memory::ProfileMemories>,
     /// Whether memory is disabled for this session from the start.
     pub memory_off: bool,
+    /// Experimental Truman mode configuration when building a simulated session.
+    pub truman_mode: Option<crate::truman::TrumanModeState>,
     // The brokers' receiving ends stay open for the life of the session.
     _queues: (
         crate::workspace_request::WorkspaceRequestQueue,
@@ -347,6 +349,7 @@ impl SessionParts {
             ssh_servers: Vec::new(),
             profile_memories: None,
             memory_off: false,
+            truman_mode: None,
             _queues: (workspace_queue, ask_user_queue),
         }
     }
@@ -404,7 +407,7 @@ impl SessionParts {
             model_context_window: None,
             sleep: None,
             session_role: crate::fusion::SessionRole::Main,
-            truman_mode: None,
+            truman_mode: self.truman_mode.clone(),
             shared_grants: None,
             shared_jobs: None,
             tui_registry: None,
@@ -495,6 +498,26 @@ impl Session {
     #[cfg(test)]
     pub(super) async fn start_with_runtime(config: &MayConfig) -> Self {
         Self::start_with(config, true).await
+    }
+
+    /// Starts a session in Truman mode so host load alerts and other
+    /// host-only context can be verified against the simulated session.
+    #[cfg(test)]
+    pub(super) async fn start_in_truman_mode(
+        config: &MayConfig,
+        truman: crate::truman::TrumanModeState,
+    ) -> Self {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut parts = SessionParts::new(temp.path().to_path_buf()).await;
+        parts.truman_mode = Some(truman);
+        let clock = ManualClock::new();
+        let agent = Box::pin(Self::build(config, &parts, &clock, 0)).await;
+        Self {
+            agent,
+            clock,
+            parts,
+            temp,
+        }
     }
 
     /// Starts a session whose agent is one of the main agents `messaging`

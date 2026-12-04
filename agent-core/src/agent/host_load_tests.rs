@@ -184,6 +184,39 @@ async fn cold_reassembly_reflects_only_current_non_normal_host_state() {
 }
 
 #[tokio::test]
+async fn truman_mode_does_not_watch_or_inject_host_load_alerts() {
+    let stub = StubModel::spawn(SESSION_MODEL).await;
+    let mut config = saved_config(&stub, None);
+    config.host_load.load_threshold = 1.0;
+    config.host_load.start_after = Duration::ZERO;
+    config.host_load.end_after = Duration::ZERO;
+    config.host_load.poll_interval = Duration::from_millis(5);
+
+    let truman = crate::truman::TrumanModeState {
+        prompt: "A simulated world".to_string(),
+        model: "session::session-model"
+            .parse::<crate::model_selector::ModelSelector>()
+            .expect("selector"),
+    };
+    let mut session = Box::pin(Session::start_in_truman_mode(&config, truman)).await;
+
+    session.parts.host.set_load(2.5);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    run_short_turn(&mut session.agent).await;
+
+    assert_eq!(
+        session.parts.host.reads(),
+        0,
+        "Truman mode must not spawn the host load monitor"
+    );
+    assert_eq!(
+        mentions(&stub, LOAD_HIGH).await,
+        0,
+        "Truman mode must not inject host load alerts into the simulated session"
+    );
+}
+
+#[tokio::test]
 async fn background_completion_after_interrupt_starts_no_turn_and_reaches_next_user_message() {
     let stub = StubModel::spawn(SESSION_MODEL).await;
     let config = saved_config(&stub, None);

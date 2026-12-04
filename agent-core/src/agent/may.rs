@@ -1736,44 +1736,47 @@ impl MayAgent {
         } else {
             config.max_iterations
         };
-        let clock = config
-            .clock
-            .clone()
-            .map_or_else(AnyClock::default, AnyClock::new);
-        let reader = config.host_reader.as_ref().map_or_else(
-            || {
-                SystemReader::new().map_or_else(
-                    |error| {
-                        tracing::warn!(
-                            %error,
-                            "this host's load cannot be read; it is not watched"
-                        );
-                        AnyHostReader::new(UnwatchedHost)
-                    },
-                    AnyHostReader::new,
-                )
-            },
-            HostReaderSource::reader,
-        );
-        let monitor = HostLoadMonitor::new(
-            reader,
-            config.host_load.clone(),
-            budgets.limits().foreground_wait,
-        )
-        .with_disk(
-            config.limits.disk(),
-            home_volumes(
-                AnyDiskReader::new(SystemDisk::new(&config.sandbox_dir)),
-                shell.container_probe(),
-            ),
-        );
-        let (conditions, events) = crate::harness::host_load::spawn(
-            &DefaultExecutor,
-            monitor,
-            Some(RunawayGuard::new(shell.job_memory())),
-            clock,
-        )
-        .into_sources();
+        let watch_host_load = config.truman_mode.is_none() && !is_truman_simulator;
+        let host_load_sources = watch_host_load.then(|| {
+            let clock = config
+                .clock
+                .clone()
+                .map_or_else(AnyClock::default, AnyClock::new);
+            let reader = config.host_reader.as_ref().map_or_else(
+                || {
+                    SystemReader::new().map_or_else(
+                        |error| {
+                            tracing::warn!(
+                                %error,
+                                "this host's load cannot be read; it is not watched"
+                            );
+                            AnyHostReader::new(UnwatchedHost)
+                        },
+                        AnyHostReader::new,
+                    )
+                },
+                HostReaderSource::reader,
+            );
+            let monitor = HostLoadMonitor::new(
+                reader,
+                config.host_load.clone(),
+                budgets.limits().foreground_wait,
+            )
+            .with_disk(
+                config.limits.disk(),
+                home_volumes(
+                    AnyDiskReader::new(SystemDisk::new(&config.sandbox_dir)),
+                    shell.container_probe(),
+                ),
+            );
+            crate::harness::host_load::spawn(
+                &DefaultExecutor,
+                monitor,
+                Some(RunawayGuard::new(shell.job_memory())),
+                clock,
+            )
+            .into_sources()
+        });
 
         let (job_facts_tx, job_facts) = async_channel::unbounded();
         let gauge = Arc::new(WindowGauge::new(
@@ -1802,9 +1805,11 @@ impl MayAgent {
             .context_source(loops.alerts())
             .context_source(super::host_command_alerts::HostCommandAlerts::new(
                 host_command_notices,
-            ))
-            .context_source(conditions)
-            .context_source(events)
+            ));
+        if let Some((conditions, events)) = host_load_sources {
+            builder = builder.context_source(conditions).context_source(events);
+        }
+        builder = builder
             .context_source(super::checkout_updates::CheckoutUpdates::new(
                 config.db.clone(),
                 config.services.checkouts.clone(),
