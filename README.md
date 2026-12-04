@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo.svg" />
+    <img src="assets/logo.svg" alt="May" width="160" height="160" />
+  </picture>
+</p>
+
 # May
 
 **A daemon-backed, terminal-first AI coding agent harness built in Rust.**
