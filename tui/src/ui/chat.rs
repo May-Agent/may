@@ -4637,13 +4637,13 @@ fn render_queue_lines(lines: &mut Vec<Line<'_>>, ctx: &QueueContext<'_>, width: 
     if let Some(steer) = ctx.steer {
         lines.push(Line::from(vec![
             Span::styled(
-                "⚡ Steer",
+                "── Steer",
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " · will send on next tool call (Esc to edit)",
+                " · will send on next tool call (Esc to edit) ──",
                 Style::default().fg(Color::DarkGray),
             ),
         ]));
@@ -4691,7 +4691,7 @@ fn render_queue_lines(lines: &mut Vec<Line<'_>>, ctx: &QueueContext<'_>, width: 
         };
 
         lines.push(Line::from(vec![
-            Span::styled("  ⏳ ", Style::default().fg(Color::DarkGray)),
+            Span::styled("  ↳ ", Style::default().fg(Color::DarkGray)),
             Span::styled(truncated, Style::default().fg(Color::DarkGray)),
         ]));
     }
@@ -10569,6 +10569,35 @@ mod tests {
         assert!(
             !joined.contains("Queued ("),
             "steer-only banner must not show empty Queued header:\n{joined}"
+        );
+        assert!(
+            !joined.contains('⚡') && !joined.contains('⏳'),
+            "steer banner must not contain emoji:\n{joined}"
+        );
+
+        let queued = vec!["[queue] follow-up after turn".to_string()];
+        let queued_ctx = super::QueueContext {
+            steer: Some("中文 日本語 한국어 switch to unit tests"),
+            messages: &queued,
+        };
+        let queued_rows = super::build_plain_wrapped_lines_unified(
+            &chat,
+            80,
+            Some(&queued_ctx),
+            Some(&input_ctx),
+            None,
+            None,
+            false,
+        );
+        let queued_joined = queued_rows.join("\n");
+        assert!(
+            queued_joined.contains("── Queued (1) message ──")
+                && queued_joined.contains("↳ [queue] follow-up after turn"),
+            "queued block missing expected text:\n{queued_joined}"
+        );
+        assert!(
+            !queued_joined.contains('⚡') && !queued_joined.contains('⏳'),
+            "queued/steer UI must not contain emoji:\n{queued_joined}"
         );
     }
 }

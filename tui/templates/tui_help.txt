@@ -6,7 +6,8 @@ COMMANDS
       {{ command.description }}
 {% endfor %}
 SHORTCUTS
-  Enter         Send message
+  Enter         Send message (steers while the agent is working)
+  Alt+Enter     Queue message to run after the current turn
   ! command     Run a bash command in may's environment
   Ctrl+v        Paste image
   Ctrl+b        Show/hide the sidebar (tasks, issues,
@@ -20,7 +21,7 @@ SHORTCUTS
                 show a task row's detail
   g             Top
   G             Bottom
-  Esc           Clear input
+  Esc           Withdraw pending steer into input / Clear input
 
 Type a message and press Enter to chat.
 Type @ to attach files.
