@@ -711,6 +711,7 @@ pub fn reduce_event(app: &mut App, event: AppEvent) -> AppResult<Option<SendActi
             ))
             .expect("the bash outcome template renders");
             let msg = super::queue::PendingMessage {
+                id: None,
                 content,
                 hidden_context_xml: None,
                 attachments: Vec::new(),

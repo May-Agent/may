@@ -133,6 +133,7 @@ export interface SessionInteractionState {
 }
 
 export interface PendingUserMessage {
+  id?: number | null;
   content: string;
   attachments?: ApiAttachment[];
   hiddenContextXml?: unknown;

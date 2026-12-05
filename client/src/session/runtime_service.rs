@@ -467,15 +467,19 @@ impl SessionRuntimeService {
     pub async fn enqueue(
         &self,
         session_id: &str,
-        message: PendingUserMessage,
+        mut message: PendingUserMessage,
         mode: PendingUserMessageMode,
     ) -> Result<SessionRuntimeSummary, may_db::ChatDbError> {
+        message.delivery_mode = mode;
         let summary = if mode == PendingUserMessageMode::Queue {
             self.db.push_queued_message(session_id, message).await?
         } else {
-            self.db
+            let summary = self
+                .db
                 .set_pending_immediate_message(session_id, message)
-                .await?
+                .await?;
+            self.runs.set_steer_pending(session_id, true);
+            summary
         };
         self.publish_runtime_change(session_id);
         Ok(summary)
@@ -579,6 +583,8 @@ impl SessionRuntimeService {
         session_id: &str,
     ) -> Result<SessionRuntimeSummary, may_db::ChatDbError> {
         let summary = self.db.clear_pending_immediate_message(session_id).await?;
+        self.runs
+            .set_steer_pending(session_id, summary.has_pending_immediate());
         self.publish_runtime_change(session_id);
         Ok(summary)
     }
@@ -592,6 +598,8 @@ impl SessionRuntimeService {
         session_id: &str,
     ) -> Result<SessionRuntimeSummary, may_db::ChatDbError> {
         let summary = self.db.clear_pending_messages(session_id).await?;
+        self.runs
+            .set_steer_pending(session_id, summary.has_pending_immediate());
         self.publish_runtime_change(session_id);
         Ok(summary)
     }
@@ -609,6 +617,8 @@ impl SessionRuntimeService {
             .db
             .remove_pending_message_by_id(session_id, entry_id)
             .await?;
+        self.runs
+            .set_steer_pending(session_id, summary.has_pending_immediate());
         self.publish_runtime_change(session_id);
         Ok(summary)
     }

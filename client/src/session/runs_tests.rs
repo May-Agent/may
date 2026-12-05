@@ -563,3 +563,56 @@ async fn a_failed_finish_reports_the_settle_and_is_retried() {
         .await
         .expect("finish");
 }
+
+#[tokio::test]
+async fn steer_enqueue_and_withdraw_toggle_live_run_steer_signal() {
+    let fixture = Fixture::new(&["session"]).await;
+    let service = &fixture.service;
+    let guard = service
+        .runs()
+        .acquire("session")
+        .await
+        .expect("acquire live run");
+    assert!(!guard.steer().is_pending());
+
+    // Queue-mode messages must not set steer_pending.
+    service
+        .enqueue(
+            "session",
+            pending_message("wait until done"),
+            PendingUserMessageMode::Queue,
+        )
+        .await
+        .expect("enqueue queue");
+    assert!(!guard.steer().is_pending());
+
+    // Steer-mode messages set steer_pending and wake listeners immediately.
+    let summary = service
+        .enqueue(
+            "session",
+            pending_message("steer now"),
+            PendingUserMessageMode::Steer,
+        )
+        .await
+        .expect("enqueue steer");
+    assert!(guard.steer().is_pending());
+    assert!(guard.steer().changed().await);
+
+    // Withdrawing the pending steer clears steer_pending back to false.
+    let entry_id = summary
+        .pending_immediate
+        .as_ref()
+        .and_then(|msg| msg.id)
+        .expect("steer entry id");
+    service
+        .remove_pending_entry("session", entry_id)
+        .await
+        .expect("remove steer entry");
+    assert!(!guard.steer().is_pending());
+    assert!(guard.steer().changed().await);
+
+    guard
+        .finish_idle(RunOutcome::Completed)
+        .await
+        .expect("finish");
+}

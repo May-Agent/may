@@ -51,7 +51,7 @@ pub use persisted_message::{PersistedMessage, PersistedMessageError};
 pub use plan::SessionPlanState;
 pub use runs::{
     AcquireError, CancelReason, FinishError, RunOutcome, RunReleased, SessionBusy, SessionRunGuard,
-    SessionRuns, SettleRetry,
+    SessionRuns, SettleRetry, SteerSignal,
 };
 pub use runtime::{
     AttachmentKind, BrowserInteractionState, PendingMessageState, PendingUserMessage,

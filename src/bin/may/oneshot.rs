@@ -155,6 +155,7 @@ async fn next_resumed_turn(
         match announced {
             Some(Some(turn)) => {
                 let message = PendingMessage {
+                    id: None,
                     content: turn.content.clone().unwrap_or_default(),
                     hidden_context_xml: None,
                     attachments: Vec::new(),
@@ -321,6 +322,7 @@ pub async fn run_oneshot(args: OneShotArgs) -> anyhow::Result<()> {
             &mut app,
             worker,
             PendingMessage {
+                id: None,
                 content: prompt.content,
                 hidden_context_xml: prompt.hidden_context_xml,
                 attachments: Vec::new(),

@@ -1,5 +1,15 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, AlertTriangle, ArrowDown, Info, Loader2, Moon, RotateCw, X } from 'lucide-react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowDown,
+  Info,
+  Loader2,
+  Moon,
+  RotateCw,
+  X,
+  Zap,
+} from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { isDraftSessionId, useSessionsStore } from '@/lib/stores/sessions';
@@ -23,7 +33,7 @@ import { ExecutionModeToggle } from './ExecutionModeToggle';
 import { Button } from '@/components/ui/button';
 import { useTranslation } from '@/lib/i18n';
 import type { ApiAttachment, ApiMessage } from '@/lib/types';
-import { enqueueMessage } from '@/lib/api/chat';
+import { enqueueMessage, removeQueueEntry } from '@/lib/api/chat';
 import { bashTranscript, runBash } from '@/lib/api/bash';
 import { isConfigUsable } from '@/lib/api/config';
 import { setTrumanModel } from '@/lib/api/profiles';
@@ -66,6 +76,13 @@ export function ChatView({ sessionId }: { sessionId: string }) {
   } | null>(null);
   const [trumanPickerSaving, setTrumanPickerSaving] = useState(false);
   const asleep = useRuntimeStore((s) => s.sleep?.asleep ?? false);
+  const liveRuntime = useRuntimeStore((s) => s.runtimes[sessionId]);
+  const setSessionRuntime = useRuntimeStore((s) => s.setSessionRuntime);
+  const [withdrawnSteer, setWithdrawnSteer] = useState<{
+    content: string;
+    attachments: ApiAttachment[];
+  } | null>(null);
+  const withdrawingSteerRef = useRef(false);
   const navigate = useNavigate();
   const { t } = useTranslation();
 
@@ -121,6 +138,48 @@ export function ChatView({ sessionId }: { sessionId: string }) {
     stickyBottomRef.current = true;
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   }, []);
+
+  const effectiveRuntime = liveRuntime ?? active?.runtime;
+  const rawPendingSteer = effectiveRuntime?.pendingImmediate ?? null;
+  const pendingSteer =
+    rawPendingSteer &&
+    !rawPendingSteer.hiddenContextXml &&
+    (rawPendingSteer.content.trim().length > 0 || (rawPendingSteer.attachments?.length ?? 0) > 0)
+      ? rawPendingSteer
+      : null;
+
+  const handleWithdrawSteer = useCallback(async () => {
+    if (!pendingSteer || pendingSteer.id == null || withdrawingSteerRef.current) return;
+    withdrawingSteerRef.current = true;
+    try {
+      const updated = await removeQueueEntry(sessionId, pendingSteer.id);
+      if (updated) {
+        setSessionRuntime(sessionId, updated);
+        setWithdrawnSteer({
+          content: pendingSteer.content,
+          attachments: pendingSteer.attachments ?? [],
+        });
+      } else {
+        toast.info(t('composer.steerAlreadySent'));
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      withdrawingSteerRef.current = false;
+    }
+  }, [pendingSteer, sessionId, setSessionRuntime, t]);
+
+  useEffect(() => {
+    if (!pendingSteer) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      e.preventDefault();
+      void handleWithdrawSteer();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingSteer, handleWithdrawSteer]);
 
   if (!active || active.id !== sessionId) {
     return (
@@ -256,6 +315,20 @@ export function ChatView({ sessionId }: { sessionId: string }) {
       }
       return;
     }
+    // Sending a new message is an explicit user intent to follow the tail.
+    stickyBottomRef.current = true;
+
+    if (streaming) {
+      const updated = await enqueueMessage({
+        sessionId: sid,
+        content,
+        attachments,
+        deliveryMode,
+      });
+      if (updated) setSessionRuntime(sid, updated);
+      return;
+    }
+
     const userMessage = {
       id: `local-${Date.now()}`,
       role: 'user' as const,
@@ -264,18 +337,6 @@ export function ChatView({ sessionId }: { sessionId: string }) {
       attachments,
     };
     appendMessage(sid, userMessage);
-    // Sending a new message is an explicit user intent to follow the tail.
-    stickyBottomRef.current = true;
-
-    if (streaming) {
-      await enqueueMessage({
-        sessionId: sid,
-        content,
-        attachments,
-        deliveryMode,
-      });
-      return;
-    }
 
     await send({ sessionId: sid, content, attachments });
   };
@@ -467,13 +528,46 @@ export function ChatView({ sessionId }: { sessionId: string }) {
             </div>
           )}
           {config && <NewYearBanner timeZone={config.timezone} now={now} />}
+          {pendingSteer && (
+            <div
+              role="status"
+              className="flex items-start justify-between gap-2 rounded-lg border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-xs"
+            >
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex items-center gap-1.5 font-medium text-sky-600 dark:text-sky-400">
+                  <Zap className="size-3.5 shrink-0" aria-hidden />
+                  <span>{t('composer.steerPendingLabel')}</span>
+                  <span className="font-normal text-muted-foreground">
+                    · {t('composer.steerPendingHint')}
+                  </span>
+                </div>
+                <div className="truncate text-foreground/90">{pendingSteer.content}</div>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 shrink-0 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                onClick={() => void handleWithdrawSteer()}
+              >
+                {t('composer.escToEdit')}
+              </Button>
+            </div>
+          )}
           <Composer
             disabled={!configUsable}
             streaming={streaming}
             onSend={handleSend}
             onCancel={() => void cancel(sessionId)}
-            restored={sessionTurn?.restored ?? null}
-            onRestored={() => consumeRestored(sessionId)}
+            restored={withdrawnSteer ?? sessionTurn?.restored ?? null}
+            onRestored={() => {
+              if (withdrawnSteer) {
+                setWithdrawnSteer(null);
+              } else {
+                consumeRestored(sessionId);
+              }
+            }}
+            onWithdrawSteer={pendingSteer ? () => void handleWithdrawSteer() : undefined}
             sessionId={active.id}
             currentModel={active.model}
             currentReasoningEffort={active.reasoningEffort}

@@ -74,6 +74,7 @@ interface RuntimeState {
   disconnect: () => void;
   reconnectForProfile: (profileId: string | null) => Promise<void>;
   seedProfileSessions: (profileId: string | null, payload: ProfileSessions) => void;
+  setSessionRuntime: (sessionId: string, runtime: SessionRuntimeSummary) => void;
 }
 
 const SUBSCRIBED_TOPICS = [
@@ -387,6 +388,16 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => {
     if (payload.profile.id !== profileId) return;
     if (get().profileSessions) return;
     set({ profileSessions: payload });
+  },
+
+  setSessionRuntime(sessionId, runtime) {
+    set((prev) => {
+      const next = { ...prev.runtimes, [sessionId]: runtime };
+      return {
+        runtimes: next,
+        profileSessions: updateProfileSessionRuntimes(prev.profileSessions, next),
+      };
+    });
   },
   };
 });

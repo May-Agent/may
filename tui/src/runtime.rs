@@ -1134,15 +1134,89 @@ impl RuntimeDeps {
                 "hiddenContextXml": message.hidden_context_xml.as_ref().map(ToString::to_string),
                 "mode": match message.delivery_mode.as_str() { "queue" => "queue", _ => "steer" },
             });
-            if let Err(error) = client
-                .post::<_, serde_json::Value>(&format!("/api/sessions/{session_id}/turns"), &body)
+            match client
+                .post::<_, may_client::client::SessionRuntimeSnapshot>(
+                    &format!("/api/sessions/{session_id}/turns"),
+                    &body,
+                )
                 .await
             {
-                app.sync_queue_from_runtime();
-                return Err(error.into());
+                Ok(runtime) => {
+                    app.session_runtime = runtime;
+                    app.sync_queue_from_runtime();
+                }
+                Err(error) => {
+                    app.sync_queue_from_runtime();
+                    return Err(error.into());
+                }
             }
         }
         Ok(())
+    }
+
+    /// Withdraws an unconsumed pending `steer` message from the daemon queue
+    /// and restores it to the TUI input box. Returns `Ok(false)` when the
+    /// message was already claimed by the model.
+    ///
+    /// # Errors
+    /// Returns [`TuiRuntimeError`] on daemon communication failure.
+    pub async fn withdraw_pending_steer(
+        &self,
+        app: &mut App,
+        steer: PendingMessage,
+    ) -> Result<bool, TuiRuntimeError> {
+        let Some(client) = &self.daemon else {
+            let _ = app.queue.take_pending_steer();
+            app.restore_withdrawn_steer(steer);
+            return Ok(true);
+        };
+        let session_id = app
+            .session_manager
+            .current()
+            .map(|session| session.id.clone())
+            .ok_or(TuiRuntimeError::NoActiveSession)?;
+        let entry_id = if let Some(id) = steer.id {
+            Some(id)
+        } else {
+            let queue: may_client::daemon::types::SessionQueueResponse = client
+                .get(&format!("/api/sessions/{session_id}/queue"))
+                .await?;
+            queue
+                .entries
+                .into_iter()
+                .find(|entry| {
+                    entry.delivery_mode
+                        == may_protocol::session_runtime::PendingUserMessageMode::Steer
+                        && entry.content == steer.content
+                })
+                .and_then(|entry| entry.id)
+        };
+        let Some(entry_id) = entry_id else {
+            app.sync_queue_from_runtime();
+            app.set_status("Steer message was already sent");
+            return Ok(false);
+        };
+        match client
+            .delete::<may_client::client::SessionRuntimeSnapshot>(&format!(
+                "/api/sessions/{session_id}/queue/{entry_id}"
+            ))
+            .await
+        {
+            Ok(runtime) => {
+                app.session_runtime = runtime;
+                app.sync_queue_from_runtime();
+                app.restore_withdrawn_steer(steer);
+                Ok(true)
+            }
+            Err(may_client::client::DaemonClientError::Status { status, .. })
+                if status.as_u16() == 404 =>
+            {
+                app.sync_queue_from_runtime();
+                app.set_status("Steer message was already sent");
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     ///
