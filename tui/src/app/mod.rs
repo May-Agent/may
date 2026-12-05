@@ -3589,7 +3589,8 @@ impl App {
             self.new_year.stop();
             return Ok(None);
         }
-        // Alt+Up/Down scroll the sidebar, Alt+E opens every section and detail.
+        // Alt+Up/Down scroll the sidebar, Alt+E opens every section and detail,
+        // Alt+Enter submits a queued message to run after the current turn.
         if modifiers.contains(KeyModifiers::ALT) && matches!(self.mode, AppMode::Chat) {
             match code {
                 KeyCode::Up => {
@@ -3603,6 +3604,13 @@ impl App {
                 KeyCode::Char('e') => {
                     self.sidebar.toggle_expand_all();
                     return Ok(None);
+                }
+                KeyCode::Enter => {
+                    if self.quit_pending {
+                        self.quit_pending = false;
+                        self.status = None;
+                    }
+                    return Ok(self.submit_chat_input(PendingUserMessageMode::Queue));
                 }
                 _ => {}
             }
@@ -4167,6 +4175,33 @@ impl App {
         }
     }
 
+    /// Submit the current chat input using `delivery_mode` (`Steer` for plain
+    /// `Enter`, `Queue` for `Alt+Enter`).
+    fn submit_chat_input(&mut self, delivery_mode: PendingUserMessageMode) -> Option<SendAction> {
+        if self.completion.is_active() {
+            self.completion.cancel();
+        }
+        if self.has_pending_attachments() {
+            self.set_status("Waiting for attachments to finish...");
+            return None;
+        }
+        // `!` prefix: bash mode — run the command locally and send
+        // its masked transcript to the agent.
+        if self.input.starts_with('!') {
+            return self.submit_bash();
+        }
+        // `/secret KEY VALUE` stores to the keychain; it must never
+        // enter input history or the persisted transcript.
+        if self.input.trim() == "/secret" || self.input.trim_start().starts_with("/secret ") {
+            return self.submit_secret();
+        }
+        // Send as message (slash commands only work from menu selection)
+        if !self.input.is_empty() || !self.attachments.is_empty() {
+            return self.prepare_message(delivery_mode);
+        }
+        None
+    }
+
     /// Handle key in chat mode (unified input + navigation).
     fn handle_chat_key(&mut self, code: KeyCode) -> Option<SendAction> {
         match code {
@@ -4194,28 +4229,7 @@ impl App {
                     }
                     return None;
                 }
-                if self.completion.is_active() {
-                    self.completion.cancel();
-                }
-                if self.has_pending_attachments() {
-                    self.set_status("Waiting for attachments to finish...");
-                    return None;
-                }
-                // `!` prefix: bash mode — run the command locally and send
-                // its masked transcript to the agent.
-                if self.input.starts_with('!') {
-                    return self.submit_bash();
-                }
-                // `/secret KEY VALUE` stores to the keychain; it must never
-                // enter input history or the persisted transcript.
-                if self.input.trim() == "/secret" || self.input.trim_start().starts_with("/secret ")
-                {
-                    return self.submit_secret();
-                }
-                // Send as message (slash commands only work from menu selection)
-                if !self.input.is_empty() || !self.attachments.is_empty() {
-                    return self.prepare_message(PendingUserMessageMode::Steer);
-                }
+                return self.submit_chat_input(PendingUserMessageMode::Steer);
             }
             KeyCode::Backspace => {
                 self.history.reset_navigation();
@@ -4326,13 +4340,6 @@ impl App {
                     self.input = suggestion;
                     self.prompt_suggestion = None;
                     return None;
-                }
-                if self.processing && (!self.input.is_empty() || !self.attachments.is_empty()) {
-                    if self.has_pending_attachments() {
-                        self.set_status("Waiting for attachments to finish...");
-                        return None;
-                    }
-                    return self.prepare_message(PendingUserMessageMode::Queue);
                 }
             }
             KeyCode::Char(c) => {
@@ -10075,5 +10082,51 @@ mod tests {
         });
         assert!(app.queue.pending_steer().is_none());
         assert!(press(&mut app, KeyCode::Esc).is_none());
+    }
+
+    #[tokio::test]
+    async fn alt_enter_queues_message_while_processing_and_tab_does_not() {
+        use super::PendingUserMessageMode;
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _id) = app_with_session(dir.path()).await;
+        app.processing = true;
+        app.input = "run after current turn".to_string();
+        app.cursor = app.input.len();
+
+        // Tab no longer queues messages when no completion/suggestion is active.
+        assert!(press(&mut app, KeyCode::Tab).is_none());
+        assert_eq!(app.input, "run after current turn");
+
+        // Alt+Enter queues the draft with Queue delivery mode.
+        let action = app
+            .handle_key(KeyCode::Enter, KeyModifiers::ALT)
+            .expect("alt+enter");
+        let Some(SendAction::EnqueuePending(queued)) = action else {
+            panic!("expected EnqueuePending on Alt+Enter while processing, got {action:?}");
+        };
+        assert_eq!(queued.content, "run after current turn");
+        assert_eq!(queued.delivery_mode, PendingUserMessageMode::Queue);
+        assert_eq!(app.input, "");
+
+        // Plain Enter still submits as Steer while processing.
+        app.input = "steer right now".to_string();
+        app.cursor = app.input.len();
+        let steer_action = press(&mut app, KeyCode::Enter);
+        let Some(SendAction::EnqueuePending(steered)) = steer_action else {
+            panic!("expected EnqueuePending on Enter while processing, got {steer_action:?}");
+        };
+        assert_eq!(steered.delivery_mode, PendingUserMessageMode::Steer);
+
+        // When idle, Alt+Enter sends immediately instead of dropping the draft.
+        app.processing = false;
+        app.input = "send when idle".to_string();
+        app.cursor = app.input.len();
+        let idle_action = app
+            .handle_key(KeyCode::Enter, KeyModifiers::ALT)
+            .expect("alt+enter idle");
+        let Some(SendAction::Send(sent)) = idle_action else {
+            panic!("expected Send on Alt+Enter while idle, got {idle_action:?}");
+        };
+        assert_eq!(sent.content, "send when idle");
     }
 }
