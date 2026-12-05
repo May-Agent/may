@@ -968,13 +968,15 @@ where
         builder.main_exclusive(|main| {
             let explore_service = subagent_service.clone();
             main.configure_bound_usage_tool("subagent", move |binding| {
-                SubagentCommand::new(subagent_service.clone(), binding.shell.cloned()).with_cards()
+                SubagentCommand::new(subagent_service.clone(), binding.shell.cloned())
+                    .with_launch(binding.launch.launch)
+                    .with_cards()
             });
             main.configure_bound_usage_tool("explore", move |binding| {
-                ExploreTool::new(SubagentCommand::new(
-                    explore_service.clone(),
-                    binding.shell.cloned(),
-                ))
+                ExploreTool::new(
+                    SubagentCommand::new(explore_service.clone(), binding.shell.cloned())
+                        .with_launch(binding.launch.launch),
+                )
             });
             if let Some(fusion) = config.services.fusion() {
                 let sidekick = crate::fusion::SidekickTool::new(fusion, config.session_id.clone());

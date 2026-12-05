@@ -1247,20 +1247,21 @@ fn cross_repo_guidance_routes_git_repositories_to_repo_clone_path() {
 }
 
 #[test]
-fn background_promotion_guidance_waits_for_delegated_subagents() {
+fn delegated_subagents_foreground_and_background_guidance_matches_runtime() {
     let harness = super::build_harness();
     assert!(
         harness.contains("`subagent` or `explore`")
             && harness.contains("wait for it to finish")
             && harness.contains("duplicating the work"),
-        "harness prompt must instruct waiting for backgrounded subagents without duplicating their work:\n{harness}"
+        "harness prompt must instruct waiting for backgrounded commands without duplicating their work:\n{harness}"
     );
 
     let capabilities = render_capabilities(&[], &Parameters::default());
     assert!(
-        capabilities.contains("promotes to a background job")
-            && capabilities.contains("wait for it to finish")
-            && capabilities.contains("redoing its investigation or work"),
-        "capabilities prompt must instruct waiting for backgrounded subagent/explore calls:\n{capabilities}"
+        capabilities
+            .contains("With `background: false`, `subagent` and `explore` wait in the foreground")
+            && capabilities.contains("returning early if the subagent needs approval")
+            && capabilities.contains("pass `background: true` only"),
+        "capabilities prompt must describe foreground waiting and explicit background: true for subagent/explore:\n{capabilities}"
     );
 }

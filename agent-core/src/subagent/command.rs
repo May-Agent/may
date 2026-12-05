@@ -367,6 +367,7 @@ impl<LLM: LanguageModel + 'static> Drop for Checkout<'_, LLM> {
 pub struct SubagentCommand<LLM: LanguageModel + 'static> {
     service: Arc<SubagentService<LLM>>,
     shell: Option<SessionShell>,
+    launch: Option<aither_sandbox::LaunchId>,
     cards: bool,
 }
 
@@ -378,8 +379,18 @@ impl<LLM: LanguageModel + 'static> SubagentCommand<LLM> {
         Self {
             service,
             shell,
+            launch: None,
             cards: false,
         }
+    }
+
+    /// Binds the owning terminal launch so foreground runs hold the shell's
+    /// foreground window while executing instead of auto-promoting to a
+    /// background job.
+    #[must_use]
+    pub const fn with_launch(mut self, launch: Option<aither_sandbox::LaunchId>) -> Self {
+        self.launch = launch;
+        self
     }
 
     /// Reports every run as the card of the terminal call that started it.
@@ -1047,6 +1058,15 @@ impl<LLM: LanguageModel + Clone + 'static> SubagentCommand<LLM> {
         }
         let caller = cx.working_dir().map(Path::new);
         let prompt = self.resolve_prompt(&args)?;
+        // Hold the owning terminal launch's foreground window until this run
+        // finishes or returns early with an approval request, so `background:
+        // false` delegated runs wait synchronously under `timeout` instead of
+        // auto-promoting mid-flight.
+        let _foreground_hold = self
+            .shell
+            .as_ref()
+            .zip(self.launch)
+            .map(|(shell, launch)| shell.foreground_wait().hold(launch));
         let service = &self.service;
         let (ready, id) = self.acquire(call, &prompt, caller).await?;
         let lease = id.lease.clone();
