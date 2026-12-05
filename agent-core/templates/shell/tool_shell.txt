@@ -3,7 +3,7 @@ Execute a terminal command. Each call starts a fresh shell; only a successful `c
 ## Execution
 
 - `timeout` is required and at most {{ timeout_cap_minutes }} minutes; the job and its process tree are killed when it passes.
-- By default the call waits in the foreground for up to {{ foreground_secs }} seconds, then **promotes to a background job** under its `timeout` bound and returns its PID and output captured so far. Its completion is delivered automatically when it exits — carry on with other work or end your turn instead of polling with `{{ read }}` or attaching `monitor` just to wait for exit. Stop a background job with `kill <pid>`.
+- By default the call waits in the foreground for up to {{ foreground_secs }} seconds, then **promotes to a background job** under its `timeout` bound and returns its PID and output captured so far (delegated `subagent` and `explore` calls hold the foreground window until completion or an approval request when `background: false`). Its completion is delivered automatically when it exits — carry on with other work or end your turn instead of polling with `{{ read }}` or attaching `monitor` just to wait for exit. Stop a background job with `kill <pid>`.
 - Set `background: true` to detach immediately (for servers, watchers, or interactive programs). A foreground command reads end of file on stdin. Only a job started with `background: true` has a stdin: send it input with `{{ input }}`.
 
 ## Output Handling
