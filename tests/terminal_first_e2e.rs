@@ -116,6 +116,11 @@ enum MockChatScenario {
     /// so the test can verify delegated IPC stays in the foreground while
     /// ordinary commands still promote.
     ForegroundDelegationProbe,
+    /// Runs a long-running `explore` with `background: false` under a long
+    /// `foreground_wait`, then receives a mid-run `steer` message so the test
+    /// can verify `explore` detaches immediately without being killed and the
+    /// steer reaches the model on the next turn.
+    SteerDetachesForegroundProbe,
 }
 
 /// How the mock answers the compaction requests of [`MockChatScenario::CompactionProbe`].
@@ -500,6 +505,12 @@ impl MockScenarioState {
         if matches!(self.scenario, MockChatScenario::ForegroundDelegationProbe) {
             return self.next_foreground_delegation_probe_response(request);
         }
+        if matches!(
+            self.scenario,
+            MockChatScenario::SteerDetachesForegroundProbe
+        ) {
+            return self.next_steer_detaches_foreground_probe_response(request);
+        }
         if let MockChatScenario::CompactionProbe(probe) = self.scenario {
             return Ok(self.next_compaction_probe_response(probe, request));
         }
@@ -511,6 +522,7 @@ impl MockScenarioState {
             MockChatScenario::SubagentProbe(_)
             | MockChatScenario::ForkProbe
             | MockChatScenario::ForegroundDelegationProbe
+            | MockChatScenario::SteerDetachesForegroundProbe
             | MockChatScenario::CompactionProbe(_) => {
                 unreachable!("handled before the match")
             }
@@ -1042,6 +1054,82 @@ impl MockScenarioState {
                 _ => {
                     self.probe_done = true;
                     text("foreground delegation probe complete".to_string())
+                }
+            }
+        };
+        self.request_index += 1;
+        Ok(response)
+    }
+
+    fn next_steer_detaches_foreground_probe_response(
+        &mut self,
+        request: &Value,
+    ) -> Result<MockHttpResponse, String> {
+        if self.request_index >= SUBAGENT_PROBE_MAX_REQUESTS {
+            return Err(format!(
+                "steer detach probe still running after {} requests",
+                self.request_index
+            ));
+        }
+        let is_child = is_subagent_request(request);
+        if !is_child {
+            verify_native_tool_surface(request)?;
+        }
+        let latest = latest_tool_output(request);
+        let terminal_call = |id: &str, script: &str| {
+            MockHttpResponse::sse(vec![
+                delayed_sse_frame(
+                    tool_call_chunk(
+                        id,
+                        "terminal",
+                        &serde_json::json!({
+                            "background": false,
+                            "description": "Steer detach probe",
+                            "script": script,
+                            "mode": "default",
+                            "raw": true,
+                            "timeout": 120,
+                            "max_lines": 200
+                        }),
+                    ),
+                    Duration::from_millis(10),
+                ),
+                done_frame(Duration::from_millis(10)),
+            ])
+        };
+        let id = format!("call-steer-detach-{}", self.request_index);
+        let response = if is_child {
+            latest.map_or_else(
+                || terminal_call(&id, "echo CHILD_SURVIVED_STEER"),
+                |output| {
+                    MockHttpResponse::sse(text_stream_frames(
+                        vec![format!("child steer output: {output}")],
+                        Duration::from_secs(4),
+                    ))
+                },
+            )
+        } else {
+            let saw_steer = message_texts(request)
+                .iter()
+                .any(|text| text.contains("STEER-INTERRUPT-NOW"));
+            if saw_steer {
+                self.probe_done = true;
+                MockHttpResponse::sse(text_stream_frames(
+                    vec!["received steer promptly".to_string()],
+                    Duration::from_millis(10),
+                ))
+            } else {
+                self.probe_steps += 1;
+                if self.probe_steps == 1 {
+                    terminal_call(
+                        &id,
+                        &format!("explore \"{SUBAGENT_PROBE_MARKER}: slow read-only check\""),
+                    )
+                } else {
+                    MockHttpResponse::sse(text_stream_frames(
+                        vec!["waiting for steer".to_string()],
+                        Duration::from_millis(10),
+                    ))
                 }
             }
         };
@@ -6730,6 +6818,108 @@ async fn explore_stays_in_foreground_past_foreground_wait_while_plain_command_pr
     assert!(
         plain_output.contains("Started in background with PID "),
         "plain slow shell command must still promote past foreground_wait: {plain_output}"
+    );
+
+    server.stop().await;
+    environment.release(&harness, &session_id).await;
+}
+
+/// A `steer` message arriving while a foreground `explore` holds the
+/// foreground window detaches `explore` to a background job immediately
+/// (without waiting for the subagent or `foreground_wait`) so the steer
+/// reaches the model on the next turn boundary.
+#[tokio::test]
+async fn steer_detaches_held_explore_immediately_and_reaches_model() {
+    let mock = MockOpenAiServer::spawn(MockChatScenario::SteerDetachesForegroundProbe).await;
+    let harness = TestHarness::new_with_tier_models_on(&mock.base_url(), TIER_FLAGSHIP_MODEL).await;
+    let config_path = harness.may_dir.join("config.toml");
+    let mut config = MayConfig::load_from(&config_path)
+        .await
+        .expect("harness config should load");
+    config.shell.foreground_wait = Duration::from_secs(30);
+    config
+        .save_to(&config_path)
+        .await
+        .expect("updated foreground_wait config should save");
+
+    let server = RunningDaemon::spawn(harness.home_path(), &[]).await;
+    let mut client = zenwave::client();
+    let environment = ChatEnvironment::Local
+        .prepare(&harness, &mut client, &server)
+        .await;
+    let session_id = create_session_via_api(&mut client, &server, environment.profile_id()).await;
+
+    let response = send_turn(
+        &mut client,
+        &server.base_url,
+        &serde_json::json!({
+            "sessionId": session_id,
+            "content": PROBE_USER_TURN
+        }),
+    )
+    .await
+    .unwrap_or_else(http_response_or_panic);
+    let _ = expect_status(&server.log, response, StatusCode::OK).await;
+
+    // Wait until the `explore` child has made its second request (now sleeping
+    // 4s inside its delayed response while holding the parent's foreground wait).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let requests = mock.agent_requests().await;
+        let child_reqs = requests
+            .iter()
+            .filter(|req| is_subagent_request(req))
+            .count();
+        if child_reqs >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "explore child never reached delayed turn; logs:\n{}",
+            server.log.contents().await
+        );
+        async_io::Timer::after(Duration::from_millis(50)).await;
+    }
+
+    let steer_sent_at = Instant::now();
+    let steer_response = send_turn(
+        &mut client,
+        &server.base_url,
+        &serde_json::json!({
+            "sessionId": session_id,
+            "content": "STEER-INTERRUPT-NOW",
+            "mode": "steer"
+        }),
+    )
+    .await
+    .unwrap_or_else(http_response_or_panic);
+    let _ = expect_status(&server.log, steer_response, StatusCode::OK).await;
+
+    // The steer must reach the model promptly — well before the 4s child delay
+    // and 30s foreground_wait — with the held explore promoted to background.
+    mock.wait_probe_done("steer detach probe", &server.log)
+        .await;
+    let steer_elapsed = steer_sent_at.elapsed();
+    assert!(
+        steer_elapsed < Duration::from_secs(3),
+        "steer must detach foreground explore promptly instead of waiting 4s/30s (took {steer_elapsed:?})"
+    );
+
+    let requests = mock.agent_requests().await;
+    let steer_request = requests
+        .iter()
+        .find(|req| {
+            !is_subagent_request(req)
+                && message_texts(req)
+                    .iter()
+                    .any(|text| text.contains("STEER-INTERRUPT-NOW"))
+        })
+        .expect("main agent should receive STEER-INTERRUPT-NOW");
+    let explore_tool_result = latest_tool_output(steer_request)
+        .expect("steer request should follow the detached explore tool result");
+    assert!(
+        explore_tool_result.contains("Started in background with PID "),
+        "held explore should promote to background on steer: {explore_tool_result}"
     );
 
     server.stop().await;

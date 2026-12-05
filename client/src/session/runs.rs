@@ -9,6 +9,7 @@
 //! settles the session when the run ends.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_channel::{Receiver, Sender};
@@ -104,6 +105,30 @@ fn global_spawner() -> Spawner {
 struct LiveRun {
     fence: RunFence,
     cancel_tx: Sender<CancelReason>,
+    steer_pending: Arc<AtomicBool>,
+    steer_tx: Sender<()>,
+}
+
+/// Live notification of whether a session currently has a pending immediate
+/// (`steer`) message waiting for the active run's next turn boundary.
+#[derive(Debug)]
+pub struct SteerSignal {
+    pending: Arc<AtomicBool>,
+    changed_rx: Receiver<()>,
+}
+
+impl SteerSignal {
+    /// Whether an unconsumed `steer` message is currently pending.
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst)
+    }
+
+    /// Waits for the next steer-pending state update. Returns `false` once the
+    /// signal's sender has closed.
+    pub async fn changed(&self) -> bool {
+        self.changed_rx.recv().await.is_ok()
+    }
 }
 
 /// Acquires, cancels and inspects session runs.
@@ -198,6 +223,17 @@ impl SessionRuns {
         self.live.lock().expect("session runs map is poisoned")
     }
 
+    /// Updates whether `session_id` has an unconsumed immediate (`steer`)
+    /// message pending and wakes any active run listening on
+    /// [`SessionRunGuard::steer`].
+    pub fn set_steer_pending(&self, session_id: &str, pending: bool) {
+        let live = self.live_runs();
+        if let Some(run) = live.get(session_id) {
+            run.steer_pending.store(pending, Ordering::SeqCst);
+            let _ = run.steer_tx.try_send(());
+        }
+    }
+
     fn publish_runtime_change(&self, session_id: &str) {
         self.ui_event_bus
             .publish(UiEventTopics::SESSION_RUNTIMES | UiEventTopics::PROFILE_SESSIONS);
@@ -218,6 +254,8 @@ impl SessionRuns {
             run_id: may_protocol::id::new(),
         };
         let (cancel_tx, cancel_rx) = async_channel::bounded(1);
+        let steer_pending = Arc::new(AtomicBool::new(false));
+        let (steer_tx, steer_rx) = async_channel::bounded(1);
         {
             let mut live = self.live_runs();
             if live.contains_key(session_id) {
@@ -231,6 +269,8 @@ impl SessionRuns {
                 LiveRun {
                     fence: fence.clone(),
                     cancel_tx,
+                    steer_pending: Arc::clone(&steer_pending),
+                    steer_tx,
                 },
             );
         }
@@ -242,6 +282,10 @@ impl SessionRuns {
             runs: self.clone(),
             fence,
             cancel_rx,
+            steer: SteerSignal {
+                pending: steer_pending,
+                changed_rx: steer_rx,
+            },
             released_tx: Some(released_tx),
             released_rx,
             settled: false,
@@ -355,6 +399,7 @@ pub struct SessionRunGuard {
     runs: SessionRuns,
     fence: RunFence,
     cancel_rx: Receiver<CancelReason>,
+    steer: SteerSignal,
     /// Dropped, which closes the channel behind [`RunReleased`], once the
     /// session is released.
     released_tx: Option<Sender<()>>,
@@ -388,6 +433,13 @@ impl SessionRunGuard {
     #[must_use]
     pub const fn cancellation(&self) -> &Receiver<CancelReason> {
         &self.cancel_rx
+    }
+
+    /// Live signal tracking whether an immediate (`steer`) message is pending
+    /// for this session.
+    #[must_use]
+    pub const fn steer(&self) -> &SteerSignal {
+        &self.steer
     }
 
     /// Signal that fires once the run has released the session: at the end
@@ -437,7 +489,6 @@ impl SessionRunGuard {
             }
         };
         self.settled = true;
-        self.released_tx = None;
         if !held {
             tracing::warn!(
                 session_id = %self.fence.session_id,
@@ -453,6 +504,11 @@ impl SessionRunGuard {
     /// the run again to continue it. Returns the guard of the continuing
     /// run, `None` when nothing is dispatchable or a run that started
     /// meanwhile will dispatch it when it ends.
+    ///
+    /// Keeps `released_tx` alive until the follow-up continuation has either
+    /// claimed the next run or concluded that nothing is dispatchable, so an
+    /// idle worker waiting on [`Self::released`] cannot race ahead of a
+    /// pending steer or queued turn and steal the session lock.
     ///
     /// Only a [`RunOutcome::Completed`] run continues.
     ///

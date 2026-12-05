@@ -1543,7 +1543,7 @@ pub enum TurnMode {
 
 /// `GET /api/sessions/{id}/queue` response: the session's pending user
 /// messages, immediate first then queued, oldest first.
-#[derive(Debug, serde::Serialize, skyzen::ToSchema)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, skyzen::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionQueueResponse {
     /// The pending messages.

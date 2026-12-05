@@ -4292,6 +4292,12 @@ impl App {
                 } else if self.completion.has_matches() {
                     self.completion.cancel();
                     self.last_esc_at = Some(std::time::Instant::now());
+                } else if let Some(steer) = self.queue.pending_steer().cloned() {
+                    // Withdraw an unconsumed steer message back into the input
+                    // box so the user can edit or cancel it before the next
+                    // tool call sends it to the model.
+                    self.last_esc_at = None;
+                    return Some(SendAction::WithdrawSteer(steer));
                 } else if self
                     .last_esc_at
                     .is_some_and(|at| at.elapsed() <= DOUBLE_ESC_WINDOW)
@@ -5490,6 +5496,7 @@ impl App {
         }
 
         let msg = PendingMessage {
+            id: None,
             content,
             hidden_context_xml: None,
             attachments,
@@ -5517,6 +5524,24 @@ impl App {
             self.input = content;
             self.attachments = attachments.unwrap_or_default();
         }
+    }
+
+    /// Puts a withdrawn pending `steer` message back into the input box so the
+    /// user can edit or cancel it without losing any draft already typed.
+    pub fn restore_withdrawn_steer(&mut self, steer: PendingMessage) {
+        if self.input.is_empty() {
+            self.input = steer.content;
+        } else if !steer.content.is_empty() {
+            self.input = format!("{}\n{}", steer.content, self.input);
+        }
+        self.cursor = self.input.len();
+        if !steer.attachments.is_empty() {
+            let mut restored = steer.attachments;
+            restored.append(&mut self.attachments);
+            self.attachments = restored;
+        }
+        self.prompt_suggestion = None;
+        self.update_completion_state();
     }
 
     /// Called when starting to process a message.
@@ -6379,6 +6404,8 @@ pub enum SendAction {
     Send(PendingMessage),
     /// Persist a pending message for later dispatch.
     EnqueuePending(PendingMessage),
+    /// Withdraw an unconsumed pending `steer` message back into the input box.
+    WithdrawSteer(PendingMessage),
     /// Ask the daemon for a catch-up recap of the session.
     Recap,
     /// Flip the session's orchestrator execution mode.
@@ -9994,5 +10021,59 @@ mod tests {
             0,
             "must not query OS modifier flags when pointer is not over a link"
         );
+    }
+
+    #[tokio::test]
+    async fn esc_withdraws_visible_pending_steer_and_restores_into_input() {
+        use super::{PendingMessage, PendingUserMessageMode};
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _id) = app_with_session(dir.path()).await;
+        app.processing = true;
+
+        // Visible steer message triggers WithdrawSteer on Esc.
+        app.queue.enqueue(PendingMessage {
+            id: Some(42),
+            content: "focus on parser tests".to_string(),
+            hidden_context_xml: None,
+            attachments: Vec::new(),
+            queued_at: jiff::Timestamp::now(),
+            delivery_mode: PendingUserMessageMode::Steer,
+            display: None,
+        });
+        let action = press(&mut app, KeyCode::Esc);
+        let Some(SendAction::WithdrawSteer(withdrawn)) = action else {
+            panic!("expected WithdrawSteer on Esc, got {action:?}");
+        };
+        assert_eq!(withdrawn.id, Some(42));
+        assert_eq!(withdrawn.content, "focus on parser tests");
+
+        // Restoring into an empty input puts the text straight back.
+        let _ = app.queue.take_pending_steer();
+        app.restore_withdrawn_steer(withdrawn.clone());
+        assert_eq!(app.input, "focus on parser tests");
+        assert_eq!(app.cursor, app.input.len());
+
+        // Restoring into a non-empty draft preserves both lines.
+        app.input = "extra note".to_string();
+        app.cursor = app.input.len();
+        app.restore_withdrawn_steer(withdrawn);
+        assert_eq!(app.input, "focus on parser tests\nextra note");
+
+        // Hidden system steer reminders must never be withdrawn by Esc.
+        app.input.clear();
+        app.cursor = 0;
+        app.queue.enqueue(PendingMessage {
+            id: Some(99),
+            content: String::new(),
+            hidden_context_xml: Some(
+                may_protocol::xml::XmlBlock::parse("<reminder>ok</reminder>").expect("xml"),
+            ),
+            attachments: Vec::new(),
+            queued_at: jiff::Timestamp::now(),
+            delivery_mode: PendingUserMessageMode::Steer,
+            display: None,
+        });
+        assert!(app.queue.pending_steer().is_none());
+        assert!(press(&mut app, KeyCode::Esc).is_none());
     }
 }

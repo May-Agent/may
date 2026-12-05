@@ -8,6 +8,17 @@ use super::{
     TerminalRuntimeState, UserWait,
 };
 
+fn has_unclaimed_steer(summary: &SessionRuntimeSummary) -> bool {
+    summary
+        .pending_immediate
+        .iter()
+        .chain(summary.queued_messages.iter())
+        .any(|message| {
+            message.delivery_mode == PendingUserMessageMode::Steer
+                && message.state == may_protocol::session_runtime::PendingMessageState::Pending
+        })
+}
+
 /// How often a stop re-checks whether the stopped run has ended.
 const STOP_SETTLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(120);
 
@@ -467,15 +478,19 @@ impl SessionRuntimeService {
     pub async fn enqueue(
         &self,
         session_id: &str,
-        message: PendingUserMessage,
+        mut message: PendingUserMessage,
         mode: PendingUserMessageMode,
     ) -> Result<SessionRuntimeSummary, may_db::ChatDbError> {
+        message.delivery_mode = mode;
         let summary = if mode == PendingUserMessageMode::Queue {
             self.db.push_queued_message(session_id, message).await?
         } else {
-            self.db
+            let summary = self
+                .db
                 .set_pending_immediate_message(session_id, message)
-                .await?
+                .await?;
+            self.runs.set_steer_pending(session_id, true);
+            summary
         };
         self.publish_runtime_change(session_id);
         Ok(summary)
@@ -519,6 +534,17 @@ impl SessionRuntimeService {
             .db
             .take_next_dispatchable_pending_message(fence, session_id)
             .await?;
+        if next
+            .as_ref()
+            .is_some_and(|message| message.delivery_mode == PendingUserMessageMode::Steer)
+        {
+            let has_more_steer = self
+                .db
+                .get_session_runtime(session_id)
+                .await?
+                .is_some_and(|runtime| has_unclaimed_steer(&runtime));
+            self.runs.set_steer_pending(session_id, has_more_steer);
+        }
         self.publish_runtime_change(session_id);
         Ok(next)
     }
@@ -566,6 +592,17 @@ impl SessionRuntimeService {
             .db
             .take_next_pending_message_for_run(fence, session_id)
             .await?;
+        if next
+            .as_ref()
+            .is_some_and(|message| message.delivery_mode == PendingUserMessageMode::Steer)
+        {
+            let has_more_steer = self
+                .db
+                .get_session_runtime(session_id)
+                .await?
+                .is_some_and(|runtime| has_unclaimed_steer(&runtime));
+            self.runs.set_steer_pending(session_id, has_more_steer);
+        }
         self.publish_runtime_change(session_id);
         Ok(next)
     }
@@ -579,6 +616,8 @@ impl SessionRuntimeService {
         session_id: &str,
     ) -> Result<SessionRuntimeSummary, may_db::ChatDbError> {
         let summary = self.db.clear_pending_immediate_message(session_id).await?;
+        self.runs
+            .set_steer_pending(session_id, has_unclaimed_steer(&summary));
         self.publish_runtime_change(session_id);
         Ok(summary)
     }
@@ -592,6 +631,8 @@ impl SessionRuntimeService {
         session_id: &str,
     ) -> Result<SessionRuntimeSummary, may_db::ChatDbError> {
         let summary = self.db.clear_pending_messages(session_id).await?;
+        self.runs
+            .set_steer_pending(session_id, has_unclaimed_steer(&summary));
         self.publish_runtime_change(session_id);
         Ok(summary)
     }
@@ -609,6 +650,8 @@ impl SessionRuntimeService {
             .db
             .remove_pending_message_by_id(session_id, entry_id)
             .await?;
+        self.runs
+            .set_steer_pending(session_id, has_unclaimed_steer(&summary));
         self.publish_runtime_change(session_id);
         Ok(summary)
     }

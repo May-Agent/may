@@ -2428,10 +2428,12 @@ pub struct StatusContext<'a> {
     pub index_loading: bool,
 }
 
-/// Queued message context for rendering queue indicator.
+/// Queued and pending steer message context rendered above the input box.
 #[derive(Debug)]
 pub struct QueueContext<'a> {
-    /// Queued message previews.
+    /// Unconsumed `steer` message waiting to be injected on the next tool call.
+    pub steer: Option<&'a str>,
+    /// Queued message previews waiting for the current turn to finish.
     pub messages: &'a [String],
 }
 
@@ -4170,7 +4172,7 @@ fn build_tail(
     let mut lines: Vec<Line<'_>> = Vec::new();
     let mut images = Vec::new();
     if let Some(ctx) = queue_ctx
-        && !ctx.messages.is_empty()
+        && (ctx.steer.is_some() || !ctx.messages.is_empty())
     {
         render_queue_lines(&mut lines, ctx, width);
     }
@@ -4628,9 +4630,40 @@ fn render_input_line(
     start_index..lines.len()
 }
 
-/// Render queued messages into the lines vector.
+/// Render pending steer banner and queued messages above the input box.
 fn render_queue_lines(lines: &mut Vec<Line<'_>>, ctx: &QueueContext<'_>, width: u16) {
+    let max_width = width.saturating_sub(6) as usize;
+
+    if let Some(steer) = ctx.steer {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "⚡ Steer",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " · will send on next tool call (Esc to edit)",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+        let first = steer.lines().next().unwrap_or("");
+        let preview = grapheme::prefix_within_width(first, max_width);
+        let truncated = if preview.len() < first.len() || steer.lines().nth(1).is_some() {
+            format!("{preview}...")
+        } else {
+            preview.to_string()
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  ↳ ", Style::default().fg(Color::Cyan)),
+            Span::styled(truncated, Style::default().fg(Color::White)),
+        ]));
+    }
+
     let queue_len = ctx.messages.len();
+    if queue_len == 0 {
+        return;
+    }
 
     // Header line
     let header = format!(
@@ -4648,7 +4681,6 @@ fn render_queue_lines(lines: &mut Vec<Line<'_>>, ctx: &QueueContext<'_>, width: 
     )));
 
     // Show up to 3 queued messages
-    let max_width = width.saturating_sub(6) as usize;
     for msg in ctx.messages.iter().take(3) {
         let first = msg.lines().next().unwrap_or("");
         let preview = grapheme::prefix_within_width(first, max_width);
@@ -9736,8 +9768,10 @@ mod tests {
                             greeting: None,
                         }),
                         input_caret_active: true,
-                        queue_ctx: (!queued.is_empty())
-                            .then_some(super::QueueContext { messages: queued }),
+                        queue_ctx: (!queued.is_empty()).then_some(super::QueueContext {
+                            steer: None,
+                            messages: queued,
+                        }),
                         status_ctx: Some(StatusContext {
                             model: "model",
                             usage: Some((4_800, Some(120_000))),
@@ -10499,5 +10533,42 @@ mod tests {
         assert!(head.starts_with("\x1b[32mline-0 "), "{head:?}");
         assert!(head.contains("line-7"), "{head:?}");
         assert!(!head.contains("line-8"), "{head:?}");
+    }
+
+    #[test]
+    fn steer_banner_renders_above_input_with_next_tool_call_and_esc_hint() {
+        let chat = super::ChatStream::new();
+        let queue_ctx = super::QueueContext {
+            steer: Some("中文 日本語 한국어 switch to unit tests"),
+            messages: &[],
+        };
+        let input_ctx = super::InputContext {
+            input: "",
+            cursor: 0,
+            attachments: &[],
+            suggestion: None,
+            greeting: None,
+        };
+        let rows = super::build_plain_wrapped_lines_unified(
+            &chat,
+            80,
+            Some(&queue_ctx),
+            Some(&input_ctx),
+            None,
+            None,
+            false,
+        );
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains("Steer")
+                && joined.contains("will send on next tool call")
+                && joined.contains("Esc to edit")
+                && joined.contains("中文 日本語 한국어 switch to unit tests"),
+            "steer banner missing expected text:\n{joined}"
+        );
+        assert!(
+            !joined.contains("Queued ("),
+            "steer-only banner must not show empty Queued header:\n{joined}"
+        );
     }
 }

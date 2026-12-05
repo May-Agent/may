@@ -1026,13 +1026,13 @@ impl MayAgent {
             tracker.set_extra_roots(extra_roots);
             (Some(lease), Some(tracker))
         };
-        let budgets = if config.non_interactive {
-            config
-                .limits
-                .shell()
-                .with_foreground_wait_scale(NON_INTERACTIVE_FOREGROUND_WAIT_SCALE)
-        } else {
-            config.limits.shell()
+        let budgets = {
+            let scoped = config.limits.shell().scoped();
+            if config.non_interactive {
+                scoped.with_foreground_wait_scale(NON_INTERACTIVE_FOREGROUND_WAIT_SCALE)
+            } else {
+                scoped
+            }
         };
         let host_command_notices = HostCommandNotices::default();
         let edit_bypass_notices = config.edit_mode.enforces_hashline_only().then(|| {

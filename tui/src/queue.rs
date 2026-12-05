@@ -47,6 +47,8 @@ impl Attachment {
 /// A pending message in the queue.
 #[derive(Debug, Clone)]
 pub struct PendingMessage {
+    /// Persisted queue entry id assigned by the daemon, when known.
+    pub id: Option<i64>,
     /// Message content
     pub content: String,
     /// Structured hidden context injected as a system message for the next run.
@@ -70,6 +72,7 @@ impl PendingMessage {
     #[must_use]
     pub fn from_wire(msg: &may_protocol::session_runtime::PendingUserMessage) -> Self {
         Self {
+            id: msg.id,
             content: msg.content.clone(),
             hidden_context_xml: msg.hidden_context_xml.clone(),
             attachments: Vec::new(),
@@ -77,6 +80,14 @@ impl PendingMessage {
             delivery_mode: msg.delivery_mode,
             display: None,
         }
+    }
+
+    /// Whether this pending message is a visible user-authored prompt rather
+    /// than a hidden system reminder.
+    #[must_use]
+    pub fn is_user_visible(&self) -> bool {
+        self.hidden_context_xml.is_none()
+            && (!self.content.trim().is_empty() || !self.attachments.is_empty())
     }
 }
 
@@ -142,6 +153,33 @@ impl MessageQueue {
     pub fn iter(&self) -> impl Iterator<Item = &PendingMessage> {
         self.pending_immediate.iter().chain(self.queued.iter())
     }
+
+    /// The visible user-authored `steer` message waiting to be injected on the
+    /// next tool call / turn boundary, if any.
+    #[must_use]
+    pub fn pending_steer(&self) -> Option<&PendingMessage> {
+        self.pending_immediate
+            .as_ref()
+            .filter(|msg| msg.is_user_visible())
+    }
+
+    /// Remove and return the visible pending `steer` message, if any.
+    pub fn take_pending_steer(&mut self) -> Option<PendingMessage> {
+        if self
+            .pending_immediate
+            .as_ref()
+            .is_some_and(PendingMessage::is_user_visible)
+        {
+            self.pending_immediate.take()
+        } else {
+            None
+        }
+    }
+
+    /// Iterate over non-immediate queued messages without dequeuing.
+    pub fn queued_iter(&self) -> impl Iterator<Item = &PendingMessage> {
+        self.queued.iter()
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +190,7 @@ mod tests {
 
     fn message(content: &str, mode: PendingUserMessageMode) -> PendingMessage {
         PendingMessage {
+            id: None,
             content: content.to_string(),
             hidden_context_xml: None,
             attachments: Vec::new(),

@@ -21,6 +21,8 @@ interface ComposerProps {
   /** A message the daemon withdrew; its text and attachments return to the input. */
   restored?: { content: string; attachments: ApiAttachment[] } | null;
   onRestored?: () => void;
+  /** Called on Esc when an unconsumed steer message can be withdrawn back into the input. */
+  onWithdrawSteer?: () => void;
 }
 
 export function Composer({
@@ -33,6 +35,7 @@ export function Composer({
   currentReasoningEffort,
   restored,
   onRestored,
+  onWithdrawSteer,
 }: ComposerProps) {
   const [value, setValue] = useState('');
   const [attachments, setAttachments] = useState<ApiAttachment[]>([]);
@@ -50,11 +53,22 @@ export function Composer({
   const [takenBack, setTakenBack] = useState(restored);
   if (restored && restored !== takenBack) {
     setTakenBack(restored);
-    setValue(restored.content);
-    setAttachments(restored.attachments);
+    setValue((prev) =>
+      prev.length === 0
+        ? restored.content
+        : restored.content.length === 0
+          ? prev
+          : `${restored.content}\n${prev}`,
+    );
+    setAttachments((prev) =>
+      restored.attachments.length > 0 ? [...restored.attachments, ...prev] : prev,
+    );
   }
   useEffect(() => {
-    if (restored) onRestored?.();
+    if (restored) {
+      onRestored?.();
+      textareaRef.current?.focus();
+    }
   }, [restored, onRestored]);
 
   useEffect(() => {
@@ -167,6 +181,11 @@ export function Composer({
         onChange={(e) => setValue(e.target.value)}
         onPaste={handlePaste}
         onKeyDown={(e) => {
+          if (e.key === 'Escape' && !e.nativeEvent.isComposing && onWithdrawSteer) {
+            e.preventDefault();
+            onWithdrawSteer();
+            return;
+          }
           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
             e.preventDefault();
             send();

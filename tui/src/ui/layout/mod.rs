@@ -123,10 +123,15 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let t = std::time::Instant::now();
     app.frame_stats.image_scan = t.elapsed();
 
-    // Build queue message previews
+    // Build pending steer banner and queued message previews
+    let pending_steer = app
+        .queue
+        .pending_steer()
+        .map(|message| message.content.as_str());
     let queue_messages: Vec<String> = app
         .queue
-        .iter()
+        .queued_iter()
+        .filter(|message| message.is_user_visible())
         .map(|message| {
             let label = match message.delivery_mode {
                 may_protocol::session_runtime::PendingUserMessageMode::Steer => "[steer] ",
@@ -209,10 +214,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 greeting: app.new_year.greeting().then_some(crate::new_year::GREETING),
             }),
             input_caret_active: matches!(app.mode, AppMode::Chat),
-            queue_ctx: if queue_messages.is_empty() {
+            queue_ctx: if pending_steer.is_none() && queue_messages.is_empty() {
                 None
             } else {
                 Some(QueueContext {
+                    steer: pending_steer,
                     messages: &queue_messages,
                 })
             },

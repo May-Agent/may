@@ -2257,6 +2257,7 @@ async fn drive_turn<S: ChatSink>(
             ))
         };
         let facts = agent.job_facts();
+        let foreground_wait = agent.shell().foreground_wait();
         let driven = if let Some(run) = prompt.take() {
             let run =
                 agent.run_with_hidden_context(run.prompt, run.hidden_context, run.attachments);
@@ -2265,7 +2266,12 @@ async fn drive_turn<S: ChatSink>(
                 facts,
                 checkpoints: run.checkpoints(),
             };
-            run.drive(handler, stop, step_turn).await
+            drive_detaching_foreground_on_steer(
+                foreground_wait,
+                guard.steer(),
+                run.drive(handler, stop, step_turn),
+            )
+            .await
         } else {
             let run = agent.resume();
             let handler = TurnStep {
@@ -2273,7 +2279,12 @@ async fn drive_turn<S: ChatSink>(
                 facts,
                 checkpoints: run.checkpoints(),
             };
-            run.drive(handler, stop, step_turn).await
+            drive_detaching_foreground_on_steer(
+                foreground_wait,
+                guard.steer(),
+                run.drive(handler, stop, step_turn),
+            )
+            .await
         };
         match driven {
             Ok(ControlFlow::Continue(_)) => {}
@@ -2304,6 +2315,38 @@ async fn drive_turn<S: ChatSink>(
             return Ok(());
         }
     }
+}
+
+/// Drives an active agent turn while immediately detaching any foreground
+/// terminal waits (including held `subagent` / `explore` calls) whenever a
+/// `steer` message is pending for this session.
+///
+/// If the pending `steer` message is withdrawn before the turn boundary, the
+/// detach guard is dropped so subsequent commands keep normal foreground waits.
+async fn drive_detaching_foreground_on_steer<F, T>(
+    foreground_wait: aither_sandbox::ForegroundWait,
+    steer: &crate::session::SteerSignal,
+    drive: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let watch = async {
+        let mut detach: Option<aither_sandbox::ForegroundDetach> = None;
+        loop {
+            if steer.is_pending() {
+                if detach.is_none() {
+                    detach = Some(foreground_wait.detach_foreground());
+                }
+            } else {
+                detach = None;
+            }
+            if !steer.changed().await {
+                std::future::pending::<T>().await;
+            }
+        }
+    };
+    futures_lite::future::or(drive, watch).await
 }
 
 /// Applies a requested compaction between run segments and forwards its

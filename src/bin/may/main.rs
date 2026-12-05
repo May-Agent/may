@@ -1212,6 +1212,7 @@ where
                 });
                 let content = turn.content.filter(|_| !stored);
                 let message = may_agent::tui::queue::PendingMessage {
+                    id: None,
                     content: content.clone().unwrap_or_default(),
                     hidden_context_xml: None,
                     attachments: Vec::new(),
@@ -1725,6 +1726,24 @@ where
                             held.behind.push(msg);
                         } else {
                             runtime_deps.enqueue_pending_message(app, msg).await?;
+                        }
+                    }
+                    Some(SendAction::WithdrawSteer(steer)) => {
+                        let withdrew_local = held_turn.as_mut().and_then(|held| {
+                            held.behind
+                                .iter()
+                                .rposition(|msg| {
+                                    msg.delivery_mode
+                                        == may_agent::session::PendingUserMessageMode::Steer
+                                        && msg.content == steer.content
+                                })
+                                .map(|idx| held.behind.remove(idx))
+                        });
+                        if let Some(local) = withdrew_local {
+                            let _ = app.queue.take_pending_steer();
+                            app.restore_withdrawn_steer(local);
+                        } else {
+                            runtime_deps.withdraw_pending_steer(app, steer).await?;
                         }
                     }
                     Some(SendAction::RespondAskUser {

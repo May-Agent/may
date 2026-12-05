@@ -79,6 +79,16 @@ impl ShellBudgets {
             .set(settings.monitor_default_interval);
     }
 
+    /// Returns a view sharing every live handle of `self` with an isolated
+    /// foreground-wait hold/detach scope (one per session), while continuing
+    /// to track live normal and high-load foreground window updates.
+    #[must_use]
+    pub fn scoped(&self) -> Self {
+        let mut scoped = self.clone();
+        scoped.limits.foreground_wait = self.limits.foreground_wait.scoped();
+        scoped
+    }
+
     /// Returns a view sharing every live handle of `self` with its foreground
     /// wait window multiplied by `factor` (normal and extended high-load alike).
     #[must_use]
