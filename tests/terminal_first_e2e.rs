@@ -111,6 +111,11 @@ enum MockChatScenario {
     /// `probe_add`, which makes the server add `probe_greet`; the second
     /// runs `probe_greet`; every other request gets a plain text reply.
     AddsMcpTool,
+    /// Runs `explore` with `background: false` past a short `foreground_wait`
+    /// window, then runs a plain slow shell command with `background: false`
+    /// so the test can verify delegated IPC stays in the foreground while
+    /// ordinary commands still promote.
+    ForegroundDelegationProbe,
 }
 
 /// How the mock answers the compaction requests of [`MockChatScenario::CompactionProbe`].
@@ -492,6 +497,9 @@ impl MockScenarioState {
         if matches!(self.scenario, MockChatScenario::ForkProbe) {
             return self.next_fork_response(request);
         }
+        if matches!(self.scenario, MockChatScenario::ForegroundDelegationProbe) {
+            return self.next_foreground_delegation_probe_response(request);
+        }
         if let MockChatScenario::CompactionProbe(probe) = self.scenario {
             return Ok(self.next_compaction_probe_response(probe, request));
         }
@@ -502,6 +510,7 @@ impl MockScenarioState {
         let response = match &self.scenario {
             MockChatScenario::SubagentProbe(_)
             | MockChatScenario::ForkProbe
+            | MockChatScenario::ForegroundDelegationProbe
             | MockChatScenario::CompactionProbe(_) => {
                 unreachable!("handled before the match")
             }
@@ -966,6 +975,74 @@ impl MockScenarioState {
                     terminal_call(false, &id, SUBAGENT_READ_SCRIPT)
                 }
                 _ => text("the launch is running in the background".to_string()),
+            }
+        };
+        self.request_index += 1;
+        Ok(response)
+    }
+
+    fn next_foreground_delegation_probe_response(
+        &mut self,
+        request: &Value,
+    ) -> Result<MockHttpResponse, String> {
+        if self.request_index >= SUBAGENT_PROBE_MAX_REQUESTS {
+            return Err(format!(
+                "foreground delegation probe still running after {} requests",
+                self.request_index
+            ));
+        }
+        let is_child = is_subagent_request(request);
+        if !is_child {
+            verify_native_tool_surface(request)?;
+        }
+        let latest = latest_tool_output(request);
+        let terminal_call = |id: &str, script: &str| {
+            MockHttpResponse::sse(vec![
+                delayed_sse_frame(
+                    tool_call_chunk(
+                        id,
+                        "terminal",
+                        &serde_json::json!({
+                            "background": false,
+                            "description": "Foreground delegation probe",
+                            "script": script,
+                            "mode": "default",
+                            "raw": true,
+                            "timeout": 120,
+                            "max_lines": 200
+                        }),
+                    ),
+                    Duration::from_millis(10),
+                ),
+                done_frame(Duration::from_millis(10)),
+            ])
+        };
+        let text = |body: String| {
+            MockHttpResponse::sse(text_stream_frames(vec![body], Duration::from_millis(10)))
+        };
+        let id = format!("call-fg-probe-{}", self.request_index);
+        let response = if is_child {
+            latest.map_or_else(
+                || terminal_call(&id, "echo CHILD_SLOW_DONE"),
+                |output| {
+                    MockHttpResponse::sse(text_stream_frames(
+                        vec![format!("child foreground output: {output}")],
+                        Duration::from_millis(1600),
+                    ))
+                },
+            )
+        } else {
+            self.probe_steps += 1;
+            match self.probe_steps {
+                1 => terminal_call(
+                    &id,
+                    &format!("explore \"{SUBAGENT_PROBE_MARKER}: slow read-only check\""),
+                ),
+                2 => terminal_call(&id, "sleep 2 & wait; echo PLAIN_SLOW_DONE"),
+                _ => {
+                    self.probe_done = true;
+                    text("foreground delegation probe complete".to_string())
+                }
             }
         };
         self.request_index += 1;
@@ -6585,6 +6662,78 @@ async fn subagent_explicit_model_applies_effort_and_explore_refuses_override() {
         !explore_flag.contains("EXPLORE_FLAG_RC=0"),
         "explore command must refuse --effort: {explore_flag}"
     );
+}
+
+/// With `background: false`, delegated `explore` holds the foreground window
+/// past `foreground_wait` and returns its result directly instead of promoting
+/// to a background job, while a subsequent plain shell command still promotes.
+#[tokio::test]
+async fn explore_stays_in_foreground_past_foreground_wait_while_plain_command_promotes() {
+    let mock = MockOpenAiServer::spawn(MockChatScenario::ForegroundDelegationProbe).await;
+    let harness = TestHarness::new_with_tier_models_on(&mock.base_url(), TIER_FLAGSHIP_MODEL).await;
+    let config_path = harness.may_dir.join("config.toml");
+    let mut config = MayConfig::load_from(&config_path)
+        .await
+        .expect("harness config should load");
+    config.shell.foreground_wait = Duration::from_secs(1);
+    config
+        .save_to(&config_path)
+        .await
+        .expect("updated foreground_wait config should save");
+
+    let server = RunningDaemon::spawn(harness.home_path(), &[]).await;
+    let mut client = zenwave::client();
+    let environment = ChatEnvironment::Local
+        .prepare(&harness, &mut client, &server)
+        .await;
+    let session_id = create_session_via_api(&mut client, &server, environment.profile_id()).await;
+
+    let response = send_turn(
+        &mut client,
+        &server.base_url,
+        &serde_json::json!({
+            "sessionId": session_id,
+            "content": PROBE_USER_TURN
+        }),
+    )
+    .await
+    .unwrap_or_else(http_response_or_panic);
+    let response = expect_status(&server.log, response, StatusCode::OK).await;
+    let events = collect_turn_events(response, "foreground delegation probe", &server.log).await;
+    assert!(
+        events.iter().any(|(kind, _)| kind == "done"),
+        "turn should complete; events: {events:?}; logs:\n{}",
+        server.log.contents().await
+    );
+    mock.wait_probe_done("foreground delegation probe", &server.log)
+        .await;
+
+    let main_tool_outputs: Vec<String> = mock
+        .agent_requests()
+        .await
+        .into_iter()
+        .filter(|request| !is_subagent_request(request))
+        .filter_map(|request| latest_tool_output(&request))
+        .collect();
+    assert!(
+        main_tool_outputs.len() >= 2,
+        "expected explore + plain command tool outputs, got {main_tool_outputs:?}"
+    );
+    let explore_output = &main_tool_outputs[0];
+    assert!(
+        explore_output.contains("Subagent 'explore' completed (fast tier")
+            && explore_output.contains("CHILD_SLOW_DONE")
+            && !explore_output.contains("Started in background"),
+        "explore with background: false must wait in foreground past foreground_wait: {explore_output}"
+    );
+    let plain_output = &main_tool_outputs[1];
+    assert!(
+        plain_output.contains("Started in background with PID "),
+        "plain slow shell command must still promote past foreground_wait: {plain_output}"
+    );
+
+    server.stop().await;
+    environment.release(&harness, &session_id).await;
 }
 
 /// What the alert that the daemon exited unexpectedly opens with.
