@@ -489,7 +489,6 @@ impl SessionRunGuard {
             }
         };
         self.settled = true;
-        self.released_tx = None;
         if !held {
             tracing::warn!(
                 session_id = %self.fence.session_id,
@@ -505,6 +504,11 @@ impl SessionRunGuard {
     /// the run again to continue it. Returns the guard of the continuing
     /// run, `None` when nothing is dispatchable or a run that started
     /// meanwhile will dispatch it when it ends.
+    ///
+    /// Keeps `released_tx` alive until the follow-up continuation has either
+    /// claimed the next run or concluded that nothing is dispatchable, so an
+    /// idle worker waiting on [`Self::released`] cannot race ahead of a
+    /// pending steer or queued turn and steal the session lock.
     ///
     /// Only a [`RunOutcome::Completed`] run continues.
     ///

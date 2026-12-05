@@ -43,7 +43,8 @@ describe('removeQueueEntry', () => {
   });
 
   test('returns null when the steer entry was already consumed (404)', async () => {
-    globalThis.fetch = (async () => new Response('not found', { status: 404 })) as typeof fetch;
+    globalThis.fetch = (async () =>
+      new Response('not found', { status: 404 })) as unknown as typeof fetch;
 
     const updated = await removeQueueEntry('s1', 99);
 
