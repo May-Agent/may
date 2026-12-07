@@ -232,8 +232,10 @@ impl SubagentArgs {
             commit_worktrees: &self.commit_worktrees,
         };
         let name = self.name.as_str();
-        if name != "resume" && self.id.is_some() {
-            anyhow::bail!("`--id` continues a finished subagent: use it with `subagent resume`");
+        if !matches!(name, "resume" | "approve" | "deny") && self.id.is_some() {
+            anyhow::bail!(
+                "`--id` names a subagent run or request: use it with `subagent resume`, `approve`, or `deny`"
+            );
         }
         if name != "external" && self.agent.is_some() {
             anyhow::bail!("`--agent` names a connected agent: use it with `subagent external`");
@@ -531,5 +533,33 @@ mod tests {
             call.effort = Some(Effort::Low);
             assert!(call.call().is_err(), "{reserved} refuses --effort");
         }
+    }
+
+    #[test]
+    fn approve_and_deny_parse_from_cli_and_validate() {
+        let schema = serde_json::to_value(schemars::schema_for!(SubagentArgs)).expect("schema");
+        let parse = |argv: &[&str]| -> SubagentArgs {
+            let words: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            let value = crate::ipc::cli_to_json(&schema, &words).expect("cli parses");
+            serde_json::from_value(value).expect("deserializes")
+        };
+
+        let approve = parse(&["approve", "--id", "req-42"]);
+        assert!(matches!(
+            approve.call().expect("approve valid"),
+            Call::Approve { id: "req-42" }
+        ));
+
+        let deny = parse(&["deny", "--id", "req-42", "--reason", "outside scope"]);
+        assert!(matches!(
+            deny.call().expect("deny valid"),
+            Call::Deny {
+                id: "req-42",
+                reason: Some("outside scope")
+            }
+        ));
+
+        let invalid = parse(&["explore", "check", "--id", "req-42"]);
+        assert!(invalid.call().is_err());
     }
 }

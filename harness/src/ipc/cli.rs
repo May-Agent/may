@@ -97,6 +97,10 @@ fn parse_args(schema: &Value, args: &[String]) -> anyhow::Result<Parsed> {
     parse_object(schema, schema, args)
 }
 
+/// The schema keyword that names a tagged enum's default subcommand when
+/// invoked with no subcommand word (for example bare `board` → `board read`).
+pub const DEFAULT_SUBCOMMAND_KEYWORD: &str = "x-default-subcommand";
+
 /// Finds the serde tag field name from schema extensions.
 fn find_serde_tag(schema: &Value) -> Option<String> {
     // Check for discriminator property (OpenAPI style)
@@ -106,20 +110,40 @@ fn find_serde_tag(schema: &Value) -> Option<String> {
         return Some(prop.to_string());
     }
 
-    // Check oneOf variants for common const field (serde tag pattern)
-    if let Some(variants) = schema.get("oneOf").and_then(Value::as_array)
-        && let Some(first) = variants.first()
-        && let Some(props) = first.get("properties").and_then(Value::as_object)
-    {
-        for (name, prop) in props {
-            // If this property has a const value, it's likely the tag
-            if prop.get("const").is_some() || prop.get("enum").is_some() {
-                return Some(name.clone());
-            }
+    // Check oneOf variants for a common single-value string discriminator field.
+    let variants = schema.get("oneOf").and_then(Value::as_array)?;
+    let first = resolved_schema(schema, variants.first()?);
+    let props = first.get("properties").and_then(Value::as_object)?;
+    for name in props.keys() {
+        if variants
+            .iter()
+            .all(|variant| get_variant_const_tag(resolved_schema(schema, variant), name).is_some())
+        {
+            return Some(name.clone());
         }
     }
 
     None
+}
+
+fn get_variant_const_tag(variant: &Value, tag: &str) -> Option<String> {
+    let props = variant.get("properties").and_then(Value::as_object)?;
+    let prop = props.get(tag)?;
+    if let Some(const_val) = prop.get("const").and_then(Value::as_str) {
+        return Some(const_val.to_string());
+    }
+    if let Some(enum_vals) = prop.get("enum").and_then(Value::as_array)
+        && enum_vals.len() == 1
+    {
+        return enum_vals[0].as_str().map(String::from);
+    }
+    None
+}
+
+fn subcommand_matches(variant_name: &str, input: &str) -> bool {
+    variant_name
+        .replace('_', "-")
+        .eq_ignore_ascii_case(&input.replace('_', "-"))
 }
 
 /// Parses a tagged enum from CLI arguments.
@@ -132,35 +156,57 @@ fn parse_tagged_enum(
     let terminated = args.first().map(std::string::String::as_str) == Some("--");
     let args = if terminated { &args[1..] } else { args };
 
+    let default_subcommand = root_schema
+        .get(DEFAULT_SUBCOMMAND_KEYWORD)
+        .and_then(Value::as_str);
+
     if args.is_empty() {
+        if let Some(default_name) = default_subcommand {
+            return parse_tagged_variant(root_schema, variants, tag, default_name, &[]);
+        }
         let variant_names: Vec<_> = variants
             .iter()
-            .filter_map(|v| get_variant_name(v, tag))
+            .filter_map(|v| get_variant_name(resolved_schema(root_schema, v), tag))
             .collect();
         anyhow::bail!("expected subcommand: {}", variant_names.join(", "));
     }
 
-    let subcommand = &args[0];
-    let remaining = &args[1..];
-
-    if !terminated && (subcommand == "-h" || subcommand == "--help") {
+    let first = &args[0];
+    if !terminated && (first == "-h" || first == "--help") {
         return Ok(Parsed::Help);
     }
 
-    // Find matching variant
+    // If the first token is an option and a default subcommand is declared,
+    // route the options to that default subcommand (e.g. `board --all`).
+    if !terminated
+        && first.starts_with('-')
+        && let Some(default_name) = default_subcommand
+    {
+        return parse_tagged_variant(root_schema, variants, tag, default_name, args);
+    }
+
+    parse_tagged_variant(root_schema, variants, tag, first, &args[1..])
+}
+
+fn parse_tagged_variant(
+    root_schema: &Value,
+    variants: &[Value],
+    tag: &str,
+    subcommand: &str,
+    remaining: &[String],
+) -> anyhow::Result<Parsed> {
     for variant in variants {
-        if let Some(name) = get_variant_name(variant, tag)
-            && name.eq_ignore_ascii_case(subcommand)
+        let resolved = resolved_schema(root_schema, variant);
+        if let Some(name) = get_variant_name(resolved, tag)
+            && subcommand_matches(&name, subcommand)
         {
-            let mut variant_schema = variant.clone();
-            remove_required_field(&mut variant_schema, tag);
-            // Parse the variant's fields
+            let mut variant_schema = resolved.clone();
+            remove_field(&mut variant_schema, tag);
             let Parsed::Args(mut result) = parse_object(root_schema, &variant_schema, remaining)?
             else {
                 return Ok(Parsed::Help);
             };
 
-            // Add the tag field
             if let Value::Object(ref mut map) = result {
                 map.insert(tag.to_string(), Value::String(name));
             }
@@ -171,7 +217,7 @@ fn parse_tagged_enum(
 
     let variant_names: Vec<_> = variants
         .iter()
-        .filter_map(|v| get_variant_name(v, tag))
+        .filter_map(|v| get_variant_name(resolved_schema(root_schema, v), tag))
         .collect();
     anyhow::bail!(
         "unknown subcommand '{}', expected one of: {}",
@@ -180,27 +226,19 @@ fn parse_tagged_enum(
     );
 }
 
-fn remove_required_field(schema: &mut Value, field: &str) {
+fn remove_field(schema: &mut Value, field: &str) {
     if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
         required.retain(|entry| entry.as_str() != Some(field));
+    }
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.remove(field);
     }
 }
 
 /// Gets the variant name from a schema object.
 fn get_variant_name(schema: &Value, tag: &str) -> Option<String> {
-    // Look for const value in tag property
-    if let Some(props) = schema.get("properties").and_then(Value::as_object)
-        && let Some(prop) = props.get(tag)
-    {
-        if let Some(const_val) = prop.get("const").and_then(Value::as_str) {
-            return Some(const_val.to_string());
-        }
-        // Also check enum with single value
-        if let Some(enum_vals) = prop.get("enum").and_then(Value::as_array)
-            && enum_vals.len() == 1
-        {
-            return enum_vals[0].as_str().map(String::from);
-        }
+    if let Some(name) = get_variant_const_tag(schema, tag) {
+        return Some(name);
     }
 
     // Fallback: use title
@@ -525,26 +563,37 @@ struct PositionalSlot<'a> {
 }
 
 /// The slot the next bare word binds to, if any field is left.
+/// Skips non-variadic positional fields that were already supplied via flags.
 fn next_positional_slot<'a>(
     root_schema: &'a Value,
     schema: &'a ObjectParseSchema,
     state: &ObjectParseState,
-) -> Option<PositionalSlot<'a>> {
-    let field = schema.positional_fields.get(state.positional_idx)?;
-    let prop_schema = schema.properties.get(field)?;
-    let variadic = is_array_field(root_schema, &schema.properties, field);
-    let value_type = if variadic {
-        resolved_schema(root_schema, prop_schema)
-            .get("items")
-            .and_then(|items| get_instance_type(root_schema, items))
-    } else {
-        get_instance_type(root_schema, prop_schema)
-    };
-    Some(PositionalSlot {
-        field,
-        value_type,
-        variadic,
-    })
+) -> Option<(usize, PositionalSlot<'a>)> {
+    let mut idx = state.positional_idx;
+    while let Some(field) = schema.positional_fields.get(idx) {
+        let prop_schema = schema.properties.get(field)?;
+        let variadic = is_array_field(root_schema, &schema.properties, field);
+        if !variadic && state.result.contains_key(field) {
+            idx += 1;
+            continue;
+        }
+        let value_type = if variadic {
+            resolved_schema(root_schema, prop_schema)
+                .get("items")
+                .and_then(|items| get_instance_type(root_schema, items))
+        } else {
+            get_instance_type(root_schema, prop_schema)
+        };
+        return Some((
+            idx,
+            PositionalSlot {
+                field,
+                value_type,
+                variadic,
+            },
+        ));
+    }
+    None
 }
 
 /// Whether `arg` is a negative number the next positional field takes.
@@ -568,10 +617,12 @@ fn is_negative_number_operand(
     {
         return false;
     }
-    next_positional_slot(root_schema, schema, state).is_some_and(|slot| match slot.value_type {
-        Some("integer") => arg.parse::<i64>().is_ok(),
-        Some("number" | "string") | None => true,
-        Some(_) => false,
+    next_positional_slot(root_schema, schema, state).is_some_and(|(_, slot)| {
+        match slot.value_type {
+            Some("integer") => arg.parse::<i64>().is_ok(),
+            Some("number" | "string") | None => true,
+            Some(_) => false,
+        }
     })
 }
 
@@ -581,7 +632,7 @@ fn parse_positional_arg(
     state: &mut ObjectParseState,
     arg: &str,
 ) -> anyhow::Result<()> {
-    let Some(slot) = next_positional_slot(root_schema, schema, state) else {
+    let Some((idx, slot)) = next_positional_slot(root_schema, schema, state) else {
         anyhow::bail!("unexpected positional argument: {arg}");
     };
     let value = parse_value(arg, slot.value_type);
@@ -596,7 +647,7 @@ fn parse_positional_arg(
         );
     } else {
         state.result.insert(field, value);
-        state.positional_idx += 1;
+        state.positional_idx = idx + 1;
     }
     Ok(())
 }
@@ -613,7 +664,7 @@ fn parse_long_option(
     if flag == "help" {
         return Ok(OptionOutcome::Help);
     }
-    let (mut name, value) = flag.find('=').map_or_else(
+    let (raw_name, value) = flag.find('=').map_or_else(
         || (flag.to_string(), None),
         |eq_pos| {
             (
@@ -622,16 +673,20 @@ fn parse_long_option(
             )
         },
     );
-    name = name.replace('_', "-");
-    let (normalized_name, negated) = name.strip_prefix("no-").map_or_else(
-        || (name.clone(), false),
-        |stripped| (stripped.to_string(), true),
-    );
-    name = normalized_name;
-    let field_name = name.replace('-', "_");
-    let Some(prop_schema) = schema.properties.get(&field_name) else {
-        return Err(unknown_long_option(&name, &schema.long_names));
-    };
+    let kebab_name = raw_name.replace('_', "-");
+    let direct_field = kebab_name.replace('-', "_");
+    let (name, field_name, negated, prop_schema) =
+        if let Some(prop_schema) = schema.properties.get(&direct_field) {
+            (kebab_name, direct_field, false, prop_schema)
+        } else if let Some(stripped) = kebab_name.strip_prefix("no-") {
+            let field = stripped.replace('-', "_");
+            let Some(prop_schema) = schema.properties.get(&field) else {
+                return Err(unknown_long_option(&kebab_name, &schema.long_names));
+            };
+            (stripped.to_string(), field, true, prop_schema)
+        } else {
+            return Err(unknown_long_option(&kebab_name, &schema.long_names));
+        };
     let parsed_value =
         parse_long_option_value(root_schema, args, i, &name, value, negated, prop_schema)?;
     insert_value(
@@ -661,7 +716,17 @@ fn parse_long_option_value(
         if negated && value.is_some() {
             anyhow::bail!("unexpected value for --no-{name}");
         }
-        return Ok(value.map_or(Value::Bool(!negated), |v| parse_value(&v, prop_type)));
+        if let Some(v) = value {
+            return Ok(parse_value(&v, prop_type));
+        }
+        if !negated
+            && let Some(next) = args.get(*i + 1)
+            && matches!(next.to_ascii_lowercase().as_str(), "true" | "false")
+        {
+            *i += 1;
+            return Ok(Value::Bool(next.eq_ignore_ascii_case("true")));
+        }
+        return Ok(Value::Bool(!negated));
     }
     let val = value.or_else(|| {
         *i += 1;
@@ -669,7 +734,7 @@ fn parse_long_option_value(
     });
     val.map_or_else(
         || anyhow::bail!("missing value for --{name}"),
-        |v| Ok(parse_value(&v, prop_type)),
+        |v| Ok(parse_option_value(root_schema, prop_schema, &v)),
     )
 }
 
@@ -697,11 +762,30 @@ fn parse_short_options(
         cluster = &cluster[..eq_pos];
     }
 
+    if cluster.is_empty() {
+        anyhow::bail!("unknown option: {arg}");
+    }
+
     let mut chars = cluster.chars().peekable();
     while let Some(ch) = chars.next() {
-        // `h` is reserved: no field is given it as a short option.
+        // `h` is reserved: a standalone `-h` or a cluster whose remaining
+        // characters are valid boolean short flags requests help, never a bare
+        // word like `-hello`.
         if ch == 'h' {
-            return Ok(OptionOutcome::Help);
+            let rest_valid_bools = value_from_eq.is_none()
+                && chars.clone().all(|other| {
+                    other == 'h'
+                        || short_to_field
+                            .get(&other)
+                            .and_then(|field| properties.get(field))
+                            .is_some_and(|prop| {
+                                get_instance_type(root_schema, prop) == Some("boolean")
+                            })
+                });
+            if rest_valid_bools {
+                return Ok(OptionOutcome::Help);
+            }
+            anyhow::bail!("unknown option: {arg}");
         }
         let field_name = short_to_field
             .get(&ch)
@@ -756,7 +840,7 @@ fn parse_short_options(
                 .ok_or_else(|| anyhow::anyhow!("missing value for -{ch}"))?
         };
 
-        let parsed = parse_value(&value, prop_type);
+        let parsed = parse_option_value(root_schema, prop_schema, &value);
         insert_value(root_schema, result, &field_name, parsed, prop_schema);
         break;
     }
@@ -811,7 +895,7 @@ fn get_instance_type<'a>(root_schema: &'a Value, schema: &'a Value) -> Option<&'
             None
         }
 
-        // No direct type - try anyOf/oneOf (older schemars or complex types)
+        // No direct type - try anyOf/oneOf (older schemars or Option<RefStruct>)
         None => {
             let variants = schema
                 .get("anyOf")
@@ -819,7 +903,7 @@ fn get_instance_type<'a>(root_schema: &'a Value, schema: &'a Value) -> Option<&'
                 .and_then(Value::as_array)?;
 
             for variant in variants {
-                if let Some(t) = variant.get("type").and_then(Value::as_str)
+                if let Some(t) = get_instance_type(root_schema, variant)
                     && t != "null"
                 {
                     return Some(t);
@@ -856,6 +940,32 @@ fn resolve_local_ref<'a>(root_schema: &'a Value, reference: &str) -> Option<&'a 
     Some(current)
 }
 
+/// Parses an option value using the property's full schema, respecting `items`
+/// for repeatable array options so `Vec<String>` values like `8080`, `true`,
+/// `null`, or `[]` stay strings rather than failing or vanishing.
+fn parse_option_value(root_schema: &Value, prop_schema: &Value, s: &str) -> Value {
+    let prop_type = get_instance_type(root_schema, prop_schema);
+    if prop_type == Some("array") {
+        let item_type = resolved_schema(root_schema, prop_schema)
+            .get("items")
+            .and_then(|items| get_instance_type(root_schema, items));
+        return match item_type {
+            Some("string") => Value::Array(vec![Value::String(s.to_string())]),
+            Some("integer" | "number" | "boolean") => {
+                if s.starts_with('[')
+                    && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(s)
+                {
+                    return Value::Array(items);
+                }
+                Value::Array(vec![parse_value(s, item_type)])
+            }
+            _ => serde_json::from_str(s)
+                .unwrap_or_else(|_| Value::Array(vec![Value::String(s.to_string())])),
+        };
+    }
+    parse_value(s, prop_type)
+}
+
 /// Parses a string value according to expected type.
 fn parse_value(s: &str, expected_type: Option<&str>) -> Value {
     match expected_type {
@@ -883,6 +993,35 @@ fn parse_value(s: &str, expected_type: Option<&str>) -> Value {
     }
 }
 
+/// Generates help text for `args` against `schema`.
+///
+/// For a tagged enum invoked as `<cmd> <subcommand> --help`, renders that
+/// subcommand's own positional arguments and options instead of the top-level
+/// subcommand list.
+#[must_use]
+pub fn schema_to_help_for(schema: &Value, args: &[String]) -> String {
+    let terminated = args.first().map(std::string::String::as_str) == Some("--");
+    let args = if terminated { &args[1..] } else { args };
+    if let Some(variants) = schema.get("oneOf").and_then(Value::as_array)
+        && let Some(tag) = find_serde_tag(schema)
+        && let Some(first) = args.first()
+        && first != "-h"
+        && first != "--help"
+    {
+        for variant in variants {
+            let resolved = resolved_schema(schema, variant);
+            if let Some(name) = get_variant_name(resolved, &tag)
+                && subcommand_matches(&name, first)
+            {
+                let mut variant_schema = resolved.clone();
+                remove_field(&mut variant_schema, &tag);
+                return schema_to_help_with_root(schema, &variant_schema);
+            }
+        }
+    }
+    schema_to_help(schema)
+}
+
 /// Generates help text from a JSON schema.
 ///
 /// # Panics
@@ -890,6 +1029,10 @@ fn parse_value(s: &str, expected_type: Option<&str>) -> Value {
 /// Panics if the compiled help template fails to render.
 #[must_use]
 pub fn schema_to_help(schema: &Value) -> String {
+    schema_to_help_with_root(schema, schema)
+}
+
+fn schema_to_help_with_root(root_schema: &Value, schema: &Value) -> String {
     // The schema's title is the argument struct's Rust type name, which is
     // no part of the command line; only the description is shown.
     let description = schema.get("description").and_then(Value::as_str);
@@ -907,9 +1050,10 @@ pub fn schema_to_help(schema: &Value) -> String {
             variants
                 .iter()
                 .filter_map(|variant| {
+                    let resolved = resolved_schema(root_schema, variant);
                     Some(SubcommandHelp {
-                        name: get_variant_name(variant, &tag)?,
-                        description: variant.get("description").and_then(Value::as_str),
+                        name: get_variant_name(resolved, &tag)?,
+                        description: resolved.get("description").and_then(Value::as_str),
                     })
                 })
                 .collect(),
@@ -924,13 +1068,13 @@ pub fn schema_to_help(schema: &Value) -> String {
         // Show positional usage: the fields bare words bind to, optional
         // ones in brackets.
         let required_names: Vec<String> = required.iter().map(|n| (*n).to_string()).collect();
-        let positional_names = positional_fields(schema, props, &required_names);
+        let positional_names = positional_fields(root_schema, props, &required_names);
         let positionals = positional_names
             .iter()
             .map(|name| PositionalUsage {
                 name: name.replace('_', "-"),
                 required: required.contains(&name.as_str()),
-                variadic: is_array_field(schema, props, name),
+                variadic: is_array_field(root_schema, props, name),
             })
             .collect();
         // Show required array fields that are not positional as repeatable
@@ -938,7 +1082,7 @@ pub fn schema_to_help(schema: &Value) -> String {
         let repeatable = required
             .iter()
             .filter(|n| {
-                is_array_field(schema, props, n) && !positional_names.iter().any(|p| p == **n)
+                is_array_field(root_schema, props, n) && !positional_names.iter().any(|p| p == **n)
             })
             .map(|n| n.replace('_', "-"))
             .collect();
@@ -950,7 +1094,7 @@ pub fn schema_to_help(schema: &Value) -> String {
                 flag: name.replace('_', "-"),
                 // A positional argument is given as a bare word, never as a flag.
                 positional: positional_names.iter().any(|positional| positional == name),
-                array: get_instance_type(prop, prop) == Some("array"),
+                array: get_instance_type(root_schema, prop) == Some("array"),
                 required: required.contains(&name.as_str()),
                 short: field_to_short.get(name).copied(),
                 description: prop.get("description").and_then(Value::as_str),
@@ -1044,7 +1188,7 @@ pub fn flatten_args_to_cli(args: &std::collections::HashMap<String, Value>) -> V
         .iter()
         .filter_map(|arg| arg.strip_prefix("--"))
         .filter_map(|name| name.split('=').next())
-        .map(str::to_string)
+        .map(|name| name.replace('_', "-"))
         .collect();
 
     let mut keys = args
@@ -1404,6 +1548,224 @@ Options:
                 "name": "worker-1",
                 "message": "- item one\n--help\n- item two",
             })
+        );
+    }
+
+    #[test]
+    fn repeatable_string_array_keeps_numeric_boolean_null_and_bracket_values_as_strings() {
+        #[derive(Debug, Deserialize, JsonSchema, PartialEq)]
+        struct Options {
+            option: Vec<String>,
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(Options)).expect("schema");
+        let parsed = super::cli_to_json(
+            &schema,
+            &words(&[
+                "--option", "8080", "--option", "true", "--option", "false", "--option", "null",
+                "--option", "[]",
+            ]),
+        )
+        .expect("parses");
+        let args: Options = serde_json::from_value(parsed).expect("deserializes");
+        assert_eq!(args.option, vec!["8080", "true", "false", "null", "[]"]);
+    }
+
+    #[test]
+    fn boolean_flag_consumes_explicit_true_false_but_leaves_positional_alone() {
+        #[derive(Debug, Deserialize, JsonSchema, PartialEq)]
+        struct TaskLike {
+            name: String,
+            #[serde(default)]
+            needs_network: bool,
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(TaskLike)).expect("schema");
+
+        let explicit_false: TaskLike = serde_json::from_value(
+            super::cli_to_json(&schema, &words(&["nightly", "--needs-network", "false"]))
+                .expect("parses"),
+        )
+        .expect("deserializes");
+        assert_eq!(
+            explicit_false,
+            TaskLike {
+                name: "nightly".to_string(),
+                needs_network: false,
+            }
+        );
+
+        let bare_flag_before_positional: TaskLike = serde_json::from_value(
+            super::cli_to_json(&schema, &words(&["--needs-network", "nightly"])).expect("parses"),
+        )
+        .expect("deserializes");
+        assert_eq!(
+            bare_flag_before_positional,
+            TaskLike {
+                name: "nightly".to_string(),
+                needs_network: true,
+            }
+        );
+    }
+
+    #[test]
+    fn named_positional_flag_is_not_overwritten_by_later_bare_positional() {
+        #[derive(Debug, Deserialize, JsonSchema, PartialEq)]
+        struct TwoPos {
+            #[schemars(extend("x-positional" = true))]
+            first: String,
+            #[schemars(extend("x-positional" = true))]
+            second: String,
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(TwoPos)).expect("schema");
+        let parsed: TwoPos = serde_json::from_value(
+            super::cli_to_json(&schema, &words(&["--first", "one", "two"])).expect("parses"),
+        )
+        .expect("deserializes");
+        assert_eq!(
+            parsed,
+            TwoPos {
+                first: "one".to_string(),
+                second: "two".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn literal_no_prefix_property_wins_over_boolean_negation() {
+        #[derive(Debug, Deserialize, JsonSchema, PartialEq)]
+        struct CacheArgs {
+            #[serde(default)]
+            no_cache: bool,
+            #[serde(default)]
+            verbose: bool,
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(CacheArgs)).expect("schema");
+        let parsed: CacheArgs = serde_json::from_value(
+            super::cli_to_json(&schema, &words(&["--no-cache", "--no-verbose"])).expect("parses"),
+        )
+        .expect("deserializes");
+        assert_eq!(
+            parsed,
+            CacheArgs {
+                no_cache: true,
+                verbose: false,
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_short_flags_error_instead_of_printing_help_or_accepting_empty() {
+        let schema = serde_json::to_value(schemars::schema_for!(Args)).expect("schema");
+        assert!(!requests_help(Some(&schema), &words(&["-hello"])));
+        assert!(super::cli_to_json(&schema, &words(&["-hello"])).is_err());
+        assert!(super::cli_to_json(&schema, &words(&["-=foo"])).is_err());
+    }
+
+    #[test]
+    fn tagged_enum_handles_refs_underscore_hyphen_and_default_subcommand() {
+        #[derive(Debug, Deserialize, JsonSchema, PartialEq)]
+        #[serde(rename_all = "snake_case")]
+        enum Kind {
+            Alpha,
+            Beta,
+        }
+        #[derive(Debug, Deserialize, JsonSchema, PartialEq)]
+        struct Filter {
+            tag: String,
+        }
+        #[derive(Debug, Deserialize, JsonSchema, PartialEq)]
+        #[serde(tag = "action", rename_all = "snake_case")]
+        #[schemars(extend("x-default-subcommand" = "read"))]
+        enum Defaulted {
+            /// Read entries.
+            Read {
+                #[serde(default)]
+                all: bool,
+                #[serde(default)]
+                kind: Option<Kind>,
+                #[serde(default)]
+                filter: Option<Filter>,
+            },
+            /// Link a blocked-by dependency.
+            BlockedBy { number: u64 },
+        }
+
+        let schema = serde_json::to_value(schemars::schema_for!(Defaulted)).expect("schema");
+        assert_eq!(
+            serde_json::from_value::<Defaulted>(
+                super::cli_to_json(&schema, &words(&[])).expect("bare")
+            )
+            .expect("de"),
+            Defaulted::Read {
+                all: false,
+                kind: None,
+                filter: None,
+            }
+        );
+        assert_eq!(
+            serde_json::from_value::<Defaulted>(
+                super::cli_to_json(
+                    &schema,
+                    &words(&["--all", "--kind", "alpha", "--filter", r#"{"tag":"v1"}"#])
+                )
+                .expect("flags")
+            )
+            .expect("de"),
+            Defaulted::Read {
+                all: true,
+                kind: Some(Kind::Alpha),
+                filter: Some(Filter {
+                    tag: "v1".to_string()
+                }),
+            }
+        );
+        assert_eq!(
+            serde_json::from_value::<Defaulted>(
+                super::cli_to_json(&schema, &words(&["blocked-by", "42"])).expect("hyphen")
+            )
+            .expect("de"),
+            Defaulted::BlockedBy { number: 42 }
+        );
+        assert_eq!(
+            serde_json::from_value::<Defaulted>(
+                super::cli_to_json(&schema, &words(&["blocked_by", "42"])).expect("underscore")
+            )
+            .expect("de"),
+            Defaulted::BlockedBy { number: 42 }
+        );
+
+        let sub_help = super::schema_to_help_for(&schema, &words(&["blocked-by", "--help"]));
+        assert!(sub_help.contains("<number>"), "{sub_help}");
+        assert!(!sub_help.contains("Subcommands:"), "{sub_help}");
+    }
+
+    #[test]
+    fn flatten_args_normalizes_underscore_and_hyphen_for_declared_options() {
+        let mut wire = std::collections::HashMap::new();
+        wire.insert(
+            "args".to_string(),
+            serde_json::json!(["--my_field", "explicit"]),
+        );
+        wire.insert(
+            "my_field".to_string(),
+            Value::String("from-stdin".to_string()),
+        );
+        assert_eq!(
+            flatten_args_to_cli(&wire),
+            words(&["--my_field", "explicit"])
+        );
+
+        let mut wire_hyphen = std::collections::HashMap::new();
+        wire_hyphen.insert(
+            "args".to_string(),
+            serde_json::json!(["--my-field", "explicit"]),
+        );
+        wire_hyphen.insert(
+            "my_field".to_string(),
+            Value::String("from-stdin".to_string()),
+        );
+        assert_eq!(
+            flatten_args_to_cli(&wire_hyphen),
+            words(&["--my-field", "explicit"])
         );
     }
 }

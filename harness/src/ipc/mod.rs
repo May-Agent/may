@@ -24,7 +24,8 @@ pub type SessionShell = Shell<Arc<AnyExecutor>>;
 
 pub use bridge::{CommandBridge, RegistrySlot, ShellSlot};
 pub use cli::{
-    POSITIONAL_KEYWORD, STDIN_KEYWORD, cli_to_json, schema_to_help, validate_positional_layout,
+    DEFAULT_SUBCOMMAND_KEYWORD, POSITIONAL_KEYWORD, STDIN_KEYWORD, cli_to_json, schema_to_help,
+    schema_to_help_for, validate_positional_layout,
 };
 pub use command_set::{AnyCommandSet, CommandSet};
 pub use payload::{

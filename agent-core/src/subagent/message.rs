@@ -23,7 +23,9 @@ use crate::task_wake::{SessionPrompts, TaskWakeError};
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendMessageArgs {
-    /// The follow-up the main agent reads at its next turn boundary.
+    /// The follow-up the main agent reads at its next turn boundary. Pass
+    /// inline or pass `-` to read from stdin (`< file`, `<<'EOF'`, or a pipe).
+    #[schemars(extend("x-positional" = true, "x-stdin" = "explicit"))]
     pub message: String,
 }
 
