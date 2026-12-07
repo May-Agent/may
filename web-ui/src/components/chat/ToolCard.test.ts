@@ -1,22 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { TurnToolState } from '../../lib/stream/reducer';
-import type { ToolSummary } from '../../lib/types';
-
-function firstLine(text: string): string {
-  const nl = text.indexOf('\n');
-  return nl === -1 ? text : text.slice(0, nl);
-}
-
-// Mirror of `ToolCard.tsx::pickPrimaryLabel` terminal branch. The frontend
-// reads tool.summary directly (backend projects it via partial-json-fixer).
-// This test MUST fail if anyone flips script before description — that swap
-// silently broke the entire summary chip (regression seen 2026-04).
-function pickTerminalLabel(tool: TurnToolState, fallback: string): string {
-  const s = tool.summary ?? {};
-  if (s.description) return s.description;
-  if (s.script) return firstLine(s.script);
-  return fallback;
-}
+import type { CommandReading, ToolSummary } from '../../lib/types';
+import { pickPrimaryLabel } from '../../lib/toolLabel';
 
 function fakeTool(summary: ToolSummary): TurnToolState {
   return {
@@ -31,14 +16,55 @@ function fakeTool(summary: ToolSummary): TurnToolState {
 }
 
 describe('pickPrimaryLabel — terminal variant', () => {
+  test('whole-command reading summary wins over model description', () => {
+    const reading: CommandReading = {
+      steps: [
+        {
+          link: 'start',
+          line: 'Search for "foo" in src',
+          intent: { kind: 'search', tool: 'rg', pattern: 'foo', paths: ['src'] },
+        },
+        { link: 'pipe', line: 'head -20', intent: { kind: 'unknown', source: 'head -20' } },
+      ],
+      summary: {
+        line: 'Search for "foo" in src',
+        intent: { kind: 'search', tool: 'rg', pattern: 'foo', paths: ['src'] },
+      },
+    };
+    const t = fakeTool({
+      description: 'Search codebase',
+      script: 'rg foo src | head -20',
+      reading,
+    });
+    expect(pickPrimaryLabel(t, 'Running')).toBe('Search for "foo" in src');
+  });
+
+  test('compound script without whole-command summary keeps model description', () => {
+    const reading: CommandReading = {
+      steps: [
+        {
+          link: 'start',
+          line: 'Run git log',
+          intent: { kind: 'git', subcommand: 'log' },
+        },
+        { link: 'then', line: 'echo done', intent: { kind: 'unknown', source: 'echo done' } },
+      ],
+      summary: null,
+    };
+    const t = fakeTool({
+      description: 'Inspect git history',
+      script: 'git log -5; echo done',
+      reading,
+    });
+    expect(pickPrimaryLabel(t, 'Running')).toBe('Inspect git history');
+  });
+
   test('description wins once present', () => {
     const t = fakeTool({ description: 'Check time', script: 'date' });
-    expect(pickTerminalLabel(t, 'Running')).toBe('Check time');
+    expect(pickPrimaryLabel(t, 'Running')).toBe('Check time');
   });
 
   test('description keeps winning across the streaming lifetime', () => {
-    // Frames the BACKEND would emit as the summary projection grows.
-    // Each frame represents tool.summary at that point in the stream.
     const frames: ToolSummary[] = [
       {},
       { description: 'Get' },
@@ -47,25 +73,24 @@ describe('pickPrimaryLabel — terminal variant', () => {
       { description: 'Get current time', script: 'date +%s' },
     ];
     const labels = frames.map((summary) =>
-      pickTerminalLabel(fakeTool(summary), 'Running a task'),
+      pickPrimaryLabel(fakeTool(summary), 'Running a task'),
     );
     expect(labels[0]).toBe('Running a task');
     expect(labels[1]).toBe('Get');
     expect(labels[2]).toBe('Get current time');
     expect(labels[3]).toBe('Get current time');
     expect(labels[4]).toBe('Get current time');
-    // No frame is allowed to surface the raw script as a label.
     expect(labels).not.toContain('date');
     expect(labels).not.toContain('date +%s');
   });
 
   test('falls back to first line of script when description is absent', () => {
     const t = fakeTool({ script: 'set -e\ndate +%s' });
-    expect(pickTerminalLabel(t, 'Running')).toBe('set -e');
+    expect(pickPrimaryLabel(t, 'Running')).toBe('set -e');
   });
 
   test('falls back to variant label when summary is empty', () => {
     const t = fakeTool({});
-    expect(pickTerminalLabel(t, 'Running a task')).toBe('Running a task');
+    expect(pickPrimaryLabel(t, 'Running a task')).toBe('Running a task');
   });
 });

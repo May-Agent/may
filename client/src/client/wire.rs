@@ -991,7 +991,7 @@ mod tests {
         assert!(matches!(
             back,
             SessionAgentBody::ToolReading { ref call_id, ref reading }
-                if call_id == "t1" && reading.recognises_any()
+                if call_id == "t1" && reading.summary().is_some()
         ));
     }
 

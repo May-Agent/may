@@ -2,67 +2,59 @@ import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { CommandReading, PersistedPermissionRequest } from '../../lib/types';
 import { PermissionBody } from '../interactions/PermissionBody';
-import { recognisesAny } from '../../lib/commandReading';
+import { editFilesOf, wholeSummary } from '../../lib/commandReading';
 import { CommandReadingView } from './CommandReadingView';
 
 // Readings as the daemon serializes them (`command_reading` in the Rust crate).
-const edit: CommandReading = {
-  steps: [
+const editIntent = {
+  kind: 'edit' as const,
+  files: [
     {
-      link: 'start',
-      line: 'Edit 2 files',
-      intent: {
-        kind: 'edit',
-        files: [
+      path: 'src/a.rs',
+      change: {
+        kind: 'update' as const,
+        hunks: [
           {
-            path: 'src/a.rs',
-            change: {
-              kind: 'update',
-              hunks: [
-                {
-                  anchor: 'fn main',
-                  lines: [
-                    { op: 'context', text: 'keep', old: 1, new: 1 },
-                    { op: 'removed', text: 'old line', old: 2 },
-                    { op: 'added', text: 'new line', new: 2 },
-                  ],
-                },
-              ],
-            },
-          },
-          {
-            path: 'b.txt',
-            change: { kind: 'add', lines: [{ op: 'added', text: 'one', new: 1 }] },
+            anchor: 'fn main',
+            lines: [
+              { op: 'context' as const, text: 'keep', old: 1, new: 1 },
+              { op: 'removed' as const, text: 'old line', old: 2 },
+              { op: 'added' as const, text: 'new line', new: 2 },
+            ],
           },
         ],
       },
     },
+    {
+      path: 'b.txt',
+      change: { kind: 'add' as const, lines: [{ op: 'added' as const, text: 'one', new: 1 }] },
+    },
   ],
 };
 
-const read: CommandReading = {
-  steps: [
-    {
-      link: 'start',
-      line: 'Read src/lib.rs',
-      intent: { kind: 'read', path: 'src/lib.rs', range: { kind: 'whole' } },
-    },
-  ],
+const edit: CommandReading = {
+  steps: [{ link: 'start', line: 'Edit 2 files', intent: editIntent }],
+  summary: { line: 'Edit 2 files', intent: editIntent },
+};
+
+const searchIntent = {
+  kind: 'search' as const,
+  tool: 'rg',
+  pattern: 'fn main',
+  paths: ['src'],
 };
 
 const search: CommandReading = {
   steps: [
-    {
-      link: 'start',
-      line: 'Search for "fn main" in src',
-      intent: { kind: 'search', tool: 'rg', pattern: 'fn main', paths: ['src'] },
-    },
+    { link: 'start', line: 'Search for "fn main" in src', intent: searchIntent },
+    { link: 'pipe', line: 'head -20', intent: { kind: 'unknown', source: 'head -20' } },
   ],
+  summary: { line: 'Search for "fn main" in src', intent: searchIntent },
 };
 
-const mixed: CommandReading = {
+const compound: CommandReading = {
   steps: [
-    ...search.steps,
+    { link: 'start', line: 'Search for "fn main" in src', intent: searchIntent },
     { link: 'pipe', line: 'wc -l', intent: { kind: 'unknown', source: 'wc -l' } },
     {
       link: 'and',
@@ -70,16 +62,18 @@ const mixed: CommandReading = {
       intent: { kind: 'build', tool: 'cargo', subcommand: 'test' },
     },
   ],
+  summary: null,
 };
 
 const unrecognised: CommandReading = {
   steps: [{ link: 'start', line: 'echo hi', intent: { kind: 'unknown', source: 'echo hi' } }],
+  summary: null,
 };
 
 const html = (reading: CommandReading) => renderToStaticMarkup(<CommandReadingView reading={reading} />);
 
 describe('CommandReadingView', () => {
-  test('an edit shows each file with a line-numbered diff', () => {
+  test('an edit shows each file with a line-numbered diff and no link markers', () => {
     const markup = html(edit);
     const plain = markup.replace(/<[^>]+>/g, '');
     expect(plain).toContain('Edited src/a.rs');
@@ -88,47 +82,39 @@ describe('CommandReadingView', () => {
     expect(markup).toContain('old line');
     expect(markup).toContain('data-op="removed"');
     expect(markup).toContain('data-op="added"');
-    // the removed line keeps its old number, the added line its new one
     expect(markup).toContain('>2</span><span');
     expect(markup).toContain('>new line<');
+    expect(plain).not.toContain('&&');
+    expect(plain).not.toContain('| $');
   });
 
   test('a deleted file shows Deleted <path>', () => {
+    const deletedIntent = {
+      kind: 'edit' as const,
+      files: [{ path: 'stale.txt', change: { kind: 'delete' as const } }],
+    };
     const deleted: CommandReading = {
-      steps: [
-        {
-          link: 'start',
-          line: 'Delete stale.txt',
-          intent: {
-            kind: 'edit',
-            files: [{ path: 'stale.txt', change: { kind: 'delete' } }],
-          },
-        },
-      ],
+      steps: [{ link: 'start', line: 'Delete stale.txt', intent: deletedIntent }],
+      summary: { line: 'Delete stale.txt', intent: deletedIntent },
     };
     const plain = html(deleted).replace(/<[^>]+>/g, '');
     expect(plain).toContain('Deleted stale.txt');
     expect(plain).not.toContain('Delete stale.txt');
   });
 
-  test('a read and a search show one line in plain words', () => {
-    expect(html(read)).toContain('Read src/lib.rs');
-    expect(html(search)).toContain('Search for &quot;fn main&quot; in src');
+  test('non-edit and compound readings do not render step-by-step lists', () => {
+    expect(html(search)).toBe('');
+    expect(html(compound)).toBe('');
+    expect(html(unrecognised)).toBe('');
   });
 
-  test('a pipeline shows its parts, an unknown part as its raw command', () => {
-    const markup = html(mixed);
-    expect(markup).toContain('Search for &quot;fn main&quot; in src');
-    expect(markup).toContain('$ wc -l');
-    expect(markup).toContain('Run cargo test');
-    expect(markup).toContain('>|<');
-    expect(markup).toContain('>&amp;&amp;<');
-  });
-
-  test('a reading recognises something only when a step is not unknown', () => {
-    expect(recognisesAny(mixed)).toBe(true);
-    expect(recognisesAny(unrecognised)).toBe(false);
-    expect(recognisesAny(undefined)).toBe(false);
+  test('helpers recognise only whole-command summaries and edits', () => {
+    expect(wholeSummary(search)?.line).toBe('Search for "fn main" in src');
+    expect(editFilesOf(search)).toBeNull();
+    expect(editFilesOf(edit)).toHaveLength(2);
+    expect(wholeSummary(compound)).toBeNull();
+    expect(wholeSummary(unrecognised)).toBeNull();
+    expect(wholeSummary(undefined)).toBeNull();
   });
 });
 
@@ -154,11 +140,28 @@ describe('PermissionBody', () => {
     expect(markup.replace(/<[^>]+>/g, '')).not.toContain('Edited src/a.rs');
   });
 
-  test('a request nothing recognised shows its script', () => {
+  test('a whole-command search shows its single-line summary above the raw script', () => {
     const markup = renderToStaticMarkup(
-      <PermissionBody request={{ ...request, script: 'echo hi', reading: unrecognised }} showScript={false} />,
+      <PermissionBody
+        request={{ ...request, script: 'rg -n "fn main" src | head -20', reading: search }}
+        showScript={false}
+      />,
     );
-    // The script highlights as bash; compare the text, not the markup.
-    expect(markup.replace(/<[^>]+>/g, '')).toContain('echo hi');
+    const plain = markup.replace(/<[^>]+>/g, '');
+    expect(plain).toContain('Search for &quot;fn main&quot; in src');
+    expect(plain).toContain('rg -n &quot;fn main&quot; src | head -20');
+    expect(plain).not.toContain('| $ head');
+  });
+
+  test('a compound or unrecognised script shows the raw script without step markers', () => {
+    const markup = renderToStaticMarkup(
+      <PermissionBody
+        request={{ ...request, script: 'rg -n "fn main" src | wc -l && cargo test', reading: compound }}
+        showScript={false}
+      />,
+    );
+    const plain = markup.replace(/<[^>]+>/g, '');
+    expect(plain).toContain('rg -n &quot;fn main&quot; src | wc -l &amp;&amp; cargo test');
+    expect(plain).not.toContain('$ wc -l');
   });
 });

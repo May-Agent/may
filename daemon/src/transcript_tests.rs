@@ -260,7 +260,7 @@ async fn a_stored_terminal_call_carries_its_reading() {
     let page = page(&router, "").await;
     let entries = page["entries"].as_array().expect("entries");
     let wanted = serde_json::to_value(&live).unwrap();
-    assert!(live.recognises_any());
+    assert!(live.summary().is_some());
     assert_eq!(entries[0]["reading"], wanted);
 }
 

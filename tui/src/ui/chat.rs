@@ -27,8 +27,8 @@ use super::markdown;
 use super::streaming_markdown::{IMAGE_HEIGHT, IncrementalMarkdown};
 use crate::state::CompactionMeter;
 use may_protocol::command_reading::{
-    Card, CommandReading, DiffLine, DiffOp, FileChange, FileEdit, Intent, Link, RowChangeKind,
-    RowView, SubagentState,
+    Card, CommandReading, DiffLine, DiffOp, FileChange, FileEdit, RowChangeKind, RowView,
+    SubagentState,
 };
 use may_protocol::context_report::ContextReport;
 use may_protocol::task_rows::{TaskRow, TaskSection};
@@ -5092,6 +5092,7 @@ fn tool_header_line<'a>(
             mode,
             location,
             interpreter,
+            reading,
             diffs,
             ..
         } => {
@@ -5134,7 +5135,11 @@ fn tool_header_line<'a>(
                             .patch(selection_style),
                     ));
                 }
-                spans.push(Span::styled(description.clone(), selection_style));
+                let headline = reading
+                    .as_ref()
+                    .and_then(CommandReading::summary)
+                    .map_or(description.as_str(), |summary| summary.line.as_str());
+                spans.push(Span::styled(headline.to_owned(), selection_style));
             }
             // File changes the call caused, as a compact badge: which
             // files and how many lines, never the patch itself — the
@@ -5347,16 +5352,18 @@ fn render_tool_inline_at<'a>(
                 push_tool_call_image(lines, output.as_ref(), images_supported, image_positions);
                 return;
             }
-            // A script May recognises shows as what it does; one it does
-            // not shows as the script, as before.
-            let recognised = reading.as_ref().filter(|reading| reading.recognises_any());
-            let mut command_rows = if recognised.is_some() {
+            // A whole-command file edit renders as a syntax-highlighted diff;
+            // every other call expands to its highlighted raw script.
+            let edit_reading = reading
+                .as_ref()
+                .filter(|reading| reading.edit_files().is_some());
+            let mut command_rows = if edit_reading.is_some() {
                 Vec::new()
             } else {
                 highlighting.spans(interpreter_syntax(*interpreter), command)
             }
             .into_iter();
-            if let Some(reading) = recognised {
+            if let Some(reading) = edit_reading {
                 lines.extend(reading_lines(
                     reading,
                     selection_style,
@@ -5853,17 +5860,6 @@ fn render_pipeline_inline(
     }
 }
 
-/// What joins a step to the one before it.
-const fn link_marker(link: Link) -> &'static str {
-    match link {
-        Link::Start => "",
-        Link::Pipe => "| ",
-        Link::And => "&& ",
-        Link::Or => "|| ",
-        Link::Then => "; ",
-    }
-}
-
 /// Rows of the summary a subagent card shows folded.
 const CARD_SUMMARY_CHARS: usize = 160;
 
@@ -6041,9 +6037,8 @@ const DIFF_CODE_FG: Color = Color::Rgb(192, 197, 206);
 /// Minimum column width for right-aligned diff line numbers.
 const MIN_DIFF_LINE_NUM_WIDTH: usize = 3;
 
-/// The rows a recognised script renders as: one line per step in plain
-/// words (an unknown step as its raw command), and a syntax-highlighted,
-/// line-numbered diff under every edit.
+/// Renders a whole-command file-edit reading as syntax-highlighted,
+/// line-numbered diffs; empty when `reading` is not a whole-command edit.
 #[must_use]
 pub fn reading_lines(
     reading: &CommandReading,
@@ -6056,7 +6051,6 @@ pub fn reading_lines(
         selection_style,
         highlighting,
         tilde_root,
-        false,
         EDIT_PREVIEW_ROWS,
     )
 }
@@ -6065,37 +6059,25 @@ pub fn reading_lines(
 /// running syntax highlighting or inline diff refinement.
 #[must_use]
 pub fn reading_line_count(reading: &CommandReading) -> usize {
+    let Some(files) = reading.edit_files() else {
+        return 0;
+    };
     let mut rows = 0usize;
     let mut diff_rows = 0usize;
-    for step in &reading.steps {
-        match &step.intent {
-            Intent::Unknown { source } => {
-                rows += source.lines().count().max(1);
-            }
-            Intent::Edit { files } => {
-                if files.len() > 1 {
-                    rows += 1;
-                }
-                for file in files {
-                    rows += 1;
-                    for (anchor, hunk_rows) in file_hunks(&file.change) {
-                        if anchor.is_some() && diff_rows < EDIT_PREVIEW_ROWS {
-                            rows += 1;
-                        }
-                        for _ in hunk_rows {
-                            if diff_rows == EDIT_PREVIEW_ROWS {
-                                rows += 1;
-                            }
-                            diff_rows += 1;
-                            if diff_rows <= EDIT_PREVIEW_ROWS {
-                                rows += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {
+    for file in files {
+        rows += 1;
+        for (anchor, hunk_rows) in file_hunks(&file.change) {
+            if anchor.is_some() && diff_rows < EDIT_PREVIEW_ROWS {
                 rows += 1;
+            }
+            for _ in hunk_rows {
+                if diff_rows == EDIT_PREVIEW_ROWS {
+                    rows += 1;
+                }
+                diff_rows += 1;
+                if diff_rows <= EDIT_PREVIEW_ROWS {
+                    rows += 1;
+                }
             }
         }
     }
@@ -6104,7 +6086,7 @@ pub fn reading_line_count(reading: &CommandReading) -> usize {
 
 /// What a finished, collapsed call keeps of its edits: each file and a
 /// compact diff preview capped at [`DIFF_PREVIEW_LINES`] rows. Empty when
-/// the script edits nothing.
+/// the script is not a whole-command edit.
 #[must_use]
 pub fn edit_preview_lines(
     reading: &CommandReading,
@@ -6117,7 +6099,6 @@ pub fn edit_preview_lines(
         selection_style,
         highlighting,
         tilde_root,
-        true,
         DIFF_PREVIEW_LINES,
     )
 }
@@ -6127,105 +6108,39 @@ fn reading_rows(
     selection_style: Style,
     highlighting: &super::highlight::Highlighting,
     tilde_root: Option<&std::path::Path>,
-    edits_only: bool,
     max_diff_rows: usize,
 ) -> Vec<Line<'static>> {
-    let dim = Style::default().fg(Color::DarkGray);
+    let Some(files) = reading.edit_files() else {
+        return Vec::new();
+    };
     let mut lines = Vec::new();
-    let total_diff_rows: usize = reading
-        .steps
+    let total_diff_rows: usize = files
         .iter()
-        .filter_map(|step| match &step.intent {
-            Intent::Edit { files } => Some(files),
-            _ => None,
-        })
-        .flatten()
         .flat_map(|file| file_hunks(&file.change))
         .map(|(_, rows)| rows.len())
         .sum();
     let mut diff_rows = 0;
-    for step in &reading.steps {
-        if edits_only && !matches!(step.intent, Intent::Edit { .. }) {
-            continue;
-        }
-        let marker_text = if edits_only {
-            ""
-        } else {
-            link_marker(step.link)
-        };
-        let marker = Span::styled(marker_text, dim.patch(selection_style));
-        if let Intent::Unknown { source } = &step.intent {
-            let mut rows = source.lines();
-            let first = rows.next().unwrap_or_default();
-            lines.push(Line::from(vec![
-                marker,
-                Span::styled("$ ", dim.patch(selection_style)),
-                Span::styled(
-                    first.to_string(),
-                    Style::default().fg(Color::Yellow).patch(selection_style),
-                ),
-            ]));
-            for row in rows {
-                lines.push(Line::from(Span::styled(
-                    format!("│ {row}"),
-                    dim.patch(selection_style),
-                )));
-            }
-            continue;
-        }
-        if let Intent::Edit { files } = &step.intent {
-            let single_file = files.len() == 1;
-            if !edits_only && !single_file {
-                lines.push(Line::from(vec![
-                    marker.clone(),
-                    Span::styled(
-                        step.line.clone(),
-                        Style::default().fg(Color::Cyan).patch(selection_style),
-                    ),
-                ]));
-            }
-            for file in files {
-                let header_marker =
-                    (!edits_only && single_file && !marker_text.is_empty()).then(|| marker.clone());
-                lines.push(file_heading_line(
-                    file,
-                    header_marker,
-                    tilde_root,
-                    selection_style,
-                ));
-                let body = render_file_diff_body(
-                    file,
-                    highlighting,
-                    selection_style,
-                    &mut diff_rows,
-                    max_diff_rows,
-                    total_diff_rows,
-                );
-                let last_idx = body.len().saturating_sub(1);
-                let rail_style = Style::default()
-                    .fg(Color::DarkGray)
-                    .bg(Color::Reset)
-                    .patch(selection_style);
-                for (idx, (row_spans, row_bg)) in body.into_iter().enumerate() {
-                    let rail = if idx == last_idx { "└ " } else { "│ " };
-                    let mut spans = Vec::with_capacity(row_spans.len() + 1);
-                    spans.push(Span::styled(rail, rail_style));
-                    spans.extend(row_spans);
-                    lines.push(
-                        Line::from(spans).style(Style::default().bg(row_bg).patch(selection_style)),
-                    );
-                }
-            }
-            continue;
-        }
-        if !edits_only {
-            lines.push(Line::from(vec![
-                marker,
-                Span::styled(
-                    step.line.clone(),
-                    Style::default().fg(Color::Cyan).patch(selection_style),
-                ),
-            ]));
+    let rail_style = Style::default()
+        .fg(Color::DarkGray)
+        .bg(Color::Reset)
+        .patch(selection_style);
+    for file in files {
+        lines.push(file_heading_line(file, tilde_root, selection_style));
+        let body = render_file_diff_body(
+            file,
+            highlighting,
+            selection_style,
+            &mut diff_rows,
+            max_diff_rows,
+            total_diff_rows,
+        );
+        let last_idx = body.len().saturating_sub(1);
+        for (idx, (row_spans, row_bg)) in body.into_iter().enumerate() {
+            let rail = if idx == last_idx { "└ " } else { "│ " };
+            let mut spans = Vec::with_capacity(row_spans.len() + 1);
+            spans.push(Span::styled(rail, rail_style));
+            spans.extend(row_spans);
+            lines.push(Line::from(spans).style(Style::default().bg(row_bg).patch(selection_style)));
         }
     }
     lines
@@ -6249,7 +6164,6 @@ fn shorten_path<'a>(path: &'a str, tilde_root: Option<&std::path::Path>) -> Cow<
 
 fn file_heading_line(
     file: &FileEdit,
-    marker: Option<Span<'static>>,
     tilde_root: Option<&std::path::Path>,
     selection_style: Style,
 ) -> Line<'static> {
@@ -6265,22 +6179,17 @@ fn file_heading_line(
                 .map(|to| shorten_path(to, tilde_root).into_owned()),
         ),
     };
-    let mut spans = Vec::new();
-    if let Some(marker) = marker {
-        spans.push(marker);
-    }
-    spans.push(Span::styled(
-        verb,
-        Style::default()
-            .fg(verb_color)
-            .bold()
-            .patch(selection_style),
-    ));
-    spans.push(Span::styled(" ", selection_style));
-    spans.push(Span::styled(
-        path,
-        Style::default().bold().patch(selection_style),
-    ));
+    let mut spans = vec![
+        Span::styled(
+            verb,
+            Style::default()
+                .fg(verb_color)
+                .bold()
+                .patch(selection_style),
+        ),
+        Span::styled(" ", selection_style),
+        Span::styled(path, Style::default().bold().patch(selection_style)),
+    ];
     if let Some(to) = moved_to {
         spans.push(Span::styled(
             " → ",
@@ -7993,18 +7902,17 @@ mod tests {
             ));
         }
         let rows = call_rows(&display);
-        assert_eq!(rows[0], "▾ ⠋ work");
-        assert_eq!(rows[1], "Edit 2 files");
-        assert_eq!(rows[2], "Edited src/a.rs");
-        assert_eq!(rows[3], "│  @@ fn main() {");
-        assert_eq!(rows[4], "│    2       keep");
-        assert_eq!(rows[5], "│    3 -     old line");
-        assert_eq!(rows[6], "└    3 +     new line");
-        assert_eq!(rows[7], "Created b.txt");
-        assert_eq!(rows[8], "└    1 + one");
+        assert_eq!(rows[0], "▾ ⠋ Edit 2 files");
+        assert_eq!(rows[1], "Edited src/a.rs");
+        assert_eq!(rows[2], "│  @@ fn main() {");
+        assert_eq!(rows[3], "│    2       keep");
+        assert_eq!(rows[4], "│    3 -     old line");
+        assert_eq!(rows[5], "└    3 +     new line");
+        assert_eq!(rows[6], "Created b.txt");
+        assert_eq!(rows[7], "└    1 + one");
         assert!(
             rows.iter().all(|row| !row.contains("$ apply_patch")),
-            "the raw script is not the body of a recognised call"
+            "the raw script is not the body of a whole-command edit"
         );
     }
 
@@ -8076,10 +7984,10 @@ mod tests {
         assert_eq!(buf[(2, 3)].bg, super::DIFF_ADD_BG);
         assert_eq!(buf[(49, 3)].bg, super::DIFF_ADD_BG);
 
-        // 2. Multi-step script with file creation + trailing echo renders Created + diff + unknown echo.
+        // 2. Single-command file creation renders Created + CJK diff; compound scripts do not split step-by-step.
         let brief = dir.path().join("tmp/brief.md");
         let create_script = format!(
-            "cat > {} <<'EOF'\n# Brief\n你好 こんにちは 안녕\nEOF\necho written\n",
+            "cat > {} <<'EOF'\n# Brief\n你好 こんにちは 안녕\nEOF\n",
             brief.display()
         );
         let create_reading = may_protocol::command_reading::CommandReading::of(&create_script);
@@ -8090,7 +7998,20 @@ mod tests {
         assert_eq!(create_lines[0].spans[0].style.fg, Some(Color::Green));
         assert_eq!(create_text[1], "│    1 + # Brief");
         assert_eq!(create_text[2], "└    2 + 你好 こんにちは 안녕");
-        assert_eq!(create_text[3], "; $ echo written");
+        assert_eq!(create_text.len(), 3);
+
+        let compound_script = format!("{create_script}echo written\n");
+        let compound_reading = may_protocol::command_reading::CommandReading::of(&compound_script);
+        assert!(compound_reading.summary().is_none());
+        assert_eq!(
+            rendered_text(&super::reading_lines(
+                &compound_reading,
+                Style::default(),
+                &hl,
+                Some(dir.path()),
+            )),
+            Vec::<String>::new()
+        );
 
         // 3. Deletion renders red Deleted <path> with tilde shortening.
         let rm_script = format!("rm -f {}", brief.display());
@@ -8102,23 +8023,27 @@ mod tests {
     }
 
     #[test]
-    fn a_read_and_a_search_render_as_one_line_each() {
-        assert_eq!(
-            call_rows(&read_call("cat src/lib.rs"))[1],
-            "Read src/lib.rs"
-        );
-        assert_eq!(
-            call_rows(&read_call("rg -n \"fn main\" src"))[1],
-            "Search for \"fn main\" in src"
-        );
+    fn whole_command_intents_headline_the_call_and_expand_to_raw_script() {
+        let read_rows = call_rows(&read_call("cat src/lib.rs"));
+        assert_eq!(read_rows[0], "▾ ⠋ Read src/lib.rs");
+        assert_eq!(read_rows[1], "$ cat src/lib.rs");
+
+        let search_rows = call_rows(&read_call("rg -n \"fn main\" src | head -20"));
+        assert_eq!(search_rows[0], "▾ ⠋ Search for \"fn main\" in src");
+        assert_eq!(search_rows[1], "$ rg -n \"fn main\" src | head -20");
+        assert!(search_rows.iter().all(|row| !row.contains("| $ head")));
+
+        let folded_search = call_rows(&finished(read_call("rg xxx | head")));
+        assert_eq!(folded_search, ["▸ ✓ Search for \"xxx\""]);
     }
 
     #[test]
-    fn a_pipeline_shows_its_parts_and_an_unknown_part_as_its_command() {
+    fn a_compound_script_keeps_its_description_and_renders_the_raw_script() {
         let rows = call_rows(&read_call("rg -n foo src | wc -l && cargo test"));
-        assert_eq!(rows[1], "Search for \"foo\" in src");
-        assert_eq!(rows[2], "| $ wc -l");
-        assert_eq!(rows[3], "&& Run cargo test");
+        assert_eq!(rows[0], "▾ ⠋ work");
+        assert_eq!(rows[1], "$ rg -n foo src | wc -l && cargo test");
+        assert!(rows.iter().all(|row| !row.contains("| $ wc -l")));
+        assert!(rows.iter().all(|row| !row.contains("&& Run cargo test")));
     }
 
     fn with_card(script: &str, card: Option<Card>) -> ToolDisplay {
@@ -8242,8 +8167,10 @@ mod tests {
     #[test]
     fn a_call_without_a_card_renders_as_the_ordinary_command_row() {
         let rows = call_rows(&with_card("tasks start 9", None));
-        assert_eq!(rows[1], "Update tasks (start)", "{rows:?}");
+        assert_eq!(rows[0], "▾ ⠋ Update tasks (start)", "{rows:?}");
+        assert_eq!(rows[1], "$ tasks start 9", "{rows:?}");
         let unknown = call_rows(&with_card("tasks frobnicate", None));
+        assert_eq!(unknown[0], "▾ ⠋ work", "{unknown:?}");
         assert!(
             unknown.iter().any(|row| row.contains("$ tasks frobnicate")),
             "{unknown:?}"
@@ -8265,7 +8192,7 @@ mod tests {
             "apply_patch <<'P'\n*** Begin Patch\n*** Add File: big.txt\n{body}*** End Patch\nP\n"
         );
         let rows = call_rows(&finished(read_call(&script)));
-        assert!(rows[0].ends_with("work"), "{rows:?}");
+        assert!(rows[0].ends_with("Create big.txt"), "{rows:?}");
         assert_eq!(rows[1], "Created big.txt");
         let diff = rows.iter().filter(|row| row.contains("+ line")).count();
         assert_eq!(diff, super::DIFF_PREVIEW_LINES);
@@ -8275,7 +8202,7 @@ mod tests {
     #[test]
     fn a_finished_read_folds_to_its_headline() {
         let rows = call_rows(&finished(read_call("cat src/lib.rs")));
-        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows, ["▸ ✓ Read src/lib.rs"]);
     }
 
     #[test]

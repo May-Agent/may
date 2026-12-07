@@ -1,12 +1,17 @@
 //! How May reads a terminal call before it runs.
 //!
-//! A script is parsed with `brush-parser` into a [`CommandReading`]: one
-//! [`Step`] per command, each either an [`Intent`] May recognises or an
-//! explicit [`Intent::Unknown`] carrying the command's source text. A
-//! command is recognised only from literal words; a variable, a command
-//! substitution or a glob where a path is expected makes the command
-//! unknown, never a guessed path. Clients, the approval prompt and the
-//! audit log render the reading instead of decoding shell themselves.
+//! A script is parsed with `brush-parser` into a [`CommandReading`]:
+//! - [`CommandReading::steps`]: one [`Step`] per shell command, used by
+//!   policy checks, output treatment, write leases and audit logs.
+//! - [`CommandReading::summary`]: a single whole-command [`CommandSummary`]
+//!   when the entire script reduces to one coherent command (including
+//!   read-only output-shaping pipelines such as `rg foo src | head -20`), or
+//!   `None` for compound multi-command scripts and unrecognised actions.
+//!
+//! A command is recognised only from literal words; a variable, a command
+//! substitution or a glob where a path is expected stays unknown, never a
+//! guessed path. Clients present the whole-command summary rather than
+//! rendering individual shell steps line by line.
 
 mod card;
 mod describe;
@@ -25,12 +30,27 @@ pub use patch::{DiffLine, DiffOp, FileChange, FileEdit, Hunk};
 pub use shell_actions::{ShellAction, ShellActionKind, inspect_shell_actions};
 pub use top_level::{CommandWord, TopLevelSimpleCommand, extract_top_level_simple_commands};
 
-/// A terminal call's script, read into the commands it runs.
+/// A terminal call's script, read into its per-command steps and, when the
+/// script reduces to one coherent command, its whole-command summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, skyzen::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandReading {
     /// The script's commands in order.
     pub steps: Vec<Step>,
+    /// The single intent the whole script reduces to, or `None` for compound
+    /// scripts and scripts containing unrecognised actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Box<CommandSummary>>,
+}
+
+/// The single intent a whole terminal script reduces to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, skyzen::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandSummary {
+    /// What the whole script does.
+    pub intent: Intent,
+    /// The whole script in plain words.
+    pub line: String,
 }
 
 /// One command of a script.
@@ -233,13 +253,29 @@ impl CommandReading {
         })
     }
 
-    /// Whether any step is something May recognised; a reading without one
-    /// adds nothing over the raw script.
+    /// The whole-command summary when the entire script reduces to one
+    /// coherent intent.
     #[must_use]
-    pub fn recognises_any(&self) -> bool {
-        self.steps
-            .iter()
-            .any(|step| !matches!(step.intent, Intent::Unknown { .. }))
+    pub fn summary(&self) -> Option<&CommandSummary> {
+        self.summary.as_deref()
+    }
+
+    /// The edited files when the whole script reduces to an [`Intent::Edit`].
+    #[must_use]
+    pub fn edit_files(&self) -> Option<&[FileEdit]> {
+        match self.summary.as_deref().map(|summary| &summary.intent) {
+            Some(Intent::Edit { files }) if !files.is_empty() => Some(files),
+            _ => None,
+        }
+    }
+}
+
+impl CommandSummary {
+    /// A whole-command summary for `intent`, with its plain-words headline.
+    #[must_use]
+    pub fn new(intent: Intent) -> Self {
+        let line = describe::describe(&intent);
+        Self { intent, line }
     }
 }
 

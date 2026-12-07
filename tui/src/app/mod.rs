@@ -7776,12 +7776,13 @@ mod tests {
         assert!(
             reading
                 .as_ref()
-                .is_some_and(may_protocol::command_reading::CommandReading::recognises_any)
+                .and_then(may_protocol::command_reading::CommandReading::summary)
+                .is_some()
         );
     }
 
-    /// A session reloaded from the daemon's transcript shows the step lines
-    /// of a past call, from the reading the transcript entry carries.
+    /// A session reloaded from the daemon's transcript keeps the whole-command
+    /// reading summary of a past call.
     #[tokio::test]
     async fn a_reloaded_transcript_call_shows_its_step_lines() {
         let dir = tempfile::tempdir().expect("dir");
@@ -7822,7 +7823,7 @@ mod tests {
             panic!("the stored call is shown");
         };
         assert_eq!(shown.as_ref(), Some(&reading));
-        assert!(reading.recognises_any());
+        assert!(reading.summary().is_some());
     }
 
     /// Rows of one finished turn: a prompt, a completed call and a reply,

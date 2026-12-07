@@ -1,12 +1,5 @@
-import type { CommandReading, CommandStep, DiffHunk, DiffLine, FileEdit } from '../../lib/types';
-
-const LINK_MARKER: Record<CommandStep['link'], string> = {
-  start: '',
-  pipe: '|',
-  and: '&&',
-  or: '||',
-  then: ';',
-};
+import type { CommandReading, DiffHunk, DiffLine, FileEdit } from '../../lib/types';
+import { editFilesOf } from '../../lib/commandReading';
 
 function fileVerb(file: FileEdit): { label: string; className: string } {
   switch (file.change.kind) {
@@ -81,48 +74,17 @@ function FileDiff({ file }: { file: FileEdit }) {
 }
 
 /**
- * A terminal script rendered from how the daemon read it: one line in plain
- * words per recognised command, a line-numbered diff under every edit, and
- * the raw command for a part nothing recognised.
+ * Renders the line-numbered file diffs of a whole-command file edit.
+ * Non-edit commands headline the tool card directly and expand to the raw script.
  */
 export function CommandReadingView({ reading }: { reading: CommandReading }) {
+  const files = editFilesOf(reading);
+  if (!files) return null;
   return (
-    <div className="space-y-1 text-xs font-mono leading-relaxed" data-testid="command-reading">
-      {reading.steps.map((step, index) => {
-        const singleFileEdit = step.intent.kind === 'edit' && step.intent.files.length === 1;
-        return (
-          <div key={index} className="space-y-1">
-            {!singleFileEdit && (
-              <div className="flex gap-2">
-                <span className="w-5 shrink-0 select-none text-muted-foreground">
-                  {LINK_MARKER[step.link]}
-                </span>
-                {step.intent.kind === 'unknown' ? (
-                  <span className="min-w-0 whitespace-pre-wrap break-all text-amber-700 dark:text-amber-400">
-                    {`$ ${step.intent.source}`}
-                  </span>
-                ) : (
-                  <span className="min-w-0 text-foreground/90">{step.line}</span>
-                )}
-              </div>
-            )}
-            {step.intent.kind === 'edit' && (
-              <div className={singleFileEdit ? 'flex gap-2' : 'ml-7 space-y-1.5'}>
-                {singleFileEdit && (
-                  <span className="w-5 shrink-0 select-none text-muted-foreground">
-                    {LINK_MARKER[step.link]}
-                  </span>
-                )}
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  {step.intent.files.map((file, fileIndex) => (
-                    <FileDiff key={fileIndex} file={file} />
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        );
-      })}
+    <div className="space-y-1.5 text-xs font-mono leading-relaxed" data-testid="command-reading">
+      {files.map((file, fileIndex) => (
+        <FileDiff key={fileIndex} file={file} />
+      ))}
     </div>
   );
 }
