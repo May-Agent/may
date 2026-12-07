@@ -625,14 +625,14 @@ pub struct PermissionConfirmState {
 }
 
 impl PermissionConfirmState {
-    /// The reading the dialog shows, unless the raw script was asked for
-    /// or May recognised nothing in the script.
+    /// The file-edit reading the dialog renders as a diff, unless the raw
+    /// script was asked for or the script does not reduce to a whole-command edit.
     #[must_use]
     pub fn shown_reading(&self) -> Option<&may_protocol::command_reading::CommandReading> {
         self.request
             .reading
             .as_ref()
-            .filter(|reading| reading.recognises_any() && !self.show_script)
+            .filter(|reading| reading.edit_files().is_some() && !self.show_script)
     }
 }
 

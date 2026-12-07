@@ -9,7 +9,7 @@ use brush_parser::ast::{
 use brush_parser::word::{WordPiece, WordPieceWithSource};
 use brush_parser::{Parser, ParserOptions};
 
-use super::{CommandReading, Intent, Link, Step, patch, recognise};
+use super::{CommandReading, CommandSummary, Intent, Link, ReadRange, Step, patch, recognise};
 
 /// A command word as May can know it before the script runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +57,7 @@ pub(super) fn read(script: &str, dir: Option<&Path>) -> CommandReading {
     let Ok(program) = parsed else {
         return CommandReading {
             steps: vec![unknown(Link::Start, script.trim().to_owned())],
+            summary: None,
         };
     };
     let mut steps: Vec<Step> = Vec::new();
@@ -74,7 +75,268 @@ pub(super) fn read(script: &str, dir: Option<&Path>) -> CommandReading {
             }
         }
     }
-    CommandReading { steps }
+    let summary = summarise_program(&program, dir).map(Box::new);
+    CommandReading { steps, summary }
+}
+
+enum PipedEdit {
+    Recognised(Vec<Intent>),
+    Malformed,
+}
+
+/// Recognises `cat <<'EOF' | apply_patch` or `cat <<'EOF' | tee [-a] path...`.
+fn piped_edit(feed: &Simple, sink: &Simple, dir: Option<&Path>) -> Option<PipedEdit> {
+    if feed.name == "cat"
+        && feed.args.is_empty()
+        && feed.stdout.is_none()
+        && sink.stdin.is_none()
+        && sink.stdout.is_none()
+        && let Some(text) = &feed.stdin
+    {
+        if sink.name == "apply_patch" && sink.args.is_empty() {
+            return Some(
+                patch::parse(text, dir).map_or(PipedEdit::Malformed, |files| {
+                    PipedEdit::Recognised(vec![Intent::Edit { files }])
+                }),
+            );
+        }
+        if sink.name == "tee" {
+            return recognise::recognise("tee", &sink.args, Some(text), None, dir)
+                .map(PipedEdit::Recognised);
+        }
+    }
+    None
+}
+
+fn single_literal_cd(pipeline: &Pipeline) -> Option<String> {
+    if pipeline.bang || pipeline.timed.is_some() || pipeline.seq.len() != 1 {
+        return None;
+    }
+    let Command::Simple(simple) = &pipeline.seq[0] else {
+        return None;
+    };
+    let simple = simple_command(simple)?;
+    if simple.name != "cd" || simple.stdin.is_some() || simple.stdout.is_some() {
+        return None;
+    }
+    let [arg] = simple.args.as_slice() else {
+        return None;
+    };
+    let path = arg.literal()?;
+    if path.is_empty() || path.starts_with('-') {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
+fn is_noop_fallback(pipeline: &Pipeline) -> bool {
+    if pipeline.bang || pipeline.timed.is_some() || pipeline.seq.len() != 1 {
+        return false;
+    }
+    let Command::Simple(simple) = &pipeline.seq[0] else {
+        return false;
+    };
+    let Some(simple) = simple_command(simple) else {
+        return false;
+    };
+    matches!(simple.name.as_str(), "true" | ":")
+        && simple.args.is_empty()
+        && simple.stdin.is_none()
+        && simple.stdout.is_none()
+}
+
+fn join_cd_path(cd_dir: &str, path: &str) -> String {
+    if path.starts_with('/') {
+        return path.to_owned();
+    }
+    let base = cd_dir.trim_end_matches('/');
+    if path == "." {
+        return if base.is_empty() {
+            "/".to_owned()
+        } else {
+            base.to_owned()
+        };
+    }
+    let rel = path.strip_prefix("./").unwrap_or(path);
+    if base.is_empty() {
+        format!("/{rel}")
+    } else {
+        format!("{base}/{rel}")
+    }
+}
+
+fn apply_leading_cd(intent: Intent, leading_cd: Option<&str>) -> Intent {
+    let Some(cd_dir) = leading_cd else {
+        return intent;
+    };
+    match intent {
+        Intent::Read { path, range } => Intent::Read {
+            path: join_cd_path(cd_dir, &path),
+            range,
+        },
+        Intent::Search {
+            tool,
+            pattern,
+            paths,
+        } => {
+            let paths = if paths.is_empty() {
+                vec![cd_dir.to_owned()]
+            } else {
+                paths.iter().map(|p| join_cd_path(cd_dir, p)).collect()
+            };
+            Intent::Search {
+                tool,
+                pattern,
+                paths,
+            }
+        }
+        Intent::List { tool, paths } => {
+            let paths = if paths.is_empty() {
+                vec![cd_dir.to_owned()]
+            } else {
+                paths.iter().map(|p| join_cd_path(cd_dir, p)).collect()
+            };
+            Intent::List { tool, paths }
+        }
+        other => other,
+    }
+}
+
+fn summarise_program(
+    program: &brush_parser::ast::Program,
+    dir: Option<&Path>,
+) -> Option<CommandSummary> {
+    let mut items = program
+        .complete_commands
+        .iter()
+        .flat_map(|list| list.0.iter());
+    let item = items.next()?;
+    if items.next().is_some() || matches!(item.1, SeparatorOperator::Async) {
+        return None;
+    }
+    let mut parts: Vec<(PipelineOperator, &Pipeline)> = item.0.iter().collect();
+    let mut leading_cd: Option<String> = None;
+    if parts.len() >= 2
+        && parts[1].0 == PipelineOperator::And
+        && let Some(dir_path) = single_literal_cd(parts[0].1)
+    {
+        leading_cd = Some(dir_path);
+        parts.remove(0);
+    }
+    if parts.len() >= 2
+        && parts
+            .last()
+            .is_some_and(|(op, pipe)| *op == PipelineOperator::Or && is_noop_fallback(pipe))
+    {
+        parts.pop();
+    }
+    if parts.len() != 1 {
+        return None;
+    }
+    summarise_pipeline(parts[0].1, leading_cd.as_deref(), dir)
+}
+
+fn summarise_pipeline(
+    pipeline: &Pipeline,
+    leading_cd: Option<&str>,
+    dir: Option<&Path>,
+) -> Option<CommandSummary> {
+    if pipeline.bang || pipeline.timed.is_some() {
+        return None;
+    }
+    let stages: Vec<Simple> = pipeline
+        .seq
+        .iter()
+        .map(|command| match command {
+            Command::Simple(simple) => simple_command(simple),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if stages.is_empty() {
+        return None;
+    }
+    if stages.len() == 2
+        && leading_cd.is_none()
+        && let Some(matched) = piped_edit(&stages[0], &stages[1], dir)
+    {
+        let PipedEdit::Recognised(mut intents) = matched else {
+            return None;
+        };
+        if intents.len() != 1 {
+            return None;
+        }
+        return Some(CommandSummary::new(intents.pop()?));
+    }
+    let first = &stages[0];
+    let mut intents = recognise::recognise(
+        &first.name,
+        &first.args,
+        first.stdin.as_deref(),
+        first.stdout.as_ref(),
+        dir,
+    )?;
+    if intents.len() != 1 {
+        return None;
+    }
+    let mut intent = intents.pop()?;
+    if stages.len() == 1 {
+        if leading_cd.is_some() && matches!(intent, Intent::Edit { .. } | Intent::Tasks { .. }) {
+            return None;
+        }
+        return Some(CommandSummary::new(apply_leading_cd(intent, leading_cd)));
+    }
+    if matches!(
+        intent,
+        Intent::Edit { .. } | Intent::Tasks { .. } | Intent::Unknown { .. }
+    ) {
+        return None;
+    }
+    intent = apply_leading_cd(intent, leading_cd);
+    let mut refined_read = false;
+    for stage in &stages[1..] {
+        let filter = recognise::stdin_filter(
+            &stage.name,
+            &stage.args,
+            stage.stdin.as_deref(),
+            stage.stdout.as_ref(),
+        )?;
+        if !refined_read {
+            match (&intent, filter) {
+                (
+                    Intent::Read {
+                        path,
+                        range: ReadRange::Whole,
+                    },
+                    recognise::StdinFilter::Search { tool, pattern },
+                ) => {
+                    intent = Intent::Search {
+                        tool,
+                        pattern,
+                        paths: vec![path.clone()],
+                    };
+                    refined_read = true;
+                }
+                (
+                    Intent::Read {
+                        path,
+                        range: ReadRange::Whole,
+                    },
+                    recognise::StdinFilter::Slice(slice_range),
+                ) => {
+                    intent = Intent::Read {
+                        path: path.clone(),
+                        range: slice_range,
+                    };
+                    refined_read = true;
+                }
+                (_, recognise::StdinFilter::Transform) => {}
+                _ => {
+                    refined_read = true;
+                }
+            }
+        }
+    }
+    Some(CommandSummary::new(intent))
 }
 
 fn unknown(link: Link, source: String) -> Step {
@@ -108,41 +370,21 @@ fn pipeline(pipeline: &Pipeline, first: Link, dir: Option<&Path>, steps: &mut Ve
     let mut index = 0;
     while index < pipeline.seq.len() {
         let link = if index == 0 { first } else { Link::Pipe };
-        // A patch piped in: `cat <<'EOF' | apply_patch`.
+        // A patch or heredoc piped in: `cat <<'EOF' | apply_patch` or `cat <<'EOF' | tee ...`.
         if let (Some(Some(feed)), Some(Some(sink))) = (stages.get(index), stages.get(index + 1))
-            && feed.name == "cat"
-            && feed.args.is_empty()
-            && feed.stdout.is_none()
-            && sink.name == "apply_patch"
-            && sink.args.is_empty()
-            && sink.stdin.is_none()
-            && sink.stdout.is_none()
-            && let Some(text) = &feed.stdin
+            && let Some(matched) = piped_edit(feed, sink, dir)
         {
-            let intent = patch::parse(text, dir).map_or_else(
-                || Intent::Unknown {
-                    source: format!("{} | {}", pipeline.seq[index], pipeline.seq[index + 1]),
-                },
-                |files| Intent::Edit { files },
-            );
-            steps.push(Step::new(link, intent));
-            index += 2;
-            continue;
-        }
-        // A literal heredoc piped into `tee`: `cat <<'EOF' | tee [-a] path...`.
-        if let (Some(Some(feed)), Some(Some(sink))) = (stages.get(index), stages.get(index + 1))
-            && feed.name == "cat"
-            && feed.args.is_empty()
-            && feed.stdout.is_none()
-            && sink.name == "tee"
-            && sink.stdin.is_none()
-            && sink.stdout.is_none()
-            && let Some(text) = &feed.stdin
-            && let Some(intents) = recognise::recognise("tee", &sink.args, Some(text), None, dir)
-        {
-            for (offset, intent) in intents.into_iter().enumerate() {
-                let link = if offset == 0 { link } else { Link::Then };
-                steps.push(Step::new(link, intent));
+            match matched {
+                PipedEdit::Recognised(intents) => {
+                    for (offset, intent) in intents.into_iter().enumerate() {
+                        let link = if offset == 0 { link } else { Link::Then };
+                        steps.push(Step::new(link, intent));
+                    }
+                }
+                PipedEdit::Malformed => steps.push(unknown(
+                    link,
+                    format!("{} | {}", pipeline.seq[index], pipeline.seq[index + 1]),
+                )),
             }
             index += 2;
             continue;

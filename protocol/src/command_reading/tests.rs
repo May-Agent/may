@@ -179,7 +179,8 @@ fn a_pipeline_and_a_list_keep_their_parts_and_links() {
     assert_eq!(reading.steps[1].intent, unknown("head -20"));
     assert!(matches!(reading.steps[0].intent, Intent::Search { .. }));
     assert!(matches!(reading.steps[3].intent, Intent::List { .. }));
-    assert!(reading.recognises_any());
+    // A compound list of distinct commands does not collapse to a single whole-command summary.
+    assert!(reading.summary.is_none());
 }
 
 #[test]
@@ -257,7 +258,7 @@ fn a_script_that_does_not_parse_is_one_unknown_step() {
     let reading = CommandReading::of("cat 'unterminated");
     assert_eq!(reading.steps.len(), 1);
     assert_eq!(reading.steps[0].intent, unknown("cat 'unterminated"));
-    assert!(!reading.recognises_any());
+    assert!(reading.summary.is_none());
 }
 
 #[test]
@@ -270,8 +271,24 @@ fn the_reading_serializes_for_the_wire() {
     );
     assert_eq!(json["steps"][0]["link"], "start");
     assert_eq!(json["steps"][0]["line"], "Read a.rs");
+    assert_eq!(
+        json["summary"]["intent"],
+        serde_json::json!({"kind": "read", "path": "a.rs", "range": {"kind": "whole"}})
+    );
+    assert_eq!(json["summary"]["line"], "Read a.rs");
     let back: CommandReading = serde_json::from_value(json).expect("deserializes");
     assert_eq!(back, reading);
+
+    // Legacy persisted readings without `summary` still deserialize cleanly.
+    let legacy = serde_json::json!({
+        "steps": [{
+            "link": "start",
+            "intent": {"kind": "read", "path": "a.rs", "range": {"kind": "whole"}},
+            "line": "Read a.rs"
+        }]
+    });
+    let from_legacy: CommandReading = serde_json::from_value(legacy).expect("legacy deserializes");
+    assert!(from_legacy.summary.is_none());
 }
 
 #[test]
@@ -649,4 +666,113 @@ fn cjk_file_creation_and_edit_preserve_chinese_japanese_and_korean() {
             },
         ]
     );
+}
+
+#[test]
+fn whole_command_summary_absorbs_read_only_pipeline_filters() {
+    let rg_head = CommandReading::of("rg xxx | head");
+    let summary = rg_head.summary().expect("rg | head summary");
+    assert_eq!(
+        summary.intent,
+        Intent::Search {
+            tool: SearchTool::Rg,
+            pattern: Some("xxx".into()),
+            paths: vec![],
+        }
+    );
+    assert_eq!(summary.line, "Search for \"xxx\"");
+
+    let rg_filtered = CommandReading::of("rg -n foo src | rg -v test | sort -u | head -20 || true");
+    let summary = rg_filtered.summary().expect("filtered rg summary");
+    assert_eq!(
+        summary.intent,
+        Intent::Search {
+            tool: SearchTool::Rg,
+            pattern: Some("foo".into()),
+            paths: vec!["src".into()],
+        }
+    );
+    assert_eq!(summary.line, "Search for \"foo\" in src");
+
+    let git_filtered =
+        CommandReading::of("git --no-pager branch | grep -i -e meter -e 877 -e decode | head -5");
+    let summary = git_filtered.summary().expect("filtered git summary");
+    assert_eq!(
+        summary.intent,
+        Intent::Git {
+            subcommand: Some("branch".into()),
+        }
+    );
+    assert_eq!(summary.line, "Run git branch");
+
+    let cargo_tail = CommandReading::of("cargo test -p may 2>&1 | tail -n 40");
+    let summary = cargo_tail.summary().expect("cargo tail summary");
+    assert_eq!(summary.line, "Run cargo test");
+
+    let cat_head = CommandReading::of("cat src/lib.rs | head -20");
+    let summary = cat_head.summary().expect("cat head summary");
+    assert_eq!(
+        summary.intent,
+        Intent::Read {
+            path: "src/lib.rs".into(),
+            range: ReadRange::Head { lines: 20 },
+        }
+    );
+    assert_eq!(summary.line, "Read the first 20 lines of src/lib.rs");
+
+    let cat_grep = CommandReading::of("cat src/lib.rs | grep -i -e meter -e 877 | head -5");
+    let summary = cat_grep.summary().expect("cat grep summary");
+    assert_eq!(
+        summary.intent,
+        Intent::Search {
+            tool: SearchTool::Grep,
+            pattern: Some("meter | 877".into()),
+            paths: vec!["src/lib.rs".into()],
+        }
+    );
+    assert_eq!(summary.line, "Search for \"meter | 877\" in src/lib.rs");
+}
+
+#[test]
+fn whole_command_summary_handles_leading_cd_and_rejects_compound_or_unsafe_pipelines() {
+    let cd_rg = CommandReading::of("cd /repo/may && rg foo src | head -10");
+    let summary = cd_rg.summary().expect("cd && rg summary");
+    assert_eq!(
+        summary.intent,
+        Intent::Search {
+            tool: SearchTool::Rg,
+            pattern: Some("foo".into()),
+            paths: vec!["/repo/may/src".into()],
+        }
+    );
+
+    let cd_git = CommandReading::of("cd /repo/may && git log --oneline | head -5");
+    assert_eq!(cd_git.summary().expect("cd && git").line, "Run git log");
+
+    // Leading `cd` before an edit stays unrecognised so diff paths are never misleading.
+    assert!(
+        CommandReading::of("cd sub && rm stale.txt")
+            .summary()
+            .is_none()
+    );
+
+    // Multi-command compound scripts stay unrecognised as a whole.
+    let compound = "cd /Users/lexoliu/Coding/may && echo '=== may ===' && git log -1 | head -5; git branch | grep -i -e meter -e 877 | head -5";
+    assert!(CommandReading::of(compound).summary().is_none());
+
+    // A pipeline with a mutating or unknown trailing stage never hides it behind stage 0.
+    for unsafe_pipe in [
+        "rg foo src | xargs rm",
+        "rg foo src | tee out.txt",
+        "rg foo src | sort -o out.txt",
+        "rg foo src | head other.txt",
+        "rg foo src | rg bar other_dir",
+        "rg foo src | python3 -c 'print(1)'",
+        "rg foo src | sh",
+    ] {
+        assert!(
+            CommandReading::of(unsafe_pipe).summary().is_none(),
+            "{unsafe_pipe} must not reduce to a whole-command summary"
+        );
+    }
 }

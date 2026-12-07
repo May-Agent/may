@@ -29,7 +29,8 @@ import { useInspectorStore } from '@/lib/stores/inspector';
 import type { BackgroundPipeline } from '@/lib/api/background';
 import { outputsPreviewUrl } from '@/lib/api/artifacts';
 import { extractTerminalResult, terminalLocation, type OutputStream } from '@/lib/terminalResult';
-import { recognisesAny } from '@/lib/commandReading';
+import { editFilesOf } from '@/lib/commandReading';
+import { pickPrimaryLabel } from '@/lib/toolLabel';
 import { AnsiOutput } from './AnsiOutput';
 import { CommandCardView } from './CommandCardView';
 import { CommandReadingView } from './CommandReadingView';
@@ -84,34 +85,6 @@ function isTerminalVariant(variant: ToolVariant): boolean {
     variant === 'terminal_input' ||
     variant === 'terminal_read'
   );
-}
-
-function pickPrimaryLabel(tool: TurnToolState, fallback: string): string {
-  // The backend projects authoritative summary fields from the cumulative
-  // tool arguments (`partial-json-fixer` server-side). The frontend never
-  // re-parses argumentsRaw to pick a label — that path is bug-prone and
-  // got the description/script ordering wrong twice. Trust tool.summary.
-  const s = tool.summary ?? {};
-  switch (tool.variant) {
-    case 'terminal':
-    case 'terminal_input':
-    case 'terminal_read': {
-      if (s.description) return s.description;
-      if (s.script) return firstLine(s.script);
-      return fallback;
-    }
-    case 'web_search':
-    case 'web_fetch':
-      return searchFetchLabel(tool.variant, s, fallback) ?? fallback;
-    case 'browser': {
-      if (s.action && s.target) return `${s.action} ${s.target}`;
-      return s.action || s.target || fallback;
-    }
-    case 'task':
-      return s.description || (s.prompt ? firstLine(s.prompt) : fallback);
-    default:
-      return s.description ?? fallback;
-  }
 }
 
 function extractGenericResultText(result: unknown): string | null {
@@ -267,7 +240,7 @@ function TerminalDetails({
     tool.status !== 'streaming';
   const scriptRedundant = script.length > 0 && firstLine(script) === primary;
   const reading = tool.summary?.reading;
-  const readingShown = recognisesAny(reading) && pipeline === null;
+  const readingShown = editFilesOf(reading) !== null && pipeline === null;
   const showScript = script.length > 0 && !scriptRedundant && !readingShown && pipeline === null;
   const hasOutput =
     terminal !== null &&
@@ -300,7 +273,7 @@ function TerminalDetails({
           expired={pipelineExpired}
         />
       )}
-      {readingShown && <CommandReadingView reading={reading} />}
+      {readingShown && reading && <CommandReadingView reading={reading} />}
       {showScript && (
         <ShellBlock
           script={script}

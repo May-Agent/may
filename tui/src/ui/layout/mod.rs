@@ -405,7 +405,18 @@ fn sheet_height(app: &App, column: Rect) -> Option<u16> {
         AppMode::PermissionConfirm(state) => (
             rows(
                 state.shown_reading().map_or_else(
-                    || confirm_body_rows(state.request.script.as_str(), column.width),
+                    || {
+                        let summary_row = usize::from(
+                            !state.show_script
+                                && state
+                                    .request
+                                    .reading
+                                    .as_ref()
+                                    .and_then(|r| r.summary())
+                                    .is_some(),
+                        );
+                        confirm_body_rows(state.request.script.as_str(), column.width) + summary_row
+                    },
                     chat::reading_line_count,
                 ) + 9,
             ),
@@ -2611,6 +2622,18 @@ fn render_permission_confirm(
             tilde_root,
         ));
     } else {
+        if !state.show_script
+            && let Some(summary) = state
+                .request
+                .reading
+                .as_ref()
+                .and_then(|reading| reading.summary())
+        {
+            content.push(Line::from(Span::styled(
+                format!("  {}", summary.line),
+                Style::default().fg(Color::Cyan),
+            )));
+        }
         content.push(Line::from(Span::styled(
             "Script:",
             Style::default().fg(Color::White),
@@ -2639,13 +2662,13 @@ fn render_permission_confirm(
         .request
         .reading
         .as_ref()
-        .is_some_and(may_protocol::command_reading::CommandReading::recognises_any)
+        .is_some_and(|reading| reading.edit_files().is_some())
     {
         keys.push(Span::raw("    "));
         keys.push(Span::styled("[S] ", Style::default().fg(Color::Yellow)));
         keys.push(Span::styled(
             if state.show_script {
-                "Reading"
+                "Diff"
             } else {
                 "Raw script"
             },
@@ -4009,7 +4032,26 @@ mod tests {
         state.show_script = true;
         let screen = permission_screen(&state).join("\n");
         assert!(screen.contains("*** Begin Patch"), "{screen}");
-        assert!(screen.contains("[S] Reading"), "{screen}");
+        assert!(screen.contains("[S] Diff"), "{screen}");
+    }
+
+    #[test]
+    fn the_approval_prompt_for_a_filtered_search_shows_whole_summary_and_raw_script() {
+        let script = "rg foo src | head -20";
+        let state = crate::state::PermissionConfirmState {
+            request_id: "r".to_string(),
+            request: may_protocol::session_runtime::PersistedPermissionRequestPayload::new(
+                may_protocol::permission::PermissionRequestMode::Unsafe,
+                script.to_string(),
+                None,
+                None,
+            ),
+            show_script: false,
+        };
+        let screen = permission_screen(&state).join("\n");
+        assert!(screen.contains("Search for \"foo\" in src"), "{screen}");
+        assert!(screen.contains("rg foo src | head -20"), "{screen}");
+        assert!(!screen.contains("| $ head"), "{screen}");
     }
 
     /// The full-screen tool details view wraps a command's CJK output

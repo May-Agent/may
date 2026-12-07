@@ -196,8 +196,16 @@ export interface CommandStep {
   line: string;
 }
 
+export interface CommandSummary {
+  intent: CommandIntent;
+  /** The whole script in plain words. */
+  line: string;
+}
+
 export interface CommandReading {
   steps: CommandStep[];
+  /** Whole-command intent when the entire script reduces to one coherent command. */
+  summary?: CommandSummary | null;
 }
 
 export type RowChangeKind = 'added' | 'started' | 'finished' | 'blocked' | 'unblocked' | 'edited';
