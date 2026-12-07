@@ -17,6 +17,7 @@ use crate::ipc::CommandSet;
 /// `board post - <<'EOF'`) posts, and `board members` lists peers.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
+#[schemars(extend("x-default-subcommand" = "read"))]
 pub enum BoardArgs {
     /// Read new messages posted after this session's cursor (or from `--since` / `--all`).
     Read {

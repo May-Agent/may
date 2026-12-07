@@ -48,14 +48,14 @@ const fn default_list_state() -> IssueListState {
 /// blocked-by and sub-issue on the session's issue backend.
 ///
 /// Subcommands:
-/// - `issue create <kind> <title> [--body text] [--labels name ...]` — `kind`
+/// - `issue create <kind> <title> [--body text] [--labels name]...` — `kind`
 ///   is `bug`, `feature` or `performance`; some kinds, and any issue on a
 ///   repository the user does not own, wait for the user's approval
 /// - `issue view <number> [--repo target]` — an open issue also names its
 ///   owning agent
 /// - `issue owner <number> [--repo target]` — the agent whose `tasks.md` lists
 ///   the open issue; at most one agent owns an issue
-/// - `issue list [--state open|closed|all] [--labels name ...] [--limit n] [--repo target]`
+/// - `issue list [--state open|closed|all] [--labels name]... [--limit n] [--repo target]`
 /// - `issue search <query> [--state open|closed|all] [--limit n] [--repo target]`
 ///   — issues whose title, body or comments match the described topic
 ///
@@ -74,10 +74,10 @@ const fn default_list_state() -> IssueListState {
 /// backslash-n. Write real newlines with `printf`, `$'...\n...'` or a
 /// heredoc.
 /// - `issue close <number>` (reopen with `edit --state open`)
-/// - `issue label <number> [--add name ...] [--remove name ...]`
-/// - `issue blocked-by <number> [--add n ...] [--remove n ...]` — the issue
+/// - `issue label <number> [--add name]... [--remove name]...`
+/// - `issue blocked-by <number> [--add n]... [--remove n]...` — the issue
 ///   is blocked by the added issue numbers
-/// - `issue sub-issue <number> [--add n ...] [--remove n ...]` — the added
+/// - `issue sub-issue <number> [--add n]... [--remove n]...` — the added
 ///   issue numbers become sub-issues
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]

@@ -46,7 +46,7 @@ pub struct RepoContext {
 /// Each acts on the repository the command runs in, or the launch
 /// repository when it runs inside the session directory:
 /// `repo trust` shows its level, `repo trust set <full|prs-only|local-branch|local>`
-/// persists the decision, and `repo clone [--path <dir>]` gives the session
+/// persists the decision, and `repo clone [--path <dir>] [--new]` gives the session
 /// its own clone of it (or names the one it has), where the work is edited,
 /// committed and landed with `pr`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -54,6 +54,10 @@ pub struct RepoContext {
 pub enum RepoArgs {
     /// Show or set the repository's trust level.
     Trust {
+        /// Optional `set <level>` (or `<level>`) to persist: `full`, `prs-only`, `local-branch` or `local`.
+        #[serde(default)]
+        #[schemars(extend("x-positional" = true))]
+        args: Vec<String>,
         /// Set and persist: `full`, `prs-only`, `local-branch` or `local`.
         #[serde(default)]
         set: Option<String>,
@@ -263,6 +267,29 @@ async fn load_workspace_config(
     blocking::unblock(move || crate::workspace::WorkspaceConfig::load(&config_path)).await
 }
 
+/// Resolves `repo trust`, `repo trust set <level>`, `repo trust <level>`, or
+/// `repo trust --set <level>` into the requested trust level (or `None` to show).
+fn resolve_trust_target(args: &[String], set: Option<String>) -> Result<Option<String>, String> {
+    if let Some(level) = set {
+        if !args.is_empty() {
+            return Err(
+                "pass either `repo trust set <level>` or `repo trust --set <level>`, not both"
+                    .to_string(),
+            );
+        }
+        return Ok(Some(level));
+    }
+    match args {
+        [] => Ok(None),
+        [verb, level] if verb.eq_ignore_ascii_case("set") => Ok(Some(level.clone())),
+        [level] if !level.eq_ignore_ascii_case("set") => Ok(Some(level.clone())),
+        _ => Err(
+            "usage: `repo trust` or `repo trust set <full|prs-only|local-branch|local>`"
+                .to_string(),
+        ),
+    }
+}
+
 fn config_path(context: &RepoContext) -> PathBuf {
     crate::session::SessionPaths::new(context.session_root.clone()).workspace_config()
 }
@@ -286,13 +313,17 @@ impl Tool for RepoTool {
                 )
                 .await
             }
-            RepoArgs::Trust { set } => {
+            RepoArgs::Trust { args, set } => {
+                let requested = match resolve_trust_target(&args, set) {
+                    Ok(value) => value,
+                    Err(message) => return Ok(ToolResult::text(message)),
+                };
                 let (worktree, _key) =
                     match worktree_and_key(&target_dir(&self.context, &cx, None)).await {
                         Ok(v) => v,
                         Err(e) => return Ok(ToolResult::text(e)),
                     };
-                let Some(value) = set else {
+                let Some(value) = requested else {
                     let level = match trust::resolve_checkout(
                         &config_path(&self.context),
                         &worktree,
@@ -350,11 +381,13 @@ impl Tool for SubagentRepoTool {
 
     async fn call(&self, args: Self::Arguments, cx: ToolContext) -> Result<Self::Res, Self::Error> {
         Ok(ToolResult::text(match args {
-            RepoArgs::Trust { set: Some(_) } => "trust decisions are the main agent's".to_string(),
+            RepoArgs::Trust { args, set } if set.is_some() || !args.is_empty() => {
+                "trust decisions are the main agent's".to_string()
+            }
             RepoArgs::Clone { .. } => {
                 "session clones are the main agent's; work where `subagent` granted you".to_string()
             }
-            RepoArgs::Trust { set: None } => {
+            RepoArgs::Trust { .. } => {
                 let (_worktree, key) =
                     match worktree_and_key(&target_dir(&self.context, &cx, None)).await {
                         Ok(v) => v,
@@ -466,7 +499,13 @@ pub(crate) mod tests {
         // `repo trust` reports the effective level: the launch repository,
         // undecided, reads its `local-branch` default.
         let launch_trust = tool
-            .call(RepoArgs::Trust { set: None }, at(&launch))
+            .call(
+                RepoArgs::Trust {
+                    set: None,
+                    args: Vec::new(),
+                },
+                at(&launch),
+            )
             .await
             .expect("trust");
         assert_eq!(launch_trust.as_text(), Some("trust: local-branch"));
@@ -474,13 +513,20 @@ pub(crate) mod tests {
         tool.call(
             RepoArgs::Trust {
                 set: Some("local".to_string()),
+                args: Vec::new(),
             },
             at(&launch),
         )
         .await
         .expect("set");
         let launch_trust = tool
-            .call(RepoArgs::Trust { set: None }, at(&launch))
+            .call(
+                RepoArgs::Trust {
+                    set: None,
+                    args: Vec::new(),
+                },
+                at(&launch),
+            )
             .await
             .expect("trust");
         assert_eq!(launch_trust.as_text(), Some("trust: local"));
@@ -610,6 +656,7 @@ pub(crate) mod tests {
         let tool = RepoTool::new(context);
         let set = |level: &str| RepoArgs::Trust {
             set: Some(level.to_string()),
+            args: Vec::new(),
         };
 
         let first = tool

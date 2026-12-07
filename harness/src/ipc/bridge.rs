@@ -167,7 +167,7 @@ impl IpcCommand for ToolCallCommand {
         {
             let help = view
                 .registry
-                .help(&view.launch, &self.name)
+                .help_for(&view.launch, &self.name, &cli_args)
                 .unwrap_or_else(|| format!("no help available for '{}'", self.name));
             return Ok(help);
         }
