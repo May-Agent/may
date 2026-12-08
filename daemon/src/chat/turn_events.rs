@@ -640,6 +640,10 @@ impl<S: ChatSink> TurnEvents<'_, '_, S> {
                     // stream/persist the updated reading.
                     if name == "terminal"
                         && !summary.unsandboxed
+                        && summary
+                            .description
+                            .as_deref()
+                            .is_none_or(|desc| desc.trim().is_empty())
                         && reading.summary.is_none()
                         && reading.generated_title.is_none()
                         && let Some(script) = summary.script.clone()

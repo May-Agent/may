@@ -8018,10 +8018,22 @@ mod tests {
 
         let compound_script = format!("{create_script}echo written\n");
         let compound_reading = may_protocol::command_reading::CommandReading::of(&compound_script);
-        assert!(compound_reading.summary().is_none());
+        assert!(compound_reading.summary().is_some());
+        let compound_text = rendered_text(&super::reading_lines(
+            &compound_reading,
+            Style::default(),
+            &hl,
+            Some(dir.path()),
+        ));
+        assert_eq!(compound_text, create_text);
+        assert!(compound_text.iter().all(|row| !row.contains("echo")));
+
+        let unknown_compound =
+            may_protocol::command_reading::CommandReading::of("custom_a && custom_b");
+        assert!(unknown_compound.summary().is_none());
         assert_eq!(
             rendered_text(&super::reading_lines(
-                &compound_reading,
+                &unknown_compound,
                 Style::default(),
                 &hl,
                 Some(dir.path()),
@@ -8051,15 +8063,25 @@ mod tests {
 
         let folded_search = call_rows(&finished(read_call("rg xxx | head")));
         assert_eq!(folded_search, ["▸ ✓ Search for \"xxx\""]);
+
+        let dominated_rows = call_rows(&read_call("rg -n foo src | wc -l && cargo test"));
+        assert_eq!(dominated_rows[0], "▾ ⠋ Run cargo test");
+        assert_eq!(dominated_rows[1], "$ rg -n foo src | wc -l && cargo test");
+        assert!(dominated_rows.iter().all(|row| !row.contains("| $ wc -l")));
+        assert!(
+            dominated_rows
+                .iter()
+                .all(|row| !row.contains("&& Run cargo test"))
+        );
     }
 
     #[test]
     fn a_compound_script_keeps_its_description_and_renders_the_raw_script() {
-        let rows = call_rows(&read_call("rg -n foo src | wc -l && cargo test"));
+        let rows = call_rows(&read_call("custom_lint src | wc -l && custom_deploy"));
         assert_eq!(rows[0], "▾ ⠋ work");
-        assert_eq!(rows[1], "$ rg -n foo src | wc -l && cargo test");
+        assert_eq!(rows[1], "$ custom_lint src | wc -l && custom_deploy");
         assert!(rows.iter().all(|row| !row.contains("| $ wc -l")));
-        assert!(rows.iter().all(|row| !row.contains("&& Run cargo test")));
+        assert!(rows.iter().all(|row| !row.contains("&& $ custom_deploy")));
     }
 
     fn with_card(script: &str, card: Option<Card>) -> ToolDisplay {
