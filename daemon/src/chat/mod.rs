@@ -392,6 +392,53 @@ struct SessionTurnFrame<'a, T> {
     data: &'a T,
 }
 
+/// The `tool_reading` event of the web UI's turn stream.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolReadingEvent<'a> {
+    turn_id: &'a str,
+    id: &'a str,
+    reading: &'a crate::command_reading::CommandReading,
+}
+
+/// Publishes an updated [`CommandReading`] for `call_id` to every client of
+/// `session_id`: the web UI as a `tool_reading` turn event, and the TUI as a
+/// `ToolReading` agent frame.
+pub fn publish_tool_reading(
+    hub: &hub::TurnHub,
+    session_id: &str,
+    turn_id: &str,
+    call_id: &str,
+    reading: &crate::command_reading::CommandReading,
+) {
+    let turn = SessionTurnFrame {
+        session_id,
+        event: "tool_reading",
+        data: &ToolReadingEvent {
+            turn_id,
+            id: call_id,
+            reading,
+        },
+    };
+    match serde_json::to_string(&turn) {
+        Ok(json) => hub.publish(session_id, "session_turn", json.into()),
+        Err(error) => tracing::error!(%error, "failed to encode a tool reading"),
+    }
+    let frame = crate::client::SessionAgentFrame {
+        session_id: session_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        at: jiff::Timestamp::now(),
+        body: crate::client::SessionAgentBody::ToolReading {
+            call_id: call_id.to_owned(),
+            reading: reading.clone(),
+        },
+    };
+    match serde_json::to_string(&frame) {
+        Ok(json) => hub.publish(session_id, "session_agent", json.into()),
+        Err(error) => tracing::error!(%error, "failed to encode a tool reading frame"),
+    }
+}
+
 // The hub publishes synchronously; the trait's methods are async for sinks
 // that write to a socket.
 #[allow(clippy::unused_async_trait_impl)]
@@ -574,10 +621,7 @@ impl ChatSink for HubSink {
         id: &str,
         reading: &crate::command_reading::CommandReading,
     ) -> bool {
-        self.publish_agent(crate::client::SessionAgentBody::ToolReading {
-            call_id: id.to_string(),
-            reading: reading.clone(),
-        });
+        publish_tool_reading(&self.hub, &self.session_id, &self.turn_id, id, reading);
         true
     }
 
@@ -2918,6 +2962,7 @@ fn run_agent_loop_attempts<'a>(
                 assistant_id: assistant_id.as_str(),
                 session_paths: &session_paths,
                 workdir: &cwd,
+                non_interactive: agent.is_non_interactive(),
                 started_at,
                 reasoning_display,
                 reasoning_phase: reasoning_display.then_some(started_at),
@@ -5410,9 +5455,17 @@ fn prepare_agent_for_request_with_stages<'a>(
                 crate::agent::AgentEnvironment::Container { .. }
             );
             // Never reuse a prewarmed or parked agent whose interactivity mode
-            // disagrees with the session (for example, an agent prewarmed on
-            // `POST /api/sessions` before `PATCH { non_interactive: true }`).
-            if agent.is_non_interactive() != ctx.non_interactive {
+            // or terminal description policy disagrees with the session (for
+            // example, an agent prewarmed on `POST /api/sessions` before
+            // `PATCH { non_interactive: true }`, or a live toggle between
+            // `model_and_pattern` and the pattern modes).
+            let desired_description_policy = crate::shell::description_policy_for(
+                config.preferences.tool_description_mode,
+                ctx.non_interactive,
+            );
+            if agent.is_non_interactive() != ctx.non_interactive
+                || agent.description_policy() != desired_description_policy
+            {
                 return false;
             }
             // Moving the home environment between host and container

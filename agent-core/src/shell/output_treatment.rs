@@ -132,7 +132,8 @@ fn classify_step(step: &Step, piped_in: bool, outputs_dir: Option<&Path>) -> Sta
         | Intent::List { .. }
         | Intent::Git { .. }
         | Intent::Build { .. }
-        | Intent::Tasks { .. } => StageKind::Command,
+        | Intent::Tasks { .. }
+        | Intent::Command { .. } => StageKind::Command,
     }
 }
 

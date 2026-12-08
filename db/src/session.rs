@@ -222,19 +222,21 @@ impl ChatDb {
     fn persisted_permission_request_from_row(
         row: session_pending_permissions::Model,
     ) -> Result<PersistedPermissionRequest, ChatDbError> {
+        let mut payload = may_protocol::session_runtime::PersistedPermissionRequestPayload::new(
+            row.mode.parse().map_err(|error| {
+                storage_error(db_custom_error(
+                    "invalid persisted permission request mode: ",
+                    &error,
+                ))
+            })?,
+            row.script,
+            Some(row.session_id),
+            row.agent_id,
+        );
+        payload.description = row.description;
         Ok(PersistedPermissionRequest {
             id: row.request_id,
-            request: may_protocol::session_runtime::PersistedPermissionRequestPayload::new(
-                row.mode.parse().map_err(|error| {
-                    storage_error(db_custom_error(
-                        "invalid persisted permission request mode: ",
-                        &error,
-                    ))
-                })?,
-                row.script,
-                Some(row.session_id),
-                row.agent_id,
-            ),
+            request: payload,
         })
     }
 
@@ -1644,13 +1646,14 @@ impl ChatDb {
         if let Some(request) = &request {
             query!(
                 tx,
-                "INSERT INTO session_pending_permissions (request_id, session_id, mode, script, created_at, agent_id) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO session_pending_permissions (request_id, session_id, mode, script, created_at, agent_id, description) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 request.id.as_str(),
                 session_id,
                 request.request.mode.as_str(),
                 request.request.script.as_str(),
                 now.as_str(),
-                request.request.agent_id.as_deref()
+                request.request.agent_id.as_deref(),
+                request.request.description.as_deref()
             )
             .execute()
             .await?;

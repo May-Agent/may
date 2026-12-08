@@ -164,4 +164,28 @@ describe('PermissionBody', () => {
     expect(plain).toContain('rg -n &quot;fn main&quot; src | wc -l &amp;&amp; cargo test');
     expect(plain).not.toContain('$ wc -l');
   });
+
+  test('unsafe approval displays the model-provided description and shows raw script when auxiliary commands ran', () => {
+    const editWithAux: CommandReading = {
+      ...edit,
+      summary: {
+        ...edit.summary!,
+        hasOtherCommands: true,
+      },
+    };
+    const markup = renderToStaticMarkup(
+      <PermissionBody
+        request={{
+          ...request,
+          description: 'Write rescue README and inspect patch headers',
+          script: 'cat bases.txt\ncat > README.md <<EOF\nhi\nEOF',
+          reading: editWithAux,
+        }}
+        showScript={false}
+      />,
+    );
+    const plain = markup.replace(/<[^>]+>/g, '');
+    expect(plain).toContain('Write rescue README and inspect patch headers');
+    expect(plain).toContain('cat bases.txt');
+  });
 });

@@ -123,6 +123,10 @@ pub struct PermissionRequest {
     pub mode: PermissionRequestMode,
     /// Script or command the request covers.
     pub script: String,
+    /// Model-provided explanation for why this call needs escalation (mandatory
+    /// for `unsafe` calls).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Session the request belongs to, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,

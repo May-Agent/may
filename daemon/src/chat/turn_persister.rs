@@ -4,8 +4,12 @@
 //! at the end of the turn. SSE events continue streaming immediately —
 //! only the DB writes are deferred and batched.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use jiff::Timestamp;
 
+use crate::command_reading::CommandReading;
 use crate::db::{ChatDb, RunFence};
 use crate::session::history::{ChatMessage, MessageRole, MessageTranslation, TurnEndRecord};
 
@@ -30,15 +34,25 @@ pub struct TurnPersister {
     /// Reasoning streamed since the last assistant message; the next one
     /// carries it.
     reasoning: String,
+    /// Asynchronous reading updates (for example fast-model generated titles)
+    /// that arrive before the turn flushes to SQLite.
+    updated_readings: Arc<Mutex<HashMap<String, CommandReading>>>,
 }
 
 impl TurnPersister {
-    pub const fn new(fence: RunFence) -> Self {
+    pub fn new(fence: RunFence) -> Self {
         Self {
             fence,
             pending: Vec::new(),
             reasoning: String::new(),
+            updated_readings: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Shared handle for recording asynchronous reading updates before flush.
+    #[must_use]
+    pub fn updated_readings(&self) -> Arc<Mutex<HashMap<String, CommandReading>>> {
+        Arc::clone(&self.updated_readings)
     }
 
     /// Collect a streamed reasoning chunk for the next assistant message.
@@ -107,22 +121,41 @@ impl TurnPersister {
     }
 
     fn build_chat_messages(&self) -> Vec<ChatMessage> {
+        let updated = self
+            .updated_readings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         self.pending
             .iter()
-            .map(|msg| ChatMessage {
-                id: None,
-                role: msg.role.clone(),
-                content: msg.content.clone(),
-                attachments: Vec::new(),
-                timestamp: Some(msg.at),
-                tool_call_id: msg.tool_call_id.clone(),
-                stats: None,
-                reasoning: Vec::new(),
-                tool_calls: Vec::new(),
-                translation: msg.translation.clone(),
-                reading: None,
-                card: None,
-                thinking: msg.thinking.clone(),
+            .map(|msg| {
+                let content = if msg.role == MessageRole::Tool
+                    && let Some(call_id) = msg.tool_call_id.as_deref()
+                    && let Some(reading) = updated.get(call_id)
+                    && let Ok(mut record) = serde_json::from_str::<serde_json::Value>(&msg.content)
+                    && let Some(object) = record.as_object_mut()
+                    && let Ok(reading_val) = serde_json::to_value(reading)
+                {
+                    object.insert("reading".to_string(), reading_val);
+                    serde_json::to_string(&record).unwrap_or_else(|_| msg.content.clone())
+                } else {
+                    msg.content.clone()
+                };
+                ChatMessage {
+                    id: None,
+                    role: msg.role.clone(),
+                    content,
+                    attachments: Vec::new(),
+                    timestamp: Some(msg.at),
+                    tool_call_id: msg.tool_call_id.clone(),
+                    stats: None,
+                    reasoning: Vec::new(),
+                    tool_calls: Vec::new(),
+                    translation: msg.translation.clone(),
+                    reading: None,
+                    card: None,
+                    thinking: msg.thinking.clone(),
+                }
             })
             .collect()
     }

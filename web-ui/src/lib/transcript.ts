@@ -1,4 +1,4 @@
-import type { ApiAttachment, ApiMessage, CommandCard, CommandReading } from './types';
+import type { ApiAttachment, ApiMessage, CommandCard, CommandReading, ToolSummary } from './types';
 
 export interface TranscriptEntry {
   kind: string;
@@ -91,15 +91,36 @@ export function foldTranscript(entries: TranscriptEntry[]): ApiMessage[] {
         break;
       }
       case 'toolCall': {
+        const summary: ToolSummary = {};
+        if (entry.reading) summary.reading = entry.reading;
+        if (entry.card) summary.card = entry.card;
+        if (typeof entry.arguments === 'string' && entry.arguments.trim().length > 0) {
+          try {
+            const parsed = JSON.parse(entry.arguments) as Record<string, unknown>;
+            if (typeof parsed.description === 'string' && parsed.description) {
+              summary.description = parsed.description;
+            }
+            if (typeof parsed.script === 'string' && parsed.script) {
+              summary.script = parsed.script;
+            }
+            if (parsed.sandbox === 'unsandboxed') {
+              summary.unsandboxed = true;
+            }
+            if (typeof parsed.interpreter === 'string' && parsed.interpreter) {
+              summary.interpreter = parsed.interpreter;
+            }
+          } catch {
+            // Keep unparseable persisted arguments untouched.
+          }
+        }
         pendingTools.push({
           stage: 'start',
           id: entry.callId,
           name: entry.name,
           variant: inferVariant(entry.name),
           arguments: entry.arguments,
-          summary: entry.reading ? { reading: entry.reading } : undefined,
+          summary: Object.keys(summary).length > 0 ? summary : undefined,
           seq: seq++,
-          ...(entry.card ? { summary: { card: entry.card } } : {}),
         });
         if (entry.status !== 'running') {
           pendingTools.push({
@@ -143,6 +164,30 @@ export function withToolCard(
       toolEvent: events.map((event) =>
         event.stage === 'start' && event.id === callId
           ? { ...event, summary: { ...(event.summary as object | undefined), card } }
+          : event,
+      ),
+    };
+  });
+}
+
+/**
+ * `messages` with the reading of the terminal call `callId` replaced (for
+ * example when the fast model asynchronously finishes generating a title).
+ */
+export function withToolReading(
+  messages: ApiMessage[],
+  callId: string,
+  reading: CommandReading,
+): ApiMessage[] {
+  return messages.map((message) => {
+    if (!Array.isArray(message.toolEvent)) return message;
+    const events = message.toolEvent as Record<string, unknown>[];
+    if (!events.some((event) => event.stage === 'start' && event.id === callId)) return message;
+    return {
+      ...message,
+      toolEvent: events.map((event) =>
+        event.stage === 'start' && event.id === callId
+          ? { ...event, summary: { ...(event.summary as object | undefined), reading } }
           : event,
       ),
     };

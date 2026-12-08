@@ -1,0 +1,3 @@
+Summarize what this shell command does as a short imperative title (3-8 words). Output ONLY the plain title, with no quotes, markdown, or trailing period.
+
+{{ script }}

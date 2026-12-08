@@ -179,8 +179,10 @@ fn a_pipeline_and_a_list_keep_their_parts_and_links() {
     assert_eq!(reading.steps[1].intent, unknown("head -20"));
     assert!(matches!(reading.steps[0].intent, Intent::Search { .. }));
     assert!(matches!(reading.steps[3].intent, Intent::List { .. }));
-    // A compound list of distinct commands does not collapse to a single whole-command summary.
-    assert!(reading.summary.is_none());
+    // Build (`cargo test`) dominates the auxiliary search and listing.
+    let summary = reading.summary().expect("build dominates search/list");
+    assert_eq!(summary.line, "Run cargo test");
+    assert!(summary.has_other_commands);
 }
 
 #[test]
@@ -749,16 +751,18 @@ fn whole_command_summary_handles_leading_cd_and_rejects_compound_or_unsafe_pipel
     let cd_git = CommandReading::of("cd /repo/may && git log --oneline | head -5");
     assert_eq!(cd_git.summary().expect("cd && git").line, "Run git log");
 
-    // Leading `cd` before an edit stays unrecognised so diff paths are never misleading.
-    assert!(
-        CommandReading::of("cd sub && rm stale.txt")
-            .summary()
-            .is_none()
-    );
+    let cd_delete = CommandReading::of("cd sub && rm stale.txt");
+    let cd_delete_summary = cd_delete.summary().expect("cd && rm summary");
+    assert_eq!(cd_delete_summary.line, "Delete sub/stale.txt");
 
-    // Multi-command compound scripts stay unrecognised as a whole.
+    // Multi-command git inspection with `cd` and `echo` banners aggregates cleanly.
     let compound = "cd /Users/lexoliu/Coding/may && echo '=== may ===' && git log -1 | head -5; git branch | grep -i -e meter -e 877 | head -5";
-    assert!(CommandReading::of(compound).summary().is_none());
+    let compound_summary = CommandReading::of(compound)
+        .summary()
+        .cloned()
+        .expect("git aggregate");
+    assert_eq!(compound_summary.line, "Run git log, branch");
+    assert!(compound_summary.has_other_commands);
 
     // A pipeline with a mutating or unknown trailing stage never hides it behind stage 0.
     for unsafe_pipe in [
@@ -775,4 +779,87 @@ fn whole_command_summary_handles_leading_cd_and_rejects_compound_or_unsafe_pipel
             "{unsafe_pipe} must not reduce to a whole-command summary"
         );
     }
+
+    // Scripts with genuinely unknown commands still return None so mode 3 can
+    // fall back to the fast model.
+    assert!(
+        CommandReading::of("my_custom_script --flag && other_unknown_tool")
+            .summary()
+            .is_none()
+    );
+}
+
+#[test]
+fn smart_heuristics_track_literal_vars_scaffolding_dominance_and_ipc_commands() {
+    // Real-world script: literal var assignment + cat + heredoc write + echo banners + head reads.
+    let rescue_script = r#"D=/Users/lexoliu/.may/profiles/build/sessions/anger-woman/data/issue-877-rescue
+cat $D/bases.txt
+cat > $D/README.md <<'EOF'
+# Issue #877
+notes
+EOF
+echo "--- patch heads ---"; head -6 $D/may-877.patch; echo ...; head -6 $D/aither-877.patch"#;
+
+    let reading = CommandReading::of(rescue_script);
+    let summary = reading
+        .summary()
+        .expect("rescue script extracts primary write");
+    assert_eq!(
+        summary.line,
+        "Create /Users/lexoliu/.may/profiles/build/sessions/anger-woman/data/issue-877-rescue/README.md"
+    );
+    assert!(summary.has_other_commands);
+    assert!(reading.edit_files().is_some());
+    assert!(
+        reading.pure_edit_files().is_none(),
+        "auxiliary reads alongside an edit must keep raw script visible in approval prompts"
+    );
+
+    // Env-var prefixes and chained cargo checks aggregate cleanly.
+    let cargo_chain = CommandReading::of(
+        "cd /repo/may && cargo fmt --all && cargo clippy -p may-tui -- -D warnings && STOW_TEST_SANDBOX=off cargo nextest run -p may-tui",
+    );
+    assert_eq!(
+        cargo_chain.summary().expect("cargo chain").line,
+        "Run cargo fmt, clippy, nextest"
+    );
+
+    // May IPC commands and `gh` with read-only pipe filters.
+    assert_eq!(
+        CommandReading::of(r#"session search "decode meter" 2>&1 | head -30"#)
+            .summary()
+            .expect("session search")
+            .line,
+        "Run session search"
+    );
+    assert_eq!(
+        CommandReading::of("gh pr view 1449 --json state | jq .state")
+            .summary()
+            .expect("gh pr view")
+            .line,
+        "Run gh pr view"
+    );
+    assert_eq!(
+        CommandReading::of("issue view 1448")
+            .summary()
+            .expect("issue view")
+            .line,
+        "Run issue view"
+    );
+
+    // Multi-file reads aggregate cleanly.
+    assert_eq!(
+        CommandReading::of("cat a.rs; head -20 b.rs; tail -10 c.rs")
+            .summary()
+            .expect("multi read")
+            .line,
+        "Read 3 files"
+    );
+
+    // Dynamic variable assignment is never fabricated as literal.
+    assert!(
+        CommandReading::of("D=$(mktemp -d)\ncat > $D/out.txt <<'EOF'\nhi\nEOF")
+            .summary()
+            .is_none()
+    );
 }

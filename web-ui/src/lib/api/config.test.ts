@@ -42,6 +42,7 @@ function makeConfig(): UiFullConfig {
       warnOnModelChange: true,
       showTokenUsage: true,
       showDecodeSpeed: true,
+      toolDescriptionMode: 'pattern_with_fast_fallback',
       networkPolicyMode: 'disabled',
       networkPolicyHosts: [],
     },

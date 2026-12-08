@@ -1125,9 +1125,10 @@ mod tests {
     /// The subagent assembly of a session whose shell has default budgets.
     fn test_subagents() -> SubagentAssembly {
         SubagentAssembly {
-            toolkit: crate::shell::ShellToolkit::of(&crate::shell::ShellBudgets::of(
-                &crate::config::ShellSettings::default(),
-            )),
+            toolkit: crate::shell::ShellToolkit::of(
+                &crate::shell::ShellBudgets::of(&crate::config::ShellSettings::default()),
+                aither_sandbox::DescriptionPolicy::UnsandboxedOnly,
+            ),
             cache_lifetime: aither_agent::context::CacheLifetime::Permanent,
             keep_alive: None,
             instructions: Vec::new(),

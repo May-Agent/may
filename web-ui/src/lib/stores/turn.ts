@@ -5,6 +5,7 @@ import type {
   ChatRequestPayload,
   ChatStreamEvent,
   CommandCard,
+  CommandReading,
 } from '../types';
 import { sendMessage, stopSession } from '../api/chat';
 import {
@@ -254,6 +255,13 @@ export const useTurnStore = create<TurnSliceState>((set, get) => {
             // so the settled messages take it as well as the turn in progress.
             const { id, card } = frame.data as unknown as { id: string; card: CommandCard | null };
             useSessionsStore.getState().applyToolCard(sessionId, id, card);
+          }
+          if (frame.event === 'tool_reading') {
+            const { id, reading } = frame.data as unknown as {
+              id: string;
+              reading: CommandReading;
+            };
+            useSessionsStore.getState().applyToolReading(sessionId, id, reading);
           }
           handle(sessionId, { ...frame.data, kind: frame.event } as unknown as ChatStreamEvent);
           return;

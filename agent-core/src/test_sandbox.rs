@@ -155,6 +155,7 @@ impl TestTerminal {
             pool: None,
             connectivity: None,
             jobs,
+            description_policy: aither_sandbox::DescriptionPolicy::UnsandboxedOnly,
         }
         .build(commands.build())
         .await

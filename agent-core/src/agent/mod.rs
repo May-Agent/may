@@ -109,7 +109,7 @@ pub use live_resources::{
 pub use loop_watch::LoopLimits;
 pub use may::{
     AgentEnvironment, MayAgent, MayAgentConfig, MayAgentError, MayAgentSessionInput,
-    generate_session_title, prewarm_host_tools,
+    generate_session_title, generate_tool_title, prewarm_host_tools,
 };
 pub use may::{TurnSyncInput, side_slot};
 pub use may_client::command_cards;

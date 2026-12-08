@@ -57,6 +57,9 @@ pub struct TurnEvents<'t, 's, S> {
     /// Where the agent's terminal commands run: the directory a call's
     /// reading places an edit's hunks in.
     pub workdir: &'t std::path::Path,
+    /// Whether this session is non-interactive (`may "<prompt>"`): disables
+    /// fast-model title fallback so no tokens are spent on UI titles nobody reads.
+    pub non_interactive: bool,
     pub started_at: Instant,
     /// Whether the request asked the provider for reasoning text, which arms
     /// the reasoning phase at every tool-result boundary.
@@ -630,7 +633,70 @@ impl<S: ChatSink> TurnEvents<'_, '_, S> {
                 );
                 let summary = locate_reading(self.workdir, summary).await;
                 if let Some(reading) = summary.reading.clone() {
-                    self.located_readings.insert(id.clone(), reading);
+                    self.located_readings.insert(id.clone(), reading.clone());
+                    // Mode 3 (`pattern_with_fast_fallback`): when a sandboxed
+                    // terminal call was not recognised by local heuristics, ask
+                    // the fast-tier model asynchronously for a short title and
+                    // stream/persist the updated reading.
+                    if name == "terminal"
+                        && !summary.unsandboxed
+                        && summary
+                            .description
+                            .as_deref()
+                            .is_none_or(|desc| desc.trim().is_empty())
+                        && reading.summary.is_none()
+                        && reading.generated_title.is_none()
+                        && let Some(script) = summary.script.clone()
+                    {
+                        let mode = self
+                            .state
+                            .config_snapshot()
+                            .preferences
+                            .tool_description_mode;
+                        if mode.fast_model_fallback(self.non_interactive) {
+                            let state = Arc::clone(self.state);
+                            let session_id = self.session_id.as_str().to_owned();
+                            let call_id = id.clone();
+                            let updated_readings = self.turn_persister.updated_readings();
+                            let mut base_reading = reading;
+                            self.state.tokio_handle.spawn(async move {
+                                let config = (*state.config_snapshot()).clone();
+                                let redactor = crate::secrets::SecretRedactor::new(&state.may_dir);
+                                let Some(title) = crate::agent::generate_tool_title(
+                                    crate::agent::Providers::new(&config, &state.pushed_providers),
+                                    &script,
+                                    &redactor,
+                                )
+                                .await
+                                else {
+                                    return;
+                                };
+                                base_reading.generated_title = Some(title);
+                                updated_readings
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .insert(call_id.clone(), base_reading.clone());
+                                if let Err(error) = state
+                                    .db()
+                                    .set_tool_event_reading(&session_id, &call_id, &base_reading)
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        %error,
+                                        call_id,
+                                        "failed to persist fast-model tool title"
+                                    );
+                                }
+                                super::publish_tool_reading(
+                                    &state.turn_hub,
+                                    &session_id,
+                                    "",
+                                    &call_id,
+                                    &base_reading,
+                                );
+                            });
+                        }
+                    }
                 }
                 let record = ToolEventRecord::Start {
                     id: id.clone(),

@@ -153,6 +153,7 @@ pub fn build_ui_full_config(config: &MayConfig) -> UiFullConfig {
             warn_on_model_change: config.preferences.warn_on_model_change,
             show_token_usage: config.preferences.show_token_usage,
             show_decode_speed: config.preferences.show_decode_speed,
+            tool_description_mode: config.preferences.tool_description_mode,
             network_policy_mode: config.preferences.network_policy.mode,
             network_policy_hosts: config.preferences.network_policy.hosts.clone(),
         },
@@ -302,6 +303,7 @@ async fn run_save_full_config(state: Arc<DaemonState>, req: UiFullConfig) -> Sky
     updated.preferences.warn_on_model_change = req.preferences.warn_on_model_change;
     updated.preferences.show_token_usage = req.preferences.show_token_usage;
     updated.preferences.show_decode_speed = req.preferences.show_decode_speed;
+    updated.preferences.tool_description_mode = req.preferences.tool_description_mode;
     updated.preferences.network_policy.mode = req.preferences.network_policy_mode;
     updated.preferences.network_policy.hosts = req
         .preferences

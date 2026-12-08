@@ -224,6 +224,7 @@ impl PermissionApprover {
             request: crate::session::PersistedPermissionRequestPayload {
                 mode: payload.mode,
                 script: payload.script,
+                description: payload.description,
                 session_id: payload.session_id,
                 agent_id: payload.agent_id,
                 reading: payload.reading,
@@ -314,6 +315,23 @@ impl PermissionApprover {
         interpreter: Option<aither_sandbox::Interpreter>,
         call: Option<aither_core::llm::ToolCallId>,
     ) -> Result<bool, PermissionError> {
+        self.request_and_wait_for_call_with_description(mode, script, None, interpreter, call)
+            .await
+    }
+
+    /// [`Self::request_and_wait_for_call`] carrying an optional model-provided
+    /// `description` explaining why escalation was requested.
+    ///
+    /// # Errors
+    /// Returns [`PermissionError`] when the request cannot be delivered or the wait is interrupted.
+    pub async fn request_and_wait_for_call_with_description(
+        &self,
+        mode: SandboxMode,
+        script: String,
+        description: Option<String>,
+        interpreter: Option<aither_sandbox::Interpreter>,
+        call: Option<aither_core::llm::ToolCallId>,
+    ) -> Result<bool, PermissionError> {
         if self.yolo().await? {
             self.record_yolo_grant(mode.into(), &script).await?;
             return Ok(true);
@@ -326,6 +344,7 @@ impl PermissionApprover {
             mode.into(),
             &format!("{} mode", mode.description()),
             script,
+            description,
             interpreter,
             call,
             OnTimeout::Deny,
@@ -381,6 +400,7 @@ impl PermissionApprover {
             "publishing",
             text,
             None,
+            None,
             call,
             on_timeout,
         )
@@ -401,6 +421,7 @@ impl PermissionApprover {
         history: PermissionHistoryMode,
         what: &str,
         script: String,
+        description: Option<String>,
         interpreter: Option<aither_sandbox::Interpreter>,
         call: Option<aither_core::llm::ToolCallId>,
         on_timeout: OnTimeout,
@@ -420,9 +441,13 @@ impl PermissionApprover {
 
         let reading = (mode != PermissionRequestMode::Publish)
             .then(|| crate::command_reading::CommandReading::of(&script));
+        let description = description
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
         let payload = PermissionRequest {
             mode,
             script,
+            description,
             session_id: Some(session_id.clone()),
             agent_id: Some(self.agent_id.clone()),
             reading,
@@ -594,9 +619,10 @@ impl Approver for PermissionApprover {
         let interpreter = request.call().and_then(|call| self.interpreters.get(call));
         let call = request.call().map(|identity| identity.call().clone());
         match self
-            .request_and_wait_for_call(
+            .request_and_wait_for_call_with_description(
                 SandboxMode::Unsandboxed,
                 request.subject().to_string(),
+                request.reason().map(str::to_owned),
                 interpreter,
                 call,
             )
@@ -705,5 +731,57 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert!(responder.respond(&pending[0], true));
         assert!(wait.await.expect("join").expect("answered"));
+    }
+
+    #[tokio::test]
+    async fn approver_forwards_unsandboxed_reason_to_persisted_request() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = crate::db::ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("open db");
+        db.create_session("session-desc", None, None)
+            .await
+            .expect("create session");
+        let runtime = Arc::new(crate::session::SessionRuntimeService::new(
+            db,
+            crate::ui_event_bus::UiEventBus::new(),
+            crate::session::MayHomePaths::new(dir.path().to_path_buf()),
+        ));
+        let approver = PermissionApprover::new()
+            .with_runtime_service(runtime.clone())
+            .with_approval_timeout(std::time::Duration::from_secs(30))
+            .for_session("session-desc");
+        let responder = approver.clone();
+        let request = ApprovalRequest::new(
+            aither_core::llm::ApprovalKind::new(UNSANDBOXED_KIND),
+            "cargo install --path .",
+        )
+        .with_reason("Install local binary into ~/.cargo/bin");
+
+        let wait = tokio::spawn(async move { approver.approve(request).await });
+
+        let persisted = loop {
+            let summaries = runtime
+                .db()
+                .list_session_runtime_summaries(&["session-desc".to_string()])
+                .await
+                .expect("load summaries");
+            if let Some(item) = summaries
+                .get("session-desc")
+                .and_then(|summary| summary.waiting_permission.clone())
+            {
+                break item;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(
+            persisted.request.description.as_deref(),
+            Some("Install local binary into ~/.cargo/bin")
+        );
+        assert!(responder.respond(&persisted.id, true));
+        assert_eq!(
+            wait.await.expect("join").expect("approved"),
+            Approval::Approved
+        );
     }
 }

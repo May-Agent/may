@@ -2608,8 +2608,22 @@ fn render_permission_confirm(
                 .fg(Color::Cyan)
                 .add_modifier(ratatui::style::Modifier::BOLD),
         )),
-        Line::from(""),
     ];
+    if let Some(description) = state
+        .request
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        content.push(Line::from(Span::styled(
+            format!("  reason: {description}"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        )));
+    }
+    content.push(Line::from(""));
     if let Some(reading) = state.shown_reading() {
         content.push(Line::from(Span::styled(
             "It will:",
@@ -2662,7 +2676,7 @@ fn render_permission_confirm(
         .request
         .reading
         .as_ref()
-        .is_some_and(|reading| reading.edit_files().is_some())
+        .is_some_and(|reading| reading.pure_edit_files().is_some())
     {
         keys.push(Span::raw("    "));
         keys.push(Span::styled("[S] ", Style::default().fg(Color::Yellow)));
@@ -4124,6 +4138,33 @@ mod tests {
         assert_eq!(
             terminal.get_cursor_position().unwrap(),
             ratatui::layout::Position::new(expected_x, area.y)
+        );
+    }
+
+    #[test]
+    fn unsafe_approval_prompt_displays_model_description_and_raw_script_when_auxiliary_commands_ran()
+     {
+        let script = "D=/tmp/work\ncat $D/in.txt\ncat > $D/out.md <<'EOF'\nhello\nEOF";
+        let mut request = may_protocol::session_runtime::PersistedPermissionRequestPayload::new(
+            may_protocol::permission::PermissionRequestMode::Unsafe,
+            script.to_string(),
+            None,
+            None,
+        );
+        request.description = Some("Write rescue notes outside sandbox".to_string());
+        let state = crate::state::PermissionConfirmState {
+            request_id: "p-unsafe".to_string(),
+            request,
+            show_script: false,
+        };
+        let screen = permission_screen(&state).join("\n");
+        assert!(
+            screen.contains("reason: Write rescue notes outside sandbox"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("cat $D/in.txt"),
+            "auxiliary reads alongside an edit must still display the raw script:\n{screen}"
         );
     }
 }

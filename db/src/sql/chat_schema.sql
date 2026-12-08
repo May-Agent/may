@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS session_companions (session_id TEXT PRIMARY KEY, pare
 CREATE INDEX IF NOT EXISTS idx_session_companions_parent ON session_companions(parent_session_id);
 CREATE TABLE IF NOT EXISTS session_yolo (session_id TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS session_memory (session_id TEXT PRIMARY KEY, disabled BOOLEAN NOT NULL, updated_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS session_pending_permissions (request_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, mode TEXT NOT NULL, script TEXT NOT NULL, created_at TEXT NOT NULL, agent_id TEXT);
+CREATE TABLE IF NOT EXISTS session_pending_permissions (request_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, mode TEXT NOT NULL, script TEXT NOT NULL, created_at TEXT NOT NULL, agent_id TEXT, description TEXT);
 CREATE TABLE IF NOT EXISTS session_pending_workspace (request_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, path TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id);
 CREATE INDEX IF NOT EXISTS idx_messages_session_role ON messages(session_id, role);

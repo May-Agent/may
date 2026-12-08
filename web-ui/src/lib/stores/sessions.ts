@@ -3,6 +3,7 @@ import type {
   ApiMessage,
   ApiSession,
   CommandCard,
+  CommandReading,
   SessionPlanState,
   SessionRuntimeSummary,
 } from '../types';
@@ -20,7 +21,7 @@ import {
 } from '../api/sessions';
 import { putSessionTasks } from '../api/tasks';
 import { ApiError } from '../api/client';
-import { foldTranscript, withToolCard } from '../transcript';
+import { foldTranscript, withToolCard, withToolReading } from '../transcript';
 import { useConfigStore } from './config';
 
 /** The daemon's answer for a cloud session whose codespace is suspended. */
@@ -124,6 +125,8 @@ interface SessionsState {
   withdrawUserMessage: (sessionId: string, content: string) => void;
   /** The card of a finished turn's terminal call changed (a question was answered). */
   applyToolCard: (sessionId: string, callId: string, card: CommandCard | null) => void;
+  /** The reading of a terminal call changed (fast-model title arrived). */
+  applyToolReading: (sessionId: string, callId: string, reading: CommandReading) => void;
   /**
    * A turn ended: the oldest not-yet-stored user message takes the id the
    * daemon stored it under, and the reply, when the turn stored one, joins
@@ -467,6 +470,15 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
       messages: {
         ...prev.messages,
         [sessionId]: withToolCard(prev.messages[sessionId] ?? [], callId, card),
+      },
+    }));
+  },
+
+  applyToolReading(sessionId, callId, reading) {
+    set((prev) => ({
+      messages: {
+        ...prev.messages,
+        [sessionId]: withToolReading(prev.messages[sessionId] ?? [], callId, reading),
       },
     }));
   },

@@ -485,7 +485,10 @@ where
                 }
             };
             let budgets = crate::shell::ShellBudgets::of(&crate::config::ShellSettings::default());
-            let toolkit = crate::shell::ShellToolkit::of(&budgets);
+            let toolkit = crate::shell::ShellToolkit::of(
+                &budgets,
+                aither_sandbox::DescriptionPolicy::Omitted,
+            );
             let assembly = crate::shell::ShellAssembly {
                 tools,
                 container: None,
@@ -514,6 +517,7 @@ where
                 pool: None,
                 connectivity: None,
                 jobs: None,
+                description_policy: aither_sandbox::DescriptionPolicy::Omitted,
             };
             let shell = match assembly.build(registry_builder.build()).await {
                 Ok(sh) => sh,

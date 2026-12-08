@@ -1811,6 +1811,7 @@ impl From<may_protocol::session_runtime::SessionRuntimeSummary> for SessionRunti
                     request: may_protocol::permission::PermissionRequest {
                         mode: request.request.mode,
                         script: request.request.script,
+                        description: request.request.description,
                         session_id: request.request.session_id,
                         agent_id: request.request.agent_id,
                         reading: request.request.reading,
@@ -2239,6 +2240,9 @@ pub struct UiPreferencesConfig {
     pub show_token_usage: bool,
     /// Whether decode speed is shown.
     pub show_decode_speed: bool,
+    /// How human-readable titles for `terminal` tool calls are generated.
+    #[serde(default)]
+    pub tool_description_mode: may_protocol::command_reading::ToolDescriptionMode,
     /// The network policy mode.
     #[schema(value_type = String)]
     pub network_policy_mode: NetworkPolicyMode,

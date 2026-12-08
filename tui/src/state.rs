@@ -626,13 +626,13 @@ pub struct PermissionConfirmState {
 
 impl PermissionConfirmState {
     /// The file-edit reading the dialog renders as a diff, unless the raw
-    /// script was asked for or the script does not reduce to a whole-command edit.
+    /// script was asked for or the script does not reduce to a pure file edit.
     #[must_use]
     pub fn shown_reading(&self) -> Option<&may_protocol::command_reading::CommandReading> {
         self.request
             .reading
             .as_ref()
-            .filter(|reading| reading.edit_files().is_some() && !self.show_script)
+            .filter(|reading| reading.pure_edit_files().is_some() && !self.show_script)
     }
 }
 
@@ -1236,8 +1236,7 @@ impl ConfigState {
     pub const fn row_count(&self, _config: &MayConfig) -> usize {
         match self.section {
             ConfigSection::Providers => self.provider_ids.len() + 1,
-            ConfigSection::Models => 5,
-            ConfigSection::Preferences => 4,
+            ConfigSection::Models | ConfigSection::Preferences => 5,
         }
     }
 

@@ -6,7 +6,7 @@ import { respondPermission } from '@/lib/api/interactions';
 import { useTranslation, type MessageKey } from '@/lib/i18n';
 import { ShieldAlert, Shield } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { editFilesOf } from '@/lib/commandReading';
+import { pureEditFilesOf } from '@/lib/commandReading';
 import { PermissionBody } from './PermissionBody';
 
 const MODE_LABEL: Record<PermissionRequestMode, MessageKey> = {
@@ -62,7 +62,7 @@ export function PermissionModal({ request }: PermissionModalProps) {
             {t('modals.permission.command')}
           </div>
           <PermissionBody request={request} showScript={showScript} />
-          {editFilesOf(request.reading) !== null && (
+          {pureEditFilesOf(request.reading) !== null && (
             <button
               type="button"
               className="text-xs text-muted-foreground underline-offset-2 hover:underline"
