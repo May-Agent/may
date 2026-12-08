@@ -83,7 +83,9 @@ where
     T: CommandUsage<Arguments = SubagentArgs, Res = ToolResult> + Send + Sync + 'static,
 {
     fn usage(&self) -> impl Future<Output = String> + Send {
-        self.subagent.usage()
+        let schema = serde_json::to_value(schemars::schema_for!(ExploreArgs))
+            .expect("ExploreArgs schema serializes");
+        std::future::ready(crate::ipc::schema_to_help(&schema))
     }
 }
 

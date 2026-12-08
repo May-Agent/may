@@ -28,7 +28,6 @@ use aither_sandbox::{JobMemory, MemorySize, MemorySnapshot};
 use aither_agent::Instant;
 
 use super::host_load::{HostLoadEvent, MemoryPressure, psi_memory_pressure};
-use super::pressure::{LevelTracker, Shift};
 
 /// The final warning an agent has not yet acted on.
 #[derive(Debug)]
@@ -41,20 +40,20 @@ struct Warned {
 /// What the guard remembers of one domain between readings.
 #[derive(Debug)]
 struct Watch {
-    pressure: LevelTracker<MemoryPressure>,
+    critical: bool,
     warned: Option<Warned>,
 }
 
 impl Watch {
     const fn new() -> Self {
         Self {
-            pressure: LevelTracker::new(MemoryPressure::Normal),
+            critical: false,
             warned: None,
         }
     }
 
     /// Takes the domain's pressure (`None` when it could not be read, which
-    /// leaves the last level in force) and its memory at `now`, and returns
+    /// leaves the last state in force) and its memory at `now`, and returns
     /// the alerts due, killing the job a final warning named when its window
     /// passed unanswered.
     async fn observe(
@@ -65,36 +64,25 @@ impl Watch {
         snapshot: &MemorySnapshot,
     ) -> Vec<HostLoadEvent> {
         let domain = snapshot.domain;
-        let pressure = pressure.unwrap_or_else(|| self.pressure.level());
+        let critical = pressure.map_or(self.critical, |level| level == MemoryPressure::Critical);
         let mut events = Vec::new();
-        match self.pressure.observe(pressure) {
-            Some(Shift::Rose(MemoryPressure::Warning)) => {
-                events.push(HostLoadEvent::MemoryYellow {
-                    domain,
-                    jobs: snapshot.jobs.clone(),
-                });
-            }
-            Some(Shift::Rose(MemoryPressure::Critical)) => {
-                events.push(HostLoadEvent::MemoryRed {
-                    domain,
-                    jobs: snapshot.jobs.clone(),
-                });
-            }
-            Some(Shift::Fell(level)) => {
-                events.push(HostLoadEvent::MemoryDroppedBack {
-                    domain,
-                    level,
-                    jobs: snapshot.jobs.clone(),
-                });
-            }
-            Some(Shift::Rose(MemoryPressure::Normal)) | None => {}
+        if critical && !self.critical {
+            events.push(HostLoadEvent::MemoryRed {
+                domain,
+                jobs: snapshot.jobs.clone(),
+            });
+        } else if !critical && self.critical {
+            events.push(HostLoadEvent::MemoryDroppedBack {
+                domain,
+                jobs: snapshot.jobs.clone(),
+            });
         }
+        self.critical = critical;
 
         let capacity = snapshot.capacity_bytes;
         let alone = snapshot.exceeded_by(snapshot.own_bytes);
-        let together = snapshot.exceeded_by(snapshot.total_bytes)
-            && pressure == MemoryPressure::Critical
-            && snapshot.largest_contributor;
+        let together =
+            snapshot.exceeded_by(snapshot.total_bytes) && critical && snapshot.largest_contributor;
         if !(alone || together) {
             self.warned = None;
             return events;

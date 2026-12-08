@@ -378,4 +378,32 @@ async fn host_conditions_emit_tail_blocks_while_high_and_clear_on_normal() {
         conditions.blocks(req).await,
         [] as [aither_agent::ContextBlock; 0]
     );
+
+    // Critical memory pressure emits a tail alert and clears on drop-back.
+    senders
+        .send(HostLoadEvent::MemoryRed {
+            domain: aither_sandbox::MemoryDomain::Machine,
+            jobs: Vec::new(),
+        })
+        .await;
+    let red_blocks = conditions.blocks(req).await;
+    assert_eq!(red_blocks.len(), 1);
+    assert_eq!(red_blocks[0].placement(), Placement::Tail);
+    assert!(
+        red_blocks[0]
+            .block()
+            .content()
+            .contains("pressure: critical")
+    );
+
+    senders
+        .send(HostLoadEvent::MemoryDroppedBack {
+            domain: aither_sandbox::MemoryDomain::Machine,
+            jobs: Vec::new(),
+        })
+        .await;
+    assert_eq!(
+        conditions.blocks(req).await,
+        [] as [aither_agent::ContextBlock; 0]
+    );
 }

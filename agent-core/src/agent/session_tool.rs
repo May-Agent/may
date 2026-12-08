@@ -29,108 +29,189 @@ pub enum SessionOutputMode {
 
 /// Search May sessions by what was discussed, or inspect, read and list them.
 ///
-/// `session "find <regex>"` is rule-based search over session history, newest
-/// first, not the ranked index: `--session-id`, `--role`, `--since`, `--until`
-/// and `--title-contains` filter in SQLite, then the regex runs over message
-/// text. `--ignore-case` matches ignoring case, `--context N` shows N
-/// neighbouring messages per match, `--count` reports matching messages per
-/// session, `--tools` also searches tool calls and their output, `--limit`
-/// (default 20, at most 200) and `--offset` page the matches. Thinking is
-/// never searched. A hit names its session and message id; read it in place
-/// with `session "messages <session>" --around <message id>`.
+/// Subcommands:
+/// - `session search <query> [--output-mode sessions|messages] [--session-id id] [--limit n]`
+///   — semantic search over past sessions using natural language
+/// - `session find <regex> [--session-id id] [--role r] [--since ts] [--until ts] [--title-contains s] [--ignore-case] [--context n] [--count] [--tools] [--limit n] [--offset n]`
+///   — rule-based regex search over session history, newest first (thinking is never searched)
+/// - `session inspect <session-id>` — show metadata and summary for a session
+/// - `session messages <session-id> [--around <message-id>] [--context n]` — read messages
+/// - `session list [--limit n] [--offset n] [--include-current] [--include-archived]`
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct SessionArgs {
-    /// Optional command-form input. Supported:
-    /// - `session <id> search <prompt>`
-    /// - `session search <prompt>`
-    /// - `session find <regex>`
-    /// - `session inspect <id>`
-    /// - `session messages <id>`
-    /// - `session list`
-    #[serde(default)]
-    pub command: Option<String>,
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SessionArgs {
+    /// Semantic search over past sessions using natural language.
+    Search {
+        /// What to find, described in natural language.
+        #[schemars(extend("x-positional" = true))]
+        query: Vec<String>,
 
-    /// What to find, described in natural language; with `find`, the regular
-    /// expression after it.
-    pub query: String,
+        /// Output mode: `sessions` (aggregated) or `messages`.
+        #[serde(default = "default_output_mode")]
+        output_mode: SessionOutputMode,
 
-    /// Output mode: `sessions` (aggregated) or `messages`.
-    #[serde(default = "default_output_mode")]
-    pub output_mode: SessionOutputMode,
+        /// Max returned rows.
+        #[serde(default = "default_limit")]
+        limit: usize,
 
-    /// Max returned rows.
-    #[serde(default = "default_limit")]
-    pub limit: usize,
+        /// Skip N rows after ranking.
+        #[serde(default)]
+        offset: usize,
 
-    /// Skip N rows after ranking.
-    #[serde(default)]
-    pub offset: usize,
+        /// Filter by exact session id.
+        #[serde(default)]
+        session_id: Option<String>,
 
-    /// Filter by exact session id.
-    #[serde(default)]
-    pub session_id: Option<String>,
+        /// Exclude exact session id.
+        #[serde(default)]
+        exclude_session_id: Option<String>,
 
-    /// Exclude exact session id.
-    #[serde(default)]
-    pub exclude_session_id: Option<String>,
+        /// Filter by model id.
+        #[serde(default)]
+        model: Option<String>,
 
-    /// Filter by model id.
-    #[serde(default)]
-    pub model: Option<String>,
+        /// Filter by exact profile id.
+        #[serde(default)]
+        profile_id: Option<String>,
 
-    /// Filter by exact profile id.
-    #[serde(default)]
-    pub profile_id: Option<String>,
+        /// Filter by message role.
+        #[serde(default)]
+        role: Option<String>,
 
-    /// Filter by message role.
-    #[serde(default)]
-    pub role: Option<String>,
+        /// Filter by timestamp >= value (RFC3339-like string).
+        #[serde(default)]
+        since: Option<String>,
 
-    /// Filter by timestamp >= value (RFC3339-like string).
-    #[serde(default)]
-    pub since: Option<String>,
+        /// Filter by timestamp <= value (RFC3339-like string).
+        #[serde(default)]
+        until: Option<String>,
 
-    /// Filter by timestamp <= value (RFC3339-like string).
-    #[serde(default)]
-    pub until: Option<String>,
+        /// Filter by session title contains text.
+        #[serde(default)]
+        title_contains: Option<String>,
 
-    /// Filter by session title contains text.
-    #[serde(default)]
-    pub title_contains: Option<String>,
+        /// Include full message content in output.
+        #[serde(default)]
+        include_content: bool,
 
-    /// Include full message content in output.
-    #[serde(default)]
-    pub include_content: bool,
+        /// Include current session. Default false.
+        #[serde(default)]
+        include_current: bool,
 
-    /// With `session messages <id>`: return only the messages around this
-    /// message id instead of the whole session.
-    #[serde(default)]
-    pub around: Option<i64>,
+        /// Include archived sessions. Default false.
+        #[serde(default)]
+        include_archived: bool,
+    },
 
-    /// With `--around`: how many messages to return on each side. Default 3.
-    #[serde(default)]
-    pub context: Option<usize>,
+    /// Rule-based regex search over session history, newest first.
+    Find {
+        /// Regular expression to match against message text.
+        #[schemars(extend("x-positional" = true))]
+        pattern: Vec<String>,
 
-    /// Include current session. Default false.
-    #[serde(default)]
-    pub include_current: bool,
+        /// Filter by exact session id.
+        #[serde(default)]
+        session_id: Option<String>,
 
-    /// Include archived sessions. Default false.
-    #[serde(default)]
-    pub include_archived: bool,
+        /// Filter by message role.
+        #[serde(default)]
+        role: Option<String>,
 
-    /// With `find`: match the pattern ignoring case.
-    #[serde(default)]
-    pub ignore_case: bool,
+        /// Filter by timestamp >= value (RFC3339-like string).
+        #[serde(default)]
+        since: Option<String>,
 
-    /// With `find`: report the number of matching messages per session
-    /// instead of the matches.
-    #[serde(default)]
-    pub count: bool,
+        /// Filter by timestamp <= value (RFC3339-like string).
+        #[serde(default)]
+        until: Option<String>,
 
-    /// With `find`: also search tool calls and their output.
-    #[serde(default)]
-    pub tools: bool,
+        /// Filter by session title contains text.
+        #[serde(default)]
+        title_contains: Option<String>,
+
+        /// Match the pattern ignoring case.
+        #[serde(default)]
+        ignore_case: bool,
+
+        /// Number of neighbouring messages per match.
+        #[serde(default)]
+        context: Option<usize>,
+
+        /// Report matching message count per session instead of matches.
+        #[serde(default)]
+        count: bool,
+
+        /// Also search tool calls and their output.
+        #[serde(default)]
+        tools: bool,
+
+        /// Max returned rows (default 20, at most 200).
+        #[serde(default = "default_limit")]
+        limit: usize,
+
+        /// Skip N rows.
+        #[serde(default)]
+        offset: usize,
+    },
+
+    /// Show metadata and summary for a session.
+    Inspect {
+        /// Session id to inspect.
+        session_id: String,
+    },
+
+    /// Read messages from a session.
+    Messages {
+        /// Session id to read messages from.
+        session_id: String,
+
+        /// Return only messages around this message id instead of the whole session.
+        #[serde(default)]
+        around: Option<i64>,
+
+        /// With `--around`: how many messages to return on each side. Default 3.
+        #[serde(default)]
+        context: Option<usize>,
+    },
+
+    /// List sessions matching optional filters.
+    List {
+        /// Max returned sessions.
+        #[serde(default = "default_limit")]
+        limit: usize,
+
+        /// Skip N sessions.
+        #[serde(default)]
+        offset: usize,
+
+        /// Include current session. Default false.
+        #[serde(default)]
+        include_current: bool,
+
+        /// Include archived sessions. Default false.
+        #[serde(default)]
+        include_archived: bool,
+
+        /// Filter by exact profile id.
+        #[serde(default)]
+        profile_id: Option<String>,
+
+        /// Filter by model id.
+        #[serde(default)]
+        model: Option<String>,
+
+        /// Filter by session title contains text.
+        #[serde(default)]
+        title_contains: Option<String>,
+
+        /// Filter by timestamp >= value (RFC3339-like string).
+        #[serde(default)]
+        since: Option<String>,
+
+        /// Filter by timestamp <= value (RFC3339-like string).
+        #[serde(default)]
+        until: Option<String>,
+    },
 }
 
 const fn default_output_mode() -> SessionOutputMode {
@@ -155,15 +236,6 @@ pub enum SessionToolError {
     /// The session store failed.
     #[error("database error: {0}")]
     Database(#[from] crate::db::ChatDbError),
-    /// A command's words could not be shell-parsed.
-    #[error("session command '{command}' contains invalid shell quoting: {source}")]
-    CommandWords {
-        /// The unparsable command line.
-        command: String,
-        /// The parse failure.
-        #[source]
-        source: shell_words::ParseError,
-    },
     /// `session find` failed.
     #[error(transparent)]
     Find(#[from] FindError),
@@ -179,18 +251,6 @@ pub enum SessionToolError {
     /// The session has no search index to query.
     #[error("this session has no search index")]
     NoIndex,
-    /// A command was given with no arguments.
-    #[error("{command_name} command must not be empty")]
-    EmptyCommand {
-        /// The command's name.
-        command_name: String,
-    },
-    /// A command that takes a prompt got none.
-    #[error("{command_name} command must include a search prompt")]
-    MissingCommandPrompt {
-        /// The command's name.
-        command_name: String,
-    },
     /// `session search` was called without a prompt.
     #[error("invalid session command: missing prompt after 'search'")]
     MissingSearchPrompt,
@@ -199,12 +259,6 @@ pub enum SessionToolError {
         "session search takes a description of what to find; use `session list` to list sessions by filters"
     )]
     WildcardQuery,
-    /// An action that needs a session id got none.
-    #[error("session action '{action}' requires a session id")]
-    MissingActionSessionId {
-        /// The action's name.
-        action: &'static str,
-    },
     /// The named session does not exist.
     #[error("session '{session_id}' was not found")]
     SessionNotFound {
@@ -232,32 +286,30 @@ struct SearchDefaults {
 }
 
 #[derive(Debug, Clone)]
+struct SessionSearchRequest {
+    query: String,
+    output_mode: SessionOutputMode,
+    limit: usize,
+    offset: usize,
+    session_id: Option<String>,
+    exclude_session_id: Option<String>,
+    model: Option<String>,
+    profile_id: Option<String>,
+    role: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    title_contains: Option<String>,
+    include_content: bool,
+    include_archived: bool,
+}
+
+#[derive(Debug, Clone)]
 enum SessionExecutionPlan {
-    Search(SessionArgs),
+    Search(SessionSearchRequest),
     Find(FindRequest),
     Inspect(SessionInspectRequest),
     Messages(SessionMessagesRequest),
     List(SessionListRequest),
-}
-
-impl FindRequest {
-    /// `session find <pattern>` with the filters `args` carries.
-    fn new(pattern: String, args: &SessionArgs) -> Self {
-        Self {
-            pattern,
-            session: args.session_id.clone(),
-            role: args.role.clone(),
-            since: args.since.clone(),
-            until: args.until.clone(),
-            title: args.title_contains.clone(),
-            ignore_case: args.ignore_case,
-            context: args.context,
-            count: args.count,
-            tools: args.tools,
-            limit: args.limit,
-            offset: args.offset,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -280,18 +332,6 @@ struct MessageWindow {
 
 const DEFAULT_AROUND_CONTEXT: usize = 3;
 
-impl SessionMessagesRequest {
-    fn new(session_id: String, args: &SessionArgs) -> Self {
-        Self {
-            session_id,
-            around: args.around.map(|message_id| MessageWindow {
-                message_id,
-                context: args.context.unwrap_or(DEFAULT_AROUND_CONTEXT),
-            }),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct SessionListRequest {
     limit: usize,
@@ -304,11 +344,6 @@ struct SessionListRequest {
     title_contains: Option<String>,
     since: Option<String>,
     until: Option<String>,
-}
-
-enum SessionCommandInput {
-    RawQuery,
-    Tokens(Vec<String>),
 }
 
 impl SessionTool {
@@ -330,22 +365,11 @@ impl SessionTool {
         self.may_dir.join("history.db")
     }
 
-    async fn normalize_args(
-        &self,
-        mut args: SessionArgs,
-    ) -> Result<SessionExecutionPlan, SessionToolError> {
+    fn build_plan(&self, args: SessionArgs) -> Result<SessionExecutionPlan, SessionToolError> {
         let defaults = SearchDefaults {
             current_session_id: self.current_session_id.clone(),
         };
-
-        if let Some(command) = args.command.take() {
-            let tokens = split_command_form_tokens(&command, "session")?;
-            let plan = build_execution_plan(args, SessionCommandInput::Tokens(tokens), &defaults)?;
-            return resolve_implicit_session_lookup(self.db_path(), plan).await;
-        }
-
-        let plan = build_execution_plan(args, SessionCommandInput::RawQuery, &defaults)?;
-        resolve_implicit_session_lookup(self.db_path(), plan).await
+        build_execution_plan(args, &defaults)
     }
 }
 
@@ -363,7 +387,7 @@ impl Tool for SessionTool {
         arguments: Self::Arguments,
         _cx: aither_core::llm::ToolContext,
     ) -> Result<Self::Res, Self::Error> {
-        let plan = self.normalize_args(arguments).await?;
+        let plan = self.build_plan(arguments)?;
         execute_plan(
             self.db_path(),
             self.index.as_ref(),
@@ -374,15 +398,124 @@ impl Tool for SessionTool {
     }
 }
 
-fn apply_search_defaults(args: &mut SessionArgs, defaults: &SearchDefaults) {
-    if !args.include_current && args.exclude_session_id.is_none() {
-        args.exclude_session_id = Some(defaults.current_session_id.clone());
+fn build_execution_plan(
+    args: SessionArgs,
+    defaults: &SearchDefaults,
+) -> Result<SessionExecutionPlan, SessionToolError> {
+    match args {
+        SessionArgs::Search {
+            query,
+            output_mode,
+            limit,
+            offset,
+            session_id,
+            mut exclude_session_id,
+            model,
+            profile_id,
+            role,
+            since,
+            until,
+            title_contains,
+            include_content,
+            include_current,
+            include_archived,
+        } => {
+            let query = query.join(" ").trim().to_string();
+            if query.is_empty() {
+                return Err(SessionToolError::MissingSearchPrompt);
+            }
+            if !include_current && exclude_session_id.is_none() {
+                exclude_session_id = Some(defaults.current_session_id.clone());
+            }
+            Ok(SessionExecutionPlan::Search(SessionSearchRequest {
+                query,
+                output_mode,
+                limit: limit.clamp(1, 200),
+                offset,
+                session_id,
+                exclude_session_id,
+                model,
+                profile_id,
+                role,
+                since,
+                until,
+                title_contains,
+                include_content,
+                include_archived,
+            }))
+        }
+        SessionArgs::Find {
+            pattern,
+            session_id,
+            role,
+            since,
+            until,
+            title_contains,
+            ignore_case,
+            context,
+            count,
+            tools,
+            limit,
+            offset,
+        } => {
+            let pattern = pattern.join(" ").trim().to_string();
+            if pattern.is_empty() {
+                return Err(SessionToolError::MissingFindPattern);
+            }
+            Ok(SessionExecutionPlan::Find(FindRequest {
+                pattern,
+                session: session_id,
+                role,
+                since,
+                until,
+                title: title_contains,
+                ignore_case,
+                context,
+                count,
+                tools,
+                limit,
+                offset,
+            }))
+        }
+        SessionArgs::Inspect { session_id } => {
+            Ok(SessionExecutionPlan::Inspect(SessionInspectRequest {
+                session_id,
+            }))
+        }
+        SessionArgs::Messages {
+            session_id,
+            around,
+            context,
+        } => Ok(SessionExecutionPlan::Messages(SessionMessagesRequest {
+            session_id,
+            around: around.map(|message_id| MessageWindow {
+                message_id,
+                context: context.unwrap_or(DEFAULT_AROUND_CONTEXT),
+            }),
+        })),
+        SessionArgs::List {
+            limit,
+            offset,
+            include_current,
+            include_archived,
+            profile_id,
+            model,
+            title_contains,
+            since,
+            until,
+        } => Ok(SessionExecutionPlan::List(SessionListRequest {
+            limit: limit.clamp(1, 200),
+            offset,
+            include_current,
+            include_archived,
+            current_session_id: defaults.current_session_id.clone(),
+            profile_id,
+            model,
+            title_contains,
+            since,
+            until,
+        })),
     }
-}
-
-fn normalize_common_args(mut args: SessionArgs) -> SessionArgs {
-    args.limit = args.limit.clamp(1, 200);
-    args
 }
 
 async fn execute_plan(
@@ -409,7 +542,7 @@ async fn execute_plan(
 async fn execute_search(
     index: &SessionSearchIndex,
     current_session_id: &str,
-    args: SessionArgs,
+    args: SessionSearchRequest,
 ) -> Result<ToolResult, SessionToolError> {
     let query = args.query.trim();
     if query.is_empty() || query == "*" {
@@ -716,220 +849,6 @@ async fn execute_list(
     Ok(ToolResult::text(text))
 }
 
-fn split_command_form_tokens(
-    command: &str,
-    command_name: &str,
-) -> Result<Vec<String>, SessionToolError> {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return Err(SessionToolError::EmptyCommand {
-            command_name: command_name.to_string(),
-        });
-    }
-
-    let mut prefix = String::with_capacity(command_name.len() + 1);
-    prefix.push_str(command_name);
-    prefix.push(' ');
-    let body = trimmed
-        .strip_prefix(prefix.as_str())
-        .unwrap_or(trimmed)
-        .trim();
-    if body.is_empty() {
-        return Err(SessionToolError::MissingCommandPrompt {
-            command_name: command_name.to_string(),
-        });
-    }
-
-    shell_words::split(body).map_err(|source| SessionToolError::CommandWords {
-        command: command_name.to_string(),
-        source,
-    })
-}
-
-fn build_execution_plan(
-    mut args: SessionArgs,
-    input: SessionCommandInput,
-    defaults: &SearchDefaults,
-) -> Result<SessionExecutionPlan, SessionToolError> {
-    match input {
-        SessionCommandInput::Tokens(tokens) => {
-            if let Some(plan) = plan_from_tokens(&tokens, &args, defaults)? {
-                return Ok(plan);
-            }
-            args.query = tokens.join(" ");
-        }
-        SessionCommandInput::RawQuery => {
-            if let Some(plan) = plan_from_raw_query(&args, defaults) {
-                return Ok(plan);
-            }
-        }
-    }
-
-    apply_search_defaults(&mut args, defaults);
-    Ok(SessionExecutionPlan::Search(normalize_common_args(args)))
-}
-
-async fn resolve_implicit_session_lookup(
-    db_path: PathBuf,
-    plan: SessionExecutionPlan,
-) -> Result<SessionExecutionPlan, SessionToolError> {
-    let SessionExecutionPlan::Search(args) = plan else {
-        return Ok(plan);
-    };
-    let Some(session_id) = implicit_session_lookup_candidate(&args) else {
-        return Ok(SessionExecutionPlan::Search(args));
-    };
-    let db = ChatDb::open(&db_path).await?;
-    if db.get_session(session_id).await?.is_some() {
-        return Ok(SessionExecutionPlan::Inspect(SessionInspectRequest {
-            session_id: session_id.to_string(),
-        }));
-    }
-    Ok(SessionExecutionPlan::Search(args))
-}
-
-fn implicit_session_lookup_candidate(args: &SessionArgs) -> Option<&str> {
-    if args.session_id.is_some() {
-        return None;
-    }
-    let candidate = args.query.trim();
-    if candidate.is_empty() || candidate == "*" || candidate.chars().any(char::is_whitespace) {
-        return None;
-    }
-    Some(candidate)
-}
-
-fn plan_from_tokens(
-    tokens: &[String],
-    args: &SessionArgs,
-    defaults: &SearchDefaults,
-) -> Result<Option<SessionExecutionPlan>, SessionToolError> {
-    let Some(first) = tokens.first().map(String::as_str) else {
-        return Ok(None);
-    };
-
-    if let [session_id, keyword, prompt_tokens @ ..] = tokens
-        && keyword == "search"
-    {
-        let prompt = prompt_tokens.join(" ");
-        if prompt.is_empty() {
-            return Err(SessionToolError::MissingSearchPrompt);
-        }
-        let mut next_args = args.clone();
-        next_args.session_id = Some(session_id.clone());
-        next_args.query = prompt;
-        apply_search_defaults(&mut next_args, defaults);
-        return Ok(Some(SessionExecutionPlan::Search(normalize_common_args(
-            next_args,
-        ))));
-    }
-
-    match first {
-        "find" => {
-            let pattern = tokens[1..].join(" ");
-            if pattern.is_empty() {
-                return Err(SessionToolError::MissingFindPattern);
-            }
-            Ok(Some(SessionExecutionPlan::Find(FindRequest::new(
-                pattern, args,
-            ))))
-        }
-        "search" => {
-            let prompt = tokens
-                .iter()
-                .skip(1)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(" ");
-            if prompt.is_empty() {
-                return Err(SessionToolError::MissingSearchPrompt);
-            }
-            let mut next_args = args.clone();
-            next_args.query = prompt;
-            apply_search_defaults(&mut next_args, defaults);
-            Ok(Some(SessionExecutionPlan::Search(normalize_common_args(
-                next_args,
-            ))))
-        }
-        "inspect" | "show" | "read" | "get" | "view" if tokens.len() == 2 => {
-            let session_id = tokens
-                .get(1)
-                .ok_or(SessionToolError::MissingActionSessionId { action: "inspect" })?;
-            Ok(Some(SessionExecutionPlan::Inspect(SessionInspectRequest {
-                session_id: session_id.clone(),
-            })))
-        }
-        "messages" if tokens.len() == 2 => {
-            let session_id = tokens
-                .get(1)
-                .ok_or(SessionToolError::MissingActionSessionId { action: "messages" })?;
-            Ok(Some(SessionExecutionPlan::Messages(
-                SessionMessagesRequest::new(session_id.clone(), args),
-            )))
-        }
-        "list" if tokens.len() == 1 => Ok(Some(SessionExecutionPlan::List(SessionListRequest {
-            limit: args.limit.clamp(1, 200),
-            offset: args.offset,
-            include_current: args.include_current,
-            include_archived: args.include_archived,
-            current_session_id: defaults.current_session_id.clone(),
-            profile_id: args.profile_id.clone(),
-            model: args.model.clone(),
-            title_contains: args.title_contains.clone(),
-            since: args.since.clone(),
-            until: args.until.clone(),
-        }))),
-        _ => Ok(None),
-    }
-}
-
-fn plan_from_raw_query(
-    args: &SessionArgs,
-    defaults: &SearchDefaults,
-) -> Option<SessionExecutionPlan> {
-    let trimmed = args.query.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    // The regular expression is everything after `find`, spacing kept.
-    if let Some(("find", pattern)) = trimmed.split_once(char::is_whitespace)
-        && !pattern.trim().is_empty()
-    {
-        return Some(SessionExecutionPlan::Find(FindRequest::new(
-            pattern.trim().to_string(),
-            args,
-        )));
-    }
-
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    let first = tokens.first().copied()?;
-
-    match first {
-        "inspect" | "show" | "read" | "get" | "view" if tokens.len() == 2 => {
-            Some(SessionExecutionPlan::Inspect(SessionInspectRequest {
-                session_id: tokens[1].to_string(),
-            }))
-        }
-        "messages" if tokens.len() == 2 => Some(SessionExecutionPlan::Messages(
-            SessionMessagesRequest::new(tokens[1].to_string(), args),
-        )),
-        "list" if tokens.len() == 1 => Some(SessionExecutionPlan::List(SessionListRequest {
-            limit: args.limit.clamp(1, 200),
-            offset: args.offset,
-            include_current: args.include_current,
-            include_archived: args.include_archived,
-            current_session_id: defaults.current_session_id.clone(),
-            profile_id: args.profile_id.clone(),
-            model: args.model.clone(),
-            title_contains: args.title_contains.clone(),
-            since: args.since.clone(),
-            until: args.until.clone(),
-        })),
-        _ => None,
-    }
-}
-
 #[derive(Debug, Clone)]
 struct SessionMatchRow {
     session_id: String,
@@ -1014,7 +933,7 @@ struct SessionResult {
     highlights: Vec<MessageResult>,
 }
 
-fn row_matches_session_filters(row: &SessionMatchRow, args: &SessionArgs) -> bool {
+fn row_matches_session_filters(row: &SessionMatchRow, args: &SessionSearchRequest) -> bool {
     if let Some(session_id) = &args.session_id
         && &row.session_id != session_id
     {
@@ -1076,7 +995,7 @@ pub(super) fn truncate_text(input: &str, max_chars: usize) -> String {
 fn finalize_rows_with_total(
     rows: &[SessionMatchRow],
     total_matches: usize,
-    args: &SessionArgs,
+    args: &SessionSearchRequest,
 ) -> ToolResult {
     let start = args.offset.min(rows.len());
     let end = (start + args.limit).min(rows.len());
@@ -1143,32 +1062,14 @@ fn finalize_rows_with_total(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::{cli_to_json, schema_to_help_for};
     use tempfile::tempdir;
 
-    fn base_args() -> SessionArgs {
-        SessionArgs {
-            command: None,
-            query: "*".to_string(),
-            output_mode: SessionOutputMode::Sessions,
-            limit: 20,
-            offset: 0,
-            session_id: None,
-            exclude_session_id: None,
-            model: None,
-            profile_id: None,
-            role: None,
-            since: None,
-            until: None,
-            title_contains: None,
-            around: None,
-            context: None,
-            include_content: false,
-            include_current: false,
-            include_archived: false,
-            ignore_case: false,
-            count: false,
-            tools: false,
-        }
+    fn parse_cli(argv: &[&str]) -> SessionArgs {
+        let schema = serde_json::to_value(schemars::schema_for!(SessionArgs)).expect("schema");
+        let words: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+        let value = cli_to_json(&schema, &words).unwrap_or_else(|e| panic!("{argv:?} failed: {e}"));
+        serde_json::from_value(value).unwrap_or_else(|e| panic!("{argv:?} deserialise failed: {e}"))
     }
 
     fn defaults() -> SearchDefaults {
@@ -1178,24 +1079,58 @@ mod tests {
     }
 
     #[test]
-    fn find_is_a_session_subcommand_that_carries_every_filter() {
-        let mut args = base_args();
-        args.session_id = Some("alpha".to_string());
-        args.role = Some("user".to_string());
-        args.since = Some("2026-01-01T00:00:00Z".to_string());
-        args.until = Some("2026-02-01T00:00:00Z".to_string());
-        args.title_contains = Some("deploy".to_string());
-        args.ignore_case = true;
-        args.context = Some(2);
-        args.count = true;
-        args.tools = true;
-        args.limit = 5;
-        args.offset = 7;
+    fn cli_subcommands_parse_search_find_inspect_messages_and_list() {
+        let search = parse_cli(&[
+            "search",
+            "decode meter UsageUpdate TokenEstimate 877",
+            "--limit",
+            "10",
+            "--session-id",
+            "ray-option",
+        ]);
+        let SessionExecutionPlan::Search(req) =
+            build_execution_plan(search, &defaults()).expect("search plan")
+        else {
+            panic!("expected search plan");
+        };
+        assert_eq!(req.query, "decode meter UsageUpdate TokenEstimate 877");
+        assert_eq!(req.limit, 10);
+        assert_eq!(req.session_id.as_deref(), Some("ray-option"));
 
-        // The raw query keeps the regular expression's own spacing.
-        let mut raw = args.clone();
-        raw.query = "find  roll   out ".to_string();
-        let Some(SessionExecutionPlan::Find(request)) = plan_from_raw_query(&raw, &defaults())
+        // Unquoted multi-word search also joins cleanly.
+        let multi = parse_cli(&["search", "decode", "meter", "877"]);
+        let SessionExecutionPlan::Search(req) =
+            build_execution_plan(multi, &defaults()).expect("multi-word search")
+        else {
+            panic!("expected search plan");
+        };
+        assert_eq!(req.query, "decode meter 877");
+
+        let find_args = parse_cli(&[
+            "find",
+            "roll   out",
+            "--session-id",
+            "alpha",
+            "--role",
+            "user",
+            "--since",
+            "2026-01-01T00:00:00Z",
+            "--until",
+            "2026-02-01T00:00:00Z",
+            "--title-contains",
+            "deploy",
+            "--ignore-case",
+            "--context",
+            "2",
+            "--count",
+            "--tools",
+            "--limit",
+            "5",
+            "--offset",
+            "7",
+        ]);
+        let SessionExecutionPlan::Find(request) =
+            build_execution_plan(find_args, &defaults()).expect("find plan")
         else {
             panic!("expected find plan");
         };
@@ -1209,23 +1144,44 @@ mod tests {
         assert_eq!(request.context, Some(2));
         assert_eq!((request.limit, request.offset), (5, 7));
 
-        // The command form tokenises shell words and rejoins the pattern.
-        let tokens = split_command_form_tokens("session find \"canary\" live", "session")
-            .expect("command form should parse");
-        let Some(SessionExecutionPlan::Find(request)) =
-            plan_from_tokens(&tokens, &args, &defaults()).expect("plan should parse")
+        let inspect = parse_cli(&["inspect", "abc123"]);
+        let SessionExecutionPlan::Inspect(req) =
+            build_execution_plan(inspect, &defaults()).expect("inspect plan")
         else {
-            panic!("expected find plan");
+            panic!("expected inspect plan");
         };
-        assert_eq!(request.pattern, "canary live");
+        assert_eq!(req.session_id, "abc123");
+
+        let messages = parse_cli(&["messages", "abc123", "--around", "42", "--context", "2"]);
+        let SessionExecutionPlan::Messages(req) =
+            build_execution_plan(messages, &defaults()).expect("messages plan")
+        else {
+            panic!("expected messages plan");
+        };
+        assert_eq!(req.session_id, "abc123");
+        assert_eq!(req.around.map(|w| (w.message_id, w.context)), Some((42, 2)));
+
+        let list = parse_cli(&["list", "--limit", "5", "--include-archived"]);
+        let SessionExecutionPlan::List(req) =
+            build_execution_plan(list, &defaults()).expect("list plan")
+        else {
+            panic!("expected list plan");
+        };
+        assert_eq!(req.limit, 5);
+        assert!(req.include_archived);
+
+        // Subcommand-level --help displays that subcommand's own flags.
+        let schema = serde_json::to_value(schemars::schema_for!(SessionArgs)).expect("schema");
+        let help = schema_to_help_for(&schema, &["find".into(), "--help".into()]);
+        assert!(help.contains("--ignore-case"), "{help}");
+        assert!(help.contains("<pattern>..."), "{help}");
     }
 
     #[test]
     fn find_without_a_pattern_is_refused() {
-        let tokens = vec!["find".to_string()];
-        let error =
-            plan_from_tokens(&tokens, &base_args(), &defaults()).expect_err("find needs a pattern");
-        assert!(error.to_string().contains("after 'find'"), "{error}");
+        let schema = serde_json::to_value(schemars::schema_for!(SessionArgs)).expect("schema");
+        let err = cli_to_json(&schema, &["find".into()]).expect_err("find needs a pattern");
+        assert!(err.to_string().contains("pattern"), "{err}");
     }
 
     #[tokio::test]
@@ -1249,11 +1205,8 @@ mod tests {
         .await
         .expect("append");
 
-        let mut args = base_args();
-        args.query = "find CANARY".to_string();
-        args.ignore_case = true;
-        let plan = build_execution_plan(args, SessionCommandInput::RawQuery, &defaults())
-            .expect("find plan");
+        let args = parse_cli(&["find", "CANARY", "--ignore-case"]);
+        let plan = build_execution_plan(args, &defaults()).expect("find plan");
         let text = execute_plan(db_path, None, "current".to_string(), plan)
             .await
             .expect("find runs without a search index")
@@ -1262,183 +1215,6 @@ mod tests {
             .to_string();
         assert!(text.contains("Showing 1 matching message(s)"), "{text}");
         assert!(text.contains("> roll out the canary"), "{text}");
-    }
-
-    #[test]
-    fn parses_scoped_session_command_form() {
-        let tokens =
-            split_command_form_tokens("session abc123 search investigate failures", "session")
-                .expect("command form should parse");
-        let plan = plan_from_tokens(
-            &tokens,
-            &base_args(),
-            &SearchDefaults {
-                current_session_id: "current".to_string(),
-            },
-        )
-        .expect("plan should parse")
-        .expect("search plan should be produced");
-        let SessionExecutionPlan::Search(args) = plan else {
-            panic!("expected search plan");
-        };
-        assert_eq!(args.session_id.as_deref(), Some("abc123"));
-        assert_eq!(args.query, "investigate failures");
-    }
-
-    #[test]
-    fn parses_global_session_command_form() {
-        let tokens = split_command_form_tokens("session recall onboarding decision", "session")
-            .expect("global command form should parse");
-        let plan = build_execution_plan(
-            base_args(),
-            SessionCommandInput::Tokens(tokens),
-            &SearchDefaults {
-                current_session_id: "current".to_string(),
-            },
-        )
-        .expect("search plan should parse");
-        let SessionExecutionPlan::Search(args) = plan else {
-            panic!("expected search plan");
-        };
-        assert_eq!(args.session_id, None);
-        assert_eq!(args.query, "recall onboarding decision");
-    }
-
-    #[test]
-    fn parses_quoted_scoped_session_command_form() {
-        let tokens = split_command_form_tokens(
-            "session abc123 search \"investigate spaced failures\"",
-            "session",
-        )
-        .expect("quoted scoped command form should parse");
-        let plan = plan_from_tokens(
-            &tokens,
-            &base_args(),
-            &SearchDefaults {
-                current_session_id: "current".to_string(),
-            },
-        )
-        .expect("plan should parse")
-        .expect("search plan should be produced");
-        let SessionExecutionPlan::Search(args) = plan else {
-            panic!("expected search plan");
-        };
-        assert_eq!(args.session_id.as_deref(), Some("abc123"));
-        assert_eq!(args.query, "investigate spaced failures");
-    }
-
-    #[test]
-    fn parses_quoted_global_session_command_form() {
-        let tokens = split_command_form_tokens("session \"recall onboarding decision\"", "session")
-            .expect("quoted global command form should parse");
-        let plan = build_execution_plan(
-            base_args(),
-            SessionCommandInput::Tokens(tokens),
-            &SearchDefaults {
-                current_session_id: "current".to_string(),
-            },
-        )
-        .expect("search plan should parse");
-        let SessionExecutionPlan::Search(args) = plan else {
-            panic!("expected search plan");
-        };
-        assert_eq!(args.session_id, None);
-        assert_eq!(args.query, "recall onboarding decision");
-    }
-
-    #[test]
-    fn rejects_missing_prompt_in_scoped_command() {
-        let tokens =
-            split_command_form_tokens("session abc123 search", "session").expect("tokens parse");
-        let err = plan_from_tokens(
-            &tokens,
-            &base_args(),
-            &SearchDefaults {
-                current_session_id: "current".to_string(),
-            },
-        )
-        .expect_err("missing prompt must fail");
-        assert!(
-            err.to_string().contains("missing prompt"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn parses_inspect_command_form() {
-        let tokens = split_command_form_tokens("session inspect abc123", "session")
-            .expect("inspect command form should parse");
-        let plan = plan_from_tokens(
-            &tokens,
-            &base_args(),
-            &SearchDefaults {
-                current_session_id: "current".to_string(),
-            },
-        )
-        .expect("plan should parse")
-        .expect("inspect plan should be produced");
-        let SessionExecutionPlan::Inspect(request) = plan else {
-            panic!("expected inspect plan");
-        };
-        assert_eq!(request.session_id, "abc123");
-    }
-
-    #[test]
-    fn parses_raw_query_inspect_action() {
-        let mut args = base_args();
-        args.query = "inspect abc123".to_string();
-        let plan = plan_from_raw_query(
-            &args,
-            &SearchDefaults {
-                current_session_id: "current".to_string(),
-            },
-        )
-        .expect("inspect plan should be produced");
-        let SessionExecutionPlan::Inspect(request) = plan else {
-            panic!("expected inspect plan");
-        };
-        assert_eq!(request.session_id, "abc123");
-    }
-
-    #[tokio::test]
-    async fn single_token_query_becomes_implicit_inspect_when_session_exists() {
-        let temp = tempdir().expect("tempdir");
-        let db_path = temp.path().join("history.db");
-        let db = ChatDb::open(&db_path).await.expect("db should open");
-        db.create_session("abc123", Some("session"), Some("gpt-5"))
-            .await
-            .expect("session should be created");
-
-        let mut args = base_args();
-        args.query = "abc123".to_string();
-
-        let plan = resolve_implicit_session_lookup(db_path, SessionExecutionPlan::Search(args))
-            .await
-            .expect("implicit inspect should resolve");
-
-        let SessionExecutionPlan::Inspect(request) = plan else {
-            panic!("expected inspect plan");
-        };
-        assert_eq!(request.session_id, "abc123");
-    }
-
-    #[tokio::test]
-    async fn single_token_query_stays_search_when_session_missing() {
-        let temp = tempdir().expect("tempdir");
-        let db_path = temp.path().join("history.db");
-        let _db = ChatDb::open(&db_path).await.expect("db should open");
-
-        let mut args = base_args();
-        args.query = "abc123".to_string();
-
-        let plan = resolve_implicit_session_lookup(db_path, SessionExecutionPlan::Search(args))
-            .await
-            .expect("search should remain valid");
-
-        let SessionExecutionPlan::Search(args) = plan else {
-            panic!("expected search plan");
-        };
-        assert_eq!(args.query, "abc123");
     }
 
     #[tokio::test]
@@ -1472,10 +1248,20 @@ mod tests {
             ids.push(i64::from(message.id));
         }
 
-        let mut args = base_args();
-        args.around = Some(ids[6]);
-        args.context = Some(2);
-        let request = SessionMessagesRequest::new("s1".to_string(), &args);
+        let SessionExecutionPlan::Messages(request) = build_execution_plan(
+            parse_cli(&[
+                "messages",
+                "s1",
+                "--around",
+                &ids[6].to_string(),
+                "--context",
+                "2",
+            ]),
+            &defaults(),
+        )
+        .expect("messages plan") else {
+            panic!("expected messages plan");
+        };
         let text = execute_messages(db_path.clone(), request)
             .await
             .expect("messages")
@@ -1493,14 +1279,16 @@ mod tests {
             assert!(!text.contains(&format!("body {n}")), "{text}");
         }
 
-        let mut args = base_args();
-        args.around = Some(ids[4]);
-        let missing = execute_messages(
-            db_path,
-            SessionMessagesRequest::new("s1".to_string(), &args),
+        let SessionExecutionPlan::Messages(missing_req) = build_execution_plan(
+            parse_cli(&["messages", "s1", "--around", &ids[4].to_string()]),
+            &defaults(),
         )
-        .await
-        .expect_err("message of another session");
+        .expect("messages plan") else {
+            panic!("expected messages plan");
+        };
+        let missing = execute_messages(db_path, missing_req)
+            .await
+            .expect_err("message of another session");
         assert!(missing.to_string().contains("has no message"), "{missing}");
     }
 

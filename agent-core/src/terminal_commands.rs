@@ -2258,4 +2258,155 @@ mod tests {
         assert!(text.contains("`glab`"), "{text}");
         assert!(text.contains("`issue`"), "{text}");
     }
+
+    /// Regression matrix exercising CLI parsing, schema validation, and typed
+    /// deserialization across every registered IPC command surface.
+    #[test]
+    fn ipc_command_cli_regression_matrix() {
+        fn parse<A: schemars::JsonSchema + serde::de::DeserializeOwned>(argv: &[&str]) -> A {
+            let schema = serde_json::to_value(schemars::schema_for!(A)).expect("schema");
+            crate::ipc::validate_positional_layout(&schema).expect("positional layout");
+            let words: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            let value = crate::ipc::cli_to_json(&schema, &words)
+                .unwrap_or_else(|err| panic!("cli_to_json failed for {argv:?}: {err}"));
+            serde_json::from_value(value).unwrap_or_else(|err| {
+                panic!("deserialize failed for {argv:?}: {err}");
+            })
+        }
+
+        // `session` — subcommands including multi-word search/find and inspect/messages/list
+        let _: crate::agent::session_tool::SessionArgs = parse(&[
+            "search",
+            "decode meter UsageUpdate TokenEstimate 877",
+            "--limit",
+            "10",
+        ]);
+        let _: crate::agent::session_tool::SessionArgs = parse(&["search", "decode", "meter"]);
+        let _: crate::agent::session_tool::SessionArgs = parse(&["find", "foo", "bar"]);
+        let _: crate::agent::session_tool::SessionArgs = parse(&["inspect", "ray-option"]);
+        let _: crate::agent::session_tool::SessionArgs =
+            parse(&["messages", "ray-option", "--around", "42", "--context", "5"]);
+        let _: crate::agent::session_tool::SessionArgs = parse(&["list"]);
+
+        // `board` — bare default subcommand, flags on default, post, members
+        let _: crate::swarm::BoardArgs = parse(&[]);
+        let _: crate::swarm::BoardArgs = parse(&["--all", "--since", "2", "--limit", "10"]);
+        let _: crate::swarm::BoardArgs = parse(&["post", "status update"]);
+        let _: crate::swarm::BoardArgs = parse(&["members"]);
+
+        // `sidekick` — positional prompt & --async
+        let _: crate::fusion::SidekickArgs = parse(&["run cargo test", "--async"]);
+
+        // `repo` — trust read/set/positional, clone
+        let _: crate::agent::repo_tool::RepoArgs = parse(&["trust"]);
+        let _: crate::agent::repo_tool::RepoArgs = parse(&["trust", "set", "full"]);
+        let _: crate::agent::repo_tool::RepoArgs = parse(&["trust", "full"]);
+        let _: crate::agent::repo_tool::RepoArgs = parse(&["trust", "--set", "local-branch"]);
+        let _: crate::agent::repo_tool::RepoArgs = parse(&["clone", "--new"]);
+
+        // `subagent` & `explore` & `send_message`
+        let sub_approve: SubagentArgs = parse(&["approve", "--id", "req-1"]);
+        assert!(sub_approve.call().is_ok());
+        let sub_deny: SubagentArgs = parse(&["deny", "--id", "req-1", "--reason", "not needed"]);
+        assert!(sub_deny.call().is_ok());
+        let sub_named: SubagentArgs = parse(&["explore", "trace foo", "--tier", "fast"]);
+        assert!(sub_named.call().is_ok());
+        let _: ExploreArgs = parse(&["find where ipc parses flags"]);
+        let _: crate::subagent::SendMessageArgs = parse(&["done with phase 1"]);
+
+        // `pr` — open with `#12` issue number, adopt without --repo, show, list
+        let pr_open: PrArgs = parse(&["open", "--title", "fix ipc", "--issue", "#12"]);
+        assert!(matches!(
+            pr_open,
+            PrArgs::Open {
+                issue: Some(12),
+                ..
+            }
+        ));
+        let _: PrArgs = parse(&["adopt", "42"]);
+        let _: PrArgs = parse(&["show", "#1449"]);
+        let _: PrArgs = parse(&["list", "--state", "open"]);
+
+        // `issue` — hyphenated subcommands (`blocked-by`, `sub-issue`), repeatable flags
+        let _: crate::agent::issue_tool::IssueArgs = parse(&[
+            "create",
+            "bug",
+            "session search fails",
+            "--labels",
+            "ipc",
+            "--labels",
+            "8080",
+        ]);
+        let _: crate::agent::issue_tool::IssueArgs =
+            parse(&["blocked-by", "10", "--add", "1", "--add", "2"]);
+        let _: crate::agent::issue_tool::IssueArgs = parse(&["sub-issue", "10", "--add", "11"]);
+        let _: crate::agent::issue_tool::IssueArgs = parse(&["search", "decode meter"]);
+
+        // `ci`
+        let _: crate::agent::ci_tool::CiArgs = parse(&["stats"]);
+        let _: crate::agent::ci_tool::CiArgs = parse(&["slow", "#1449"]);
+        let _: crate::agent::ci_tool::CiArgs = parse(&["queue"]);
+
+        // `ask_user` & `withdraw_ask_user` — numeric/bool/null/bracket options stay strings
+        let asked: crate::agent::ask_user_tool::AskUserArgs = parse(&[
+            "Which port?",
+            "--option",
+            "8080",
+            "--option",
+            "true",
+            "--option",
+            "null",
+            "--option",
+            "[]",
+        ]);
+        assert_eq!(asked.option, vec!["8080", "true", "null", "[]"]);
+        let _: crate::agent::ask_user_tool::WithdrawAskUserArgs = parse(&["req-1"]);
+
+        // `task` — space-separated boolean `--needs-network false`
+        let task: crate::agent::task_tool::TaskArgs = parse(&[
+            "nightly",
+            r#"{"kind":"time","triggerType":"cron","cronUtc":"0 2 * * *"}"#,
+            "300",
+            "--script-inline",
+            "cargo test",
+            "--needs-network",
+            "false",
+        ]);
+        assert_eq!(task.needs_network, Some(false));
+
+        // `btw`, `agent`, `pipe`, `tui`, `serve`, `tunnel`, `browser`, `search`, `debug`, `models`, `ask`, `imagine`, `request_workspace`, `register-skills`, `global-rules`
+        let _: crate::agent_link::BtwArgs = parse(&["worker", "what branch are you on?"]);
+        let _: crate::agent_link::AgentArgs = parse(&["list"]);
+        let _: crate::agent_link::AgentArgs = parse(&["send", "worker", "ready"]);
+        let _: crate::agent::pipe_tool::PipeArgs = parse(&["1234", "0", "--stdout"]);
+        let _: crate::agent::tui_tool::TuiArgs = parse(&["open", "--cols", "100", "htop"]);
+        let _: crate::agent::serve_tool::ServeArgs =
+            parse(&["--port", "3000", "--", "npm", "run", "dev"]);
+        let _: crate::agent::tunnel_tool::TunnelArgs = parse(&["http://localhost:8787"]);
+        let _: crate::agent::browser_tool::BrowserArgs = parse(&["open"]);
+        let _: crate::agent::browser_tool::BrowserArgs = parse(&["cdp-endpoint"]);
+        let _: crate::agent::browser_tool::BrowserArgs = parse(&["read", "https://example.com"]);
+        let _: crate::code_search::CodeSearchArgs = parse(&["cli_to_json"]);
+        let _: aither_dap::DebugArgs =
+            parse(&["step-in", "--thread-id", "1", "--timeout-ms", "500"]);
+        let _: crate::agent::models_tool::ModelsArgs = parse(&[]);
+        let _: crate::ipc::ask::AskArgs = parse(&["summarize this"]);
+        let _: crate::agent::imagine::ImagineArgs = parse(&["a geometric icon", "1024x1024"]);
+        let _: crate::workspace_request::RequestWorkspaceArgs = parse(&["/tmp/work"]);
+        let _: crate::agent::register_tool::RegisterPathArgs = parse(&["skills/custom"]);
+        let _: crate::rules_import::GlobalRulesArgs = parse(&["keep"]);
+        let _: crate::rules_import::GlobalRulesArgs = parse(&["write", "# rules"]);
+        #[cfg(target_os = "macos")]
+        let _: crate::agent::computer_tool::ComputerArgs = parse(&["screenshot"]);
+
+        // Subcommand `--help` renders the subcommand's own flags instead of top-level list
+        let debug_schema =
+            serde_json::to_value(schemars::schema_for!(aither_dap::DebugArgs)).expect("schema");
+        let debug_help = crate::ipc::schema_to_help_for(
+            &debug_schema,
+            &["step-in".to_string(), "--help".to_string()],
+        );
+        assert!(debug_help.contains("--thread-id"), "{debug_help}");
+        assert!(!debug_help.contains("Subcommands:"), "{debug_help}");
+    }
 }

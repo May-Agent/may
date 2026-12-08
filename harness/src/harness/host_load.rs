@@ -186,13 +186,6 @@ pub enum HostLoadEvent {
         /// The terminal's foreground window again.
         foreground_wait: Duration,
     },
-    /// Memory pressure turned warning in the machine or the container.
-    MemoryYellow {
-        /// Whose memory it is.
-        domain: MemoryDomain,
-        /// The agent's running jobs in the domain, the largest first.
-        jobs: Vec<JobFootprint>,
-    },
     /// Memory pressure turned critical in the machine or the container.
     MemoryRed {
         /// Whose memory it is.
@@ -212,12 +205,10 @@ pub enum HostLoadEvent {
         /// container's limit.
         capacity: MemorySize,
     },
-    /// Memory pressure fell from critical to warning, or to normal.
+    /// Memory pressure is no longer critical in the machine or the container.
     MemoryDroppedBack {
         /// Whose memory it is.
         domain: MemoryDomain,
-        /// The level it fell to.
-        level: MemoryPressure,
         /// The agent's running jobs in the domain, the largest first.
         jobs: Vec<JobFootprint>,
     },
@@ -282,17 +273,14 @@ impl HostLoadEvent {
         match self {
             Self::LoadHigh { .. } => Some((HostCondition::Load, HostLevel::Load { high: true })),
             Self::LoadEnded { .. } => Some((HostCondition::Load, HostLevel::Load { high: false })),
-            Self::MemoryYellow { domain, .. } => Some((
-                HostCondition::Memory(*domain),
-                HostLevel::Memory(MemoryPressure::Warning),
-            )),
             Self::MemoryRed { domain, .. } => Some((
                 HostCondition::Memory(*domain),
-                HostLevel::Memory(MemoryPressure::Critical),
+                HostLevel::Memory { critical: true },
             )),
-            Self::MemoryDroppedBack { domain, level, .. } => {
-                Some((HostCondition::Memory(*domain), HostLevel::Memory(*level)))
-            }
+            Self::MemoryDroppedBack { domain, .. } => Some((
+                HostCondition::Memory(*domain),
+                HostLevel::Memory { critical: false },
+            )),
             Self::DiskPressureRose { volume, level, .. }
             | Self::DiskPressureDroppedBack { volume, level, .. } => {
                 Some((HostCondition::Disk(volume.clone()), HostLevel::Disk(*level)))
@@ -307,8 +295,8 @@ impl HostLoadEvent {
     /// condition.
     ///
     /// The words depend on what the model saw, never on the path the
-    /// condition took meanwhile: a fall to warning is "dropped back" only
-    /// for a model that saw critical.
+    /// condition took meanwhile: a fall to a lower disk level is "dropped
+    /// back" only for a model that saw a higher level.
     #[must_use]
     pub fn for_change(
         condition: &HostCondition,
@@ -341,32 +329,17 @@ impl HostLoadEvent {
                     }
                 }
             }
-            (HostCondition::Memory(domain), HostLevel::Memory(level)) => {
-                let (Self::MemoryYellow { jobs, .. }
-                | Self::MemoryRed { jobs, .. }
-                | Self::MemoryDroppedBack { jobs, .. }) = reading
+            (HostCondition::Memory(domain), HostLevel::Memory { critical }) => {
+                let (Self::MemoryRed { jobs, .. } | Self::MemoryDroppedBack { jobs, .. }) = reading
                 else {
                     unreachable!("a memory level comes from a memory event")
                 };
                 let domain = *domain;
                 let jobs = jobs.clone();
-                match level {
-                    MemoryPressure::Normal => Self::MemoryDroppedBack {
-                        domain,
-                        level,
-                        jobs,
-                    },
-                    MemoryPressure::Warning
-                        if seen == Some(HostLevel::Memory(MemoryPressure::Critical)) =>
-                    {
-                        Self::MemoryDroppedBack {
-                            domain,
-                            level,
-                            jobs,
-                        }
-                    }
-                    MemoryPressure::Warning => Self::MemoryYellow { domain, jobs },
-                    MemoryPressure::Critical => Self::MemoryRed { domain, jobs },
+                if critical {
+                    Self::MemoryRed { domain, jobs }
+                } else {
+                    Self::MemoryDroppedBack { domain, jobs }
                 }
             }
             (HostCondition::Disk(volume), HostLevel::Disk(level)) => {
@@ -416,8 +389,11 @@ pub enum HostLevel {
         /// Whether the load is high.
         high: bool,
     },
-    /// The memory pressure.
-    Memory(MemoryPressure),
+    /// Whether memory pressure is critical.
+    Memory {
+        /// Whether memory pressure is critical.
+        critical: bool,
+    },
     /// The disk pressure.
     Disk(DiskPressure),
 }
@@ -428,7 +404,7 @@ impl HostLevel {
         matches!(
             self,
             Self::Load { high: false }
-                | Self::Memory(MemoryPressure::Normal)
+                | Self::Memory { critical: false }
                 | Self::Disk(DiskPressure::Normal)
         )
     }

@@ -46,7 +46,7 @@ pub enum PrArgs {
         #[serde(default)]
         hold: bool,
         /// The project's issue number: a GitHub project's PR body closes it.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_optional_pr_number")]
         issue: Option<i64>,
         /// Repo key or clone dir when several clones exist.
         #[serde(default)]
@@ -95,6 +95,7 @@ pub enum PrArgs {
         #[serde(deserialize_with = "crate::pr::deserialize_pr_number")]
         number: i64,
         /// `local:<path>` or `github:owner/repo`.
+        #[serde(default)]
         repo: Option<String>,
     },
     /// Close an own, unmerged PR.
@@ -106,6 +107,16 @@ pub enum PrArgs {
         #[serde(default)]
         repo: Option<String>,
     },
+}
+
+fn deserialize_optional_pr_number<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Number(#[serde(deserialize_with = "crate::pr::deserialize_pr_number")] i64);
+
+    Option::<Number>::deserialize(deserializer).map(|opt| opt.map(|Number(n)| n))
 }
 
 /// Builds the `pr` command for each terminal that serves it.
@@ -447,6 +458,7 @@ mod tests {
         for (checkout, file) in checkouts.iter().zip(["aither.txt", "may.txt"]) {
             let trust = RepoArgs::Trust {
                 set: Some("local-branch".to_string()),
+                args: Vec::new(),
             };
             repo.call(trust, at(checkout)).await.unwrap();
             let report = repo

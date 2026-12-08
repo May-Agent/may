@@ -21,7 +21,8 @@ use serde_json::Value;
 
 use super::SessionShell;
 use super::cli::{
-    cli_to_json, detect_stdin_arg, requests_help, schema_to_help, validate_positional_layout,
+    cli_to_json, detect_stdin_arg, requests_help, schema_to_help, schema_to_help_for,
+    validate_positional_layout,
 };
 use super::command_set::{AnyCommandSet, CommandSet};
 use super::payload::{
@@ -462,10 +463,20 @@ struct CommandHelp<'a> {
     usage: &'a str,
 }
 
+/// Extracts the raw JSON schema from `definition` (preserving `oneOf`,
+/// `x-positional`, `x-stdin`, and `x-default-subcommand` that `OpenAI` schema
+/// flattening strips).
+fn raw_definition_schema(definition: &ToolDefinition) -> Value {
+    serde_json::to_value(definition)
+        .ok()
+        .and_then(|mut value| value.as_object_mut()?.remove("arguments"))
+        .unwrap_or_else(|| definition.arguments_openai_schema())
+}
+
 fn definition_entry(definition: &ToolDefinition, handler: Handler) -> (String, Entry) {
     let name = definition.name().to_string();
     let description = definition.description().to_string();
-    let schema = checked_schema(definition.arguments_openai_schema());
+    let schema = checked_schema(raw_definition_schema(definition));
     let stdin_arg = detect_stdin_arg(&schema);
     let usage = schema_to_help(&schema);
     let help = if description.is_empty() {
@@ -709,7 +720,7 @@ impl CommandRegistryBuilder {
             + Sync
             + 'static,
     {
-        let schema = checked_schema(definition.arguments_openai_schema());
+        let schema = checked_schema(raw_definition_schema(definition));
         let name = definition.name().to_string();
         let handler = Arc::new(handler);
         let raw: Handler = Arc::new(move |caller, args| {
@@ -956,7 +967,7 @@ impl CommandRegistry {
                             .map(HandlerOutput::from)
                     }) as HandlerFuture
                 });
-                let schema = checked_schema(definition.arguments_openai_schema());
+                let schema = checked_schema(raw_definition_schema(&definition));
                 let tool = name.to_string();
                 let raw: Handler = Arc::new(move |caller, args| {
                     let schema = schema.clone();
@@ -1040,14 +1051,32 @@ impl CommandRegistry {
     /// The help text of `name` as `launch` sees it.
     #[must_use]
     pub fn help(&self, launch: &LaunchInfo, name: &str) -> Option<String> {
+        self.help_for(launch, name, &[])
+    }
+
+    /// The help text of `name` for `args` as `launch` sees it, rendering the
+    /// subcommand's own usage when `args` asks for `<subcommand> --help`.
+    #[must_use]
+    pub fn help_for(&self, launch: &LaunchInfo, name: &str, args: &[String]) -> Option<String> {
         let (role, mode) = (Role::of(launch), launch.mode);
+        let render = |entry: &Entry| {
+            if !args.is_empty()
+                && let Some(schema) = &entry.schema
+            {
+                let sub = schema_to_help_for(schema, args);
+                if sub != schema_to_help(schema) {
+                    return sub;
+                }
+            }
+            entry.help.clone()
+        };
         self.entries.get(name).map_or_else(
             || {
                 self.set_entry(name)
                     .filter(|entry| entry.exists(role, mode))
-                    .map(|entry| entry.help)
+                    .map(|entry| render(&entry))
             },
-            |entry| entry.exists(role, mode).then(|| entry.help.clone()),
+            |entry| entry.exists(role, mode).then(|| render(entry)),
         )
     }
 
@@ -1168,5 +1197,104 @@ impl CommandRegistry {
                 .await;
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aither_core::llm::tool::{ToolDefinition, ToolResult};
+    use aither_sandbox::LaunchInfo;
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+    use serde_json::Value;
+
+    use super::*;
+
+    #[derive(Debug, Deserialize, JsonSchema)]
+    #[serde(tag = "action", rename_all = "snake_case")]
+    #[schemars(extend("x-default-subcommand" = "read"))]
+    enum SetArgs {
+        /// Read items.
+        Read {
+            #[serde(default)]
+            all: bool,
+        },
+        /// Post an item.
+        Post {
+            #[schemars(extend("x-positional" = true, "x-stdin" = "explicit"))]
+            body: String,
+        },
+    }
+
+    struct DummySetTool;
+
+    impl Tool for DummySetTool {
+        type Arguments = SetArgs;
+        type Res = ToolResult;
+        type Error = std::io::Error;
+
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed("dummy")
+        }
+
+        fn call(
+            &self,
+            _arguments: Self::Arguments,
+            _cx: aither_core::llm::ToolContext,
+        ) -> impl Future<Output = Result<ToolResult, std::io::Error>> {
+            std::future::ready(Ok(ToolResult::text("ok")))
+        }
+    }
+
+    struct DummySet;
+
+    impl CommandSet for DummySet {
+        fn definitions(&self) -> Vec<ToolDefinition> {
+            vec![ToolDefinition::new(&DummySetTool)]
+        }
+
+        fn call(
+            &self,
+            _name: &str,
+            _call: Option<CallIdentity>,
+            arguments: Value,
+        ) -> impl Future<Output = Result<ToolResult, String>> {
+            let outcome = serde_json::from_value::<SetArgs>(arguments)
+                .map_err(|error| error.to_string())
+                .map(|parsed| match parsed {
+                    SetArgs::Read { all } => ToolResult::text(format!("read:{all}")),
+                    SetArgs::Post { body } => ToolResult::text(format!("post:{body}")),
+                });
+            std::future::ready(outcome)
+        }
+    }
+
+    #[test]
+    fn command_set_preserves_one_of_stdin_default_subcommand_and_subcommand_help() {
+        let mut builder = CommandRegistryBuilder::new();
+        builder.command_set(DummySet);
+        let registry = builder.build();
+        let launch = LaunchInfo::new(
+            aither_sandbox::LaunchLease::fresh().id(),
+            None,
+            aither_sandbox::SandboxMode::Sandboxed,
+        );
+
+        assert_eq!(
+            registry.stdin_arg(&launch, "dummy"),
+            Some(heel::ipc::StdinArg::explicit("body"))
+        );
+
+        let top_help = registry.help(&launch, "dummy").expect("top help");
+        assert!(top_help.contains("Subcommands:"), "{top_help}");
+        let sub_help = registry
+            .help_for(
+                &launch,
+                "dummy",
+                &["post".to_string(), "--help".to_string()],
+            )
+            .expect("sub help");
+        assert!(sub_help.contains("<body>"), "{sub_help}");
+        assert!(!sub_help.contains("Subcommands:"), "{sub_help}");
     }
 }
