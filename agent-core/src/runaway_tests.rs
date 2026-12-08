@@ -429,7 +429,7 @@ fn names<'a>(
 }
 
 #[tokio::test]
-async fn yellow_red_and_dropped_back_alerts_fire_once_per_change_and_list_jobs_by_footprint() {
+async fn red_and_dropped_back_alerts_fire_only_for_critical_pressure_and_list_jobs_by_footprint() {
     let clock = Clock::new();
     let mut agent = Agent::new(64 * GIB, None).await;
     agent.job("small", GIB).await;
@@ -437,11 +437,10 @@ async fn yellow_red_and_dropped_back_alerts_fire_once_per_change_and_list_jobs_b
     let mut observe = async |pressure| agent.guard.observe(clock.now(), Some(pressure)).await;
 
     assert!(observe(MemoryPressure::Normal).await.is_empty());
-    let yellow = observe(MemoryPressure::Warning).await;
-    let [HostLoadEvent::MemoryYellow { jobs, .. }] = yellow.as_slice() else {
-        panic!("one yellow alert: {yellow:?}");
-    };
-    assert_eq!(names(&agent.jobs, jobs), ["large", "small"]);
+    // Warning (yellow) memory pressure raises no alert.
+    assert!(observe(MemoryPressure::Warning).await.is_empty());
+    assert!(observe(MemoryPressure::Warning).await.is_empty());
+    assert!(observe(MemoryPressure::Normal).await.is_empty());
     assert!(observe(MemoryPressure::Warning).await.is_empty());
 
     let red = observe(MemoryPressure::Critical).await;
@@ -451,28 +450,17 @@ async fn yellow_red_and_dropped_back_alerts_fire_once_per_change_and_list_jobs_b
     assert_eq!(names(&agent.jobs, jobs), ["large", "small"]);
     assert!(observe(MemoryPressure::Critical).await.is_empty());
 
+    // Dropping out of critical clears the alert once; moving from warning to
+    // normal afterwards raises nothing further.
     let dropped = observe(MemoryPressure::Warning).await;
     assert!(
         matches!(
             dropped.as_slice(),
-            [HostLoadEvent::MemoryDroppedBack {
-                level: MemoryPressure::Warning,
-                ..
-            }]
+            [HostLoadEvent::MemoryDroppedBack { .. }]
         ),
         "{dropped:?}"
     );
-    let normal = observe(MemoryPressure::Normal).await;
-    assert!(
-        matches!(
-            normal.as_slice(),
-            [HostLoadEvent::MemoryDroppedBack {
-                level: MemoryPressure::Normal,
-                ..
-            }]
-        ),
-        "{normal:?}"
-    );
+    assert!(observe(MemoryPressure::Normal).await.is_empty());
     assert!(observe(MemoryPressure::Normal).await.is_empty());
 }
 
@@ -745,22 +733,6 @@ fn the_alerts_read_as_plain_text() {
         pid,
         footprint_bytes: gib * GIB,
     };
-    let yellow_idle = HostLoadEvent::MemoryYellow {
-        domain: MemoryDomain::Machine,
-        jobs: Vec::new(),
-    };
-    assert_eq!(
-        yellow_idle.alert_text(),
-        "The machine's memory is getting tight (pressure: warning). Hold back memory-hungry work. You have no running jobs."
-    );
-    let yellow_busy = HostLoadEvent::MemoryYellow {
-        domain: MemoryDomain::Machine,
-        jobs: vec![job(101, "small", 1)],
-    };
-    assert_eq!(
-        yellow_busy.alert_text(),
-        "The machine's memory is getting tight (pressure: warning). Hold back memory-hungry work and stop jobs you no longer need. Your running jobs by memory, largest first:\n- PID 101 (`run small`): 1.0 GiB"
-    );
     let red_idle = HostLoadEvent::MemoryRed {
         domain: MemoryDomain::Machine,
         jobs: Vec::new(),
@@ -776,6 +748,14 @@ fn the_alerts_read_as_plain_text() {
     assert_eq!(
         red.alert_text(),
         "The machine's memory is critically tight (pressure: critical). Stop the jobs you can do without now; a job that keeps growing may be killed. Your running jobs by memory, largest first:\n- PID 202 (`run big`): 36.0 GiB\n- PID 101 (`run small`): 1.0 GiB"
+    );
+    let dropped = HostLoadEvent::MemoryDroppedBack {
+        domain: MemoryDomain::Machine,
+        jobs: Vec::new(),
+    };
+    assert_eq!(
+        dropped.alert_text(),
+        "Memory pressure on the machine is no longer critical. Memory-hungry work is fine to start again. You have no running jobs."
     );
     let killed = HostLoadEvent::JobKilledForMemory {
         domain: MemoryDomain::Machine,
@@ -803,10 +783,7 @@ fn the_alerts_read_as_plain_text() {
 const fn is_container(event: &HostLoadEvent) -> bool {
     matches!(
         event,
-        HostLoadEvent::MemoryYellow {
-            domain: MemoryDomain::Container,
-            ..
-        } | HostLoadEvent::MemoryRed {
+        HostLoadEvent::MemoryRed {
             domain: MemoryDomain::Container,
             ..
         } | HostLoadEvent::MemoryDroppedBack {
@@ -839,25 +816,15 @@ async fn a_containers_own_pressure_raises_its_own_alerts_once_per_change() {
     };
 
     assert!(observe(CALM).await.is_empty());
-    let yellow = observe(STALLED).await;
-    let [HostLoadEvent::MemoryYellow { domain, jobs }] = yellow.as_slice() else {
-        panic!("one yellow alert: {yellow:?}");
-    };
-    assert_eq!(*domain, MemoryDomain::Container);
-    assert_eq!(names(&agent.jobs, jobs), ["large", "small"]);
+    assert!(observe(STALLED).await.is_empty());
     assert!(observe(STALLED).await.is_empty());
 
     let red = observe(THRASHING).await;
-    assert!(
-        matches!(
-            red.as_slice(),
-            [HostLoadEvent::MemoryRed {
-                domain: MemoryDomain::Container,
-                ..
-            }]
-        ),
-        "{red:?}"
-    );
+    let [HostLoadEvent::MemoryRed { domain, jobs }] = red.as_slice() else {
+        panic!("one red alert: {red:?}");
+    };
+    assert_eq!(*domain, MemoryDomain::Container);
+    assert_eq!(names(&agent.jobs, jobs), ["large", "small"]);
     assert!(observe(THRASHING).await.is_empty());
 
     let dropped = observe(STALLED).await;
@@ -866,24 +833,12 @@ async fn a_containers_own_pressure_raises_its_own_alerts_once_per_change() {
             dropped.as_slice(),
             [HostLoadEvent::MemoryDroppedBack {
                 domain: MemoryDomain::Container,
-                level: MemoryPressure::Warning,
                 ..
             }]
         ),
         "{dropped:?}"
     );
-    let normal = observe(CALM).await;
-    assert!(
-        matches!(
-            normal.as_slice(),
-            [HostLoadEvent::MemoryDroppedBack {
-                domain: MemoryDomain::Container,
-                level: MemoryPressure::Normal,
-                ..
-            }]
-        ),
-        "{normal:?}"
-    );
+    assert!(observe(CALM).await.is_empty());
     assert!(observe(CALM).await.is_empty());
 }
 
@@ -1071,9 +1026,7 @@ async fn jobs_of_a_remote_environment_are_never_warned_about_or_killed() {
             "{events:?}"
         );
         for event in &events {
-            if let HostLoadEvent::MemoryYellow { jobs, .. }
-            | HostLoadEvent::MemoryRed { jobs, .. } = event
-            {
+            if let HostLoadEvent::MemoryRed { jobs, .. } = event {
                 assert_eq!(
                     names(&agent.jobs, jobs),
                     ["local"],
