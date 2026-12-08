@@ -966,11 +966,28 @@ fn git(args: &[Arg]) -> Option<Vec<Intent>> {
     let mut rest = args;
     loop {
         match rest {
-            [flag, directory, tail @ ..] if flag.literal() == Some("-C") => {
-                directory.literal()?;
+            [flag, value, tail @ ..]
+                if matches!(
+                    flag.literal(),
+                    Some("-C" | "-c" | "--git-dir" | "--work-tree")
+                ) =>
+            {
+                value.literal()?;
                 rest = tail;
             }
-            [flag, tail @ ..] if matches!(flag.literal(), Some("--no-pager" | "-P")) => {
+            [flag, tail @ ..]
+                if matches!(
+                    flag.literal(),
+                    Some("--no-pager" | "-P" | "--paginate" | "-p")
+                ) =>
+            {
+                rest = tail;
+            }
+            [flag, tail @ ..]
+                if flag.literal().is_some_and(|text| {
+                    text.starts_with("--git-dir=") || text.starts_with("--work-tree=")
+                }) =>
+            {
                 rest = tail;
             }
             _ => break,
@@ -986,6 +1003,205 @@ fn git(args: &[Arg]) -> Option<Vec<Intent>> {
         ),
     };
     Some(vec![Intent::Git { subcommand }])
+}
+
+/// Two-level subcommand CLIs (`gh pr view`, `tailscale serve status`).
+const TWO_LEVEL_SUBCOMMANDS: &[&str] = &["gh", "glab", "tailscale", "wrangler", "xcodebuild"];
+
+/// Single-level subcommand CLIs (May IPC commands and common dev CLIs).
+const SUBCOMMAND_CLIS: &[&str] = &[
+    // May IPC commands
+    "issue",
+    "pr",
+    "session",
+    "repo",
+    "ci",
+    "browser",
+    "subagent",
+    "explore",
+    "ask_user",
+    "withdraw_ask_user",
+    "board",
+    "sidekick",
+    "debug",
+    "tui",
+    "computer",
+    "serve",
+    "tunnel",
+    "pipe",
+    "task",
+    "models",
+    "ask",
+    "imagine",
+    "btw",
+    "agent",
+    "request_workspace",
+    "register-skills",
+    "global-rules",
+    "webfetch",
+    // Common developer & system CLIs
+    "stow",
+    "rustup",
+    "pnpm",
+    "yarn",
+    "npx",
+    "bunx",
+    "go",
+    "pip",
+    "pip3",
+    "docker",
+    "podman",
+    "kubectl",
+    "helm",
+    "terraform",
+    "brew",
+    "adb",
+    "xcrun",
+    "just",
+    "systemctl",
+    "launchctl",
+    "pr-merge",
+    "ci-errors",
+    "device-lock",
+];
+
+/// Flat commands where the first non-flag word is usually a file or target
+/// rather than a subcommand verb.
+const FLAT_CLIS: &[&str] = &[
+    "search",
+    "rag",
+    "edit",
+    "rustc",
+    "rustfmt",
+    "tsc",
+    "eslint",
+    "prettier",
+    "biome",
+    "oxlint",
+    "vitest",
+    "jest",
+    "playwright",
+    "node",
+    "deno",
+    "tsx",
+    "python",
+    "python3",
+    "pytest",
+    "ruff",
+    "mypy",
+    "curl",
+    "wget",
+    "jq",
+    "wc",
+    "stat",
+    "file",
+    "diff",
+    "cmp",
+    "comm",
+    "cp",
+    "mv",
+    "mkdir",
+    "touch",
+    "chmod",
+    "ln",
+    "tar",
+    "zip",
+    "unzip",
+    "gzip",
+    "ssh",
+    "scp",
+    "rsync",
+    "ps",
+    "pgrep",
+    "lsof",
+    "kill",
+    "which",
+    "uname",
+    "sw_vers",
+    "disk-free",
+    "df",
+    "du",
+    "swift",
+    "clang",
+    "gcc",
+    "cmake",
+    "ninja",
+    "sqlite3",
+    "psql",
+    "perl",
+];
+
+/// Additional command recogniser used only for whole-command summaries (never
+/// for strict policy `steps`): covers May's own IPC commands and high-frequency
+/// developer/system CLIs so 90%+ of real terminal calls extract intent locally.
+pub(super) fn recognise_summary_command(
+    name: &str,
+    args: &[Arg],
+    stdin: Option<&str>,
+    stdout: Option<&OutputRedirect>,
+    dir: Option<&Path>,
+) -> Option<Intent> {
+    if let Some(mut intents) = recognise(name, args, stdin, stdout, dir) {
+        if intents.len() == 1 {
+            return intents.pop();
+        }
+        if intents.len() > 1 && intents.iter().all(|i| matches!(i, Intent::Read { .. })) {
+            // Multiple files read in one command (e.g. `cat a b`): keep the first
+            // intent and let the caller's multi-read formatter handle counts, or
+            // return a clean summary via Command.
+            return intents.into_iter().next();
+        }
+    }
+    if stdout.is_some() {
+        return None;
+    }
+
+    let first_word = |slice: &[Arg]| -> Option<(usize, String)> {
+        for (idx, arg) in slice.iter().enumerate() {
+            if let Some(lit) = arg.literal()
+                && !lit.is_empty()
+                && !lit.starts_with('-')
+            {
+                return Some((idx, lit.to_owned()));
+            }
+        }
+        None
+    };
+
+    if TWO_LEVEL_SUBCOMMANDS.contains(&name) {
+        let first = first_word(args);
+        let (subcommand, detail) = match first {
+            Some((idx, sub)) => {
+                let second = first_word(&args[idx + 1..]).map(|(_, word)| word);
+                (Some(sub), second)
+            }
+            None => (None, None),
+        };
+        return Some(Intent::Command {
+            program: name.to_owned(),
+            subcommand,
+            detail,
+        });
+    }
+
+    if SUBCOMMAND_CLIS.contains(&name) {
+        let subcommand = first_word(args).map(|(_, word)| word);
+        return Some(Intent::Command {
+            program: name.to_owned(),
+            subcommand,
+            detail: None,
+        });
+    }
+
+    if FLAT_CLIS.contains(&name) {
+        return Some(Intent::Command {
+            program: name.to_owned(),
+            subcommand: None,
+            detail: None,
+        });
+    }
+
+    None
 }
 
 fn build(args: &[Arg], tool: BuildTool) -> Option<Vec<Intent>> {

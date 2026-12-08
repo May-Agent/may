@@ -93,4 +93,39 @@ describe('pickPrimaryLabel — terminal variant', () => {
     const t = fakeTool({});
     expect(pickPrimaryLabel(t, 'Running a task')).toBe('Running a task');
   });
+
+  test('unsandboxed call always displays model description over pattern summary', () => {
+    const reading: CommandReading = {
+      steps: [
+        {
+          link: 'start',
+          line: 'Run cargo test',
+          intent: { kind: 'build', tool: 'cargo', subcommand: 'test' },
+        },
+      ],
+      summary: {
+        line: 'Run cargo test',
+        intent: { kind: 'build', tool: 'cargo', subcommand: 'test' },
+      },
+    };
+    const t = fakeTool({
+      description: 'Run integration tests against local Docker daemon',
+      script: 'cargo test',
+      reading,
+      unsandboxed: true,
+    });
+    expect(pickPrimaryLabel(t, 'Running')).toBe(
+      'Run integration tests against local Docker daemon',
+    );
+  });
+
+  test('fast-model generatedTitle displays when pattern summary is absent', () => {
+    const reading: CommandReading = {
+      steps: [{ link: 'start', line: 'custom-script', intent: { kind: 'unknown', source: 'custom-script' } }],
+      summary: null,
+      generatedTitle: 'Sync release metadata',
+    };
+    const t = fakeTool({ script: 'custom-script', reading });
+    expect(pickPrimaryLabel(t, 'Running')).toBe('Sync release metadata');
+  });
 });

@@ -3,8 +3,9 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use aither_sandbox::{MonitorSettings, ShellToolSettings, ToolIdentity};
+use aither_sandbox::{DescriptionPolicy, MonitorSettings, ShellToolSettings, ToolIdentity};
 use askama::Template;
+use may_protocol::command_reading::ToolDescriptionMode;
 
 use super::ShellBudgets;
 
@@ -47,13 +48,42 @@ fn rendered(template: &impl Template) -> Cow<'static, str> {
         .into()
 }
 
+/// Resolves the terminal tool's [`DescriptionPolicy`] from the user's
+/// `tool_description_mode` preference and whether the session is
+/// non-interactive.
+///
+/// Non-interactive sessions omit `description` from the tool schema entirely
+/// because no human reads command titles and `unsafe` calls are unavailable.
+/// Interactive sessions omit `description` for sandboxed calls in pattern
+/// modes while keeping it mandatory whenever `sandbox: "unsandboxed"`.
+#[must_use]
+pub const fn description_policy_for(
+    mode: ToolDescriptionMode,
+    non_interactive: bool,
+) -> DescriptionPolicy {
+    if non_interactive {
+        return DescriptionPolicy::Omitted;
+    }
+    match mode {
+        ToolDescriptionMode::ModelAndPattern => DescriptionPolicy::Required,
+        ToolDescriptionMode::PatternOnly | ToolDescriptionMode::PatternWithFastFallback => {
+            DescriptionPolicy::UnsandboxedOnly
+        }
+    }
+}
+
 /// What the model reads about each argument any of the shell's tools takes.
-fn arguments() -> BTreeMap<&'static str, Cow<'static, str>> {
+fn arguments(description_policy: DescriptionPolicy) -> BTreeMap<&'static str, Cow<'static, str>> {
+    let description_doc = match description_policy {
+        DescriptionPolicy::Required | DescriptionPolicy::Omitted => {
+            "A short, human-readable explanation of what this command does. It is shown instead of the script's source."
+        }
+        DescriptionPolicy::UnsandboxedOnly => {
+            "Required whenever `sandbox` is `unsandboxed`: a short, human-readable explanation of what this unsandboxed command does, shown in the approval prompt and transcript. Omit for sandboxed commands."
+        }
+    };
     [
-        (
-            "description",
-            "A short, human-readable explanation of what this command does. It is shown instead of the script's source.",
-        ),
+        ("description", description_doc),
         ("script", "The source to run."),
         (
             "interpreter",
@@ -141,18 +171,25 @@ fn arguments() -> BTreeMap<&'static str, Cow<'static, str>> {
     .collect()
 }
 
-fn identity(name: &'static str, description: Cow<'static, str>) -> ToolIdentity {
+fn identity(
+    name: &'static str,
+    description: Cow<'static, str>,
+    description_policy: DescriptionPolicy,
+) -> ToolIdentity {
     ToolIdentity {
         name: name.into(),
         description,
-        arguments: arguments(),
+        arguments: arguments(description_policy),
     }
 }
 
 /// The identities of the shell tool and its two job tools, describing the
-/// bounds `budgets` holds now.
+/// bounds `budgets` holds now and the active `description_policy`.
 #[must_use]
-pub fn shell_tool_settings(budgets: &ShellBudgets) -> ShellToolSettings {
+pub fn shell_tool_settings(
+    budgets: &ShellBudgets,
+    description_policy: DescriptionPolicy,
+) -> ShellToolSettings {
     let limits = budgets.limits();
     ShellToolSettings {
         shell: identity(
@@ -163,9 +200,10 @@ pub fn shell_tool_settings(budgets: &ShellBudgets) -> ShellToolSettings {
                 timeout_cap_minutes: limits.timeout_cap.get().as_secs() / 60,
                 foreground_secs: limits.foreground_wait.get().as_secs(),
             }),
+            description_policy,
         ),
-        read: identity(READ_TOOL, rendered(&ReadDescription)),
-        input: identity(INPUT_TOOL, rendered(&InputDescription)),
+        read: identity(READ_TOOL, rendered(&ReadDescription), description_policy),
+        input: identity(INPUT_TOOL, rendered(&InputDescription), description_policy),
     }
 }
 
@@ -178,6 +216,7 @@ pub fn monitor_settings(budgets: &ShellBudgets) -> MonitorSettings {
             rendered(&MonitorDescription {
                 max_timeout_secs: budgets.monitor_max_timeout().get().as_secs(),
             }),
+            DescriptionPolicy::Required,
         ),
         max_timeout: budgets.monitor_max_timeout(),
         default_interval: budgets.monitor_default_interval(),
@@ -192,7 +231,7 @@ mod tests {
     #[test]
     fn the_shell_description_names_the_bounds_in_force() {
         let budgets = ShellBudgets::of(&ShellSettings::default());
-        let settings = shell_tool_settings(&budgets);
+        let settings = shell_tool_settings(&budgets, DescriptionPolicy::UnsandboxedOnly);
         let text = &settings.shell.description;
         assert!(text.contains("at most 120 minutes"), "{text}");
         assert!(text.contains("up to 10 seconds"), "{text}");
@@ -211,7 +250,7 @@ mod tests {
     #[test]
     fn scaled_shell_description_reflects_scaled_foreground_window() {
         let budgets = ShellBudgets::of(&ShellSettings::default()).with_foreground_wait_scale(5);
-        let settings = shell_tool_settings(&budgets);
+        let settings = shell_tool_settings(&budgets, DescriptionPolicy::UnsandboxedOnly);
         assert!(
             settings.shell.description.contains("up to 50 seconds"),
             "{}",
@@ -222,7 +261,7 @@ mod tests {
     #[test]
     fn the_input_description_limits_input_to_background_jobs() {
         let budgets = ShellBudgets::of(&ShellSettings::default());
-        let settings = shell_tool_settings(&budgets);
+        let settings = shell_tool_settings(&budgets, DescriptionPolicy::UnsandboxedOnly);
         let text = &settings.input.description;
         assert!(text.contains("started with `background: true`"), "{text}");
         assert!(text.contains("reads end of file"), "{text}");
@@ -231,7 +270,7 @@ mod tests {
     #[test]
     fn the_shell_description_names_only_commands_the_shell_runs() {
         let budgets = ShellBudgets::of(&ShellSettings::default());
-        let settings = shell_tool_settings(&budgets);
+        let settings = shell_tool_settings(&budgets, DescriptionPolicy::UnsandboxedOnly);
         let text = &settings.shell.description;
         // The managed shell refuses `grep`, and `less` is not in it.
         for absent in ["grep", "less"] {
@@ -244,5 +283,40 @@ mod tests {
         for absent in ["host application", "sandbox"] {
             assert!(!text.contains(absent), "{absent}: {text}");
         }
+    }
+
+    #[test]
+    fn description_policy_maps_modes_and_non_interactive_sessions() {
+        assert_eq!(
+            description_policy_for(ToolDescriptionMode::PatternWithFastFallback, false),
+            DescriptionPolicy::UnsandboxedOnly
+        );
+        assert_eq!(
+            description_policy_for(ToolDescriptionMode::PatternOnly, false),
+            DescriptionPolicy::UnsandboxedOnly
+        );
+        assert_eq!(
+            description_policy_for(ToolDescriptionMode::ModelAndPattern, false),
+            DescriptionPolicy::Required
+        );
+        for mode in [
+            ToolDescriptionMode::PatternOnly,
+            ToolDescriptionMode::ModelAndPattern,
+            ToolDescriptionMode::PatternWithFastFallback,
+        ] {
+            assert_eq!(
+                description_policy_for(mode, true),
+                DescriptionPolicy::Omitted
+            );
+        }
+        let budgets = ShellBudgets::of(&ShellSettings::default());
+        let unsandboxed_doc = shell_tool_settings(&budgets, DescriptionPolicy::UnsandboxedOnly)
+            .shell
+            .arguments["description"]
+            .clone();
+        assert!(
+            unsandboxed_doc.contains("unsandboxed") && unsandboxed_doc.contains("Omit"),
+            "{unsandboxed_doc}"
+        );
     }
 }

@@ -72,10 +72,16 @@ export interface UiModelsConfig {
   compactionModel?: string | null;
 }
 
+export type ToolDescriptionMode =
+  | 'pattern_only'
+  | 'model_and_pattern'
+  | 'pattern_with_fast_fallback';
+
 export interface UiPreferencesConfig {
   warnOnModelChange: boolean;
   showTokenUsage: boolean;
   showDecodeSpeed: boolean;
+  toolDescriptionMode?: ToolDescriptionMode;
   networkPolicyMode: NetworkPolicyMode;
   networkPolicyHosts: string[];
 }

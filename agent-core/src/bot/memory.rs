@@ -1429,6 +1429,7 @@ impl<LLM: LanguageModel + 'static> ConfinedShellCuratorSession<LLM> {
             pool: None,
             connectivity: None,
             jobs: None,
+            description_policy: aither_sandbox::DescriptionPolicy::Omitted,
         };
         let registry = crate::ipc::CommandRegistryBuilder::new().build();
         let shell = assembly

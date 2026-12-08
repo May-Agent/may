@@ -5097,11 +5097,42 @@ fn tool_header_line<'a>(
             ..
         } => {
             let location_marker = terminal_location_marker(location.as_deref());
-            if description.is_empty() {
-                // A `!` bash call headlines its command, highlighted like
-                // the expanded body.
+            let mode_marker = terminal_mode_marker(*mode);
+            let preferred_headline = if *mode == SandboxMode::Unsandboxed
+                && !description.trim().is_empty()
+            {
+                Some(description.as_str())
+            } else {
+                reading
+                    .as_ref()
+                    .and_then(CommandReading::headline)
+                    .or_else(|| (!description.trim().is_empty()).then_some(description.as_str()))
+            };
+            if let Some(headline) = preferred_headline {
+                if !mode_marker.is_empty() {
+                    spans.push(Span::styled(
+                        mode_marker,
+                        Style::default()
+                            .fg(Color::Red)
+                            .bold()
+                            .patch(selection_style),
+                    ));
+                }
+                if !location_marker.is_empty() {
+                    spans.push(Span::styled(
+                        location_marker,
+                        Style::default()
+                            .fg(Color::Red)
+                            .bold()
+                            .patch(selection_style),
+                    ));
+                }
+                spans.push(Span::styled(headline.to_owned(), selection_style));
+            } else {
+                // A `!` bash call or an unrecognised call with no description
+                // headlines its command, highlighted like the expanded body.
                 spans.push(Span::styled(
-                    terminal_mode_marker(*mode),
+                    mode_marker,
                     Style::default()
                         .fg(Color::Red)
                         .bold()
@@ -5125,21 +5156,6 @@ fn tool_header_line<'a>(
                         .flatten()
                         .map(|span| Span::styled(span.content, span.style.patch(selection_style))),
                 );
-            } else {
-                if !location_marker.is_empty() {
-                    spans.push(Span::styled(
-                        location_marker,
-                        Style::default()
-                            .fg(Color::Red)
-                            .bold()
-                            .patch(selection_style),
-                    ));
-                }
-                let headline = reading
-                    .as_ref()
-                    .and_then(CommandReading::summary)
-                    .map_or(description.as_str(), |summary| summary.line.as_str());
-                spans.push(Span::styled(headline.to_owned(), selection_style));
             }
             // File changes the call caused, as a compact badge: which
             // files and how many lines, never the patch itself — the
@@ -10526,5 +10542,74 @@ mod tests {
             !queued_joined.contains('⚡') && !queued_joined.contains('⏳'),
             "queued/steer UI must not contain emoji:\n{queued_joined}"
         );
+    }
+
+    #[test]
+    fn tool_header_uses_reading_headline_without_description_and_prefers_description_for_unsafe() {
+        use may_protocol::command_reading::CommandReading;
+
+        let highlighting = crate::ui::highlight::Highlighting::default();
+        let line_text = |display: &ToolDisplay| -> String {
+            super::tool_header_line(display, Style::default(), false, &highlighting)
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        };
+
+        // Mode 1 / Mode 3 sandboxed call with empty description shows pattern summary.
+        let sandboxed_pattern = ToolDisplay::Terminal {
+            description: String::new(),
+            command: "rg foo src | head -20".to_string(),
+            mode: SandboxMode::Sandboxed,
+            location: None,
+            interpreter: aither_sandbox::Interpreter::Shell,
+            status: ToolStatus::Done,
+            output: None,
+            pinned: None,
+            reading: Some(CommandReading::of("rg foo src | head -20")),
+            card: None,
+            diffs: Vec::new(),
+        };
+        assert!(line_text(&sandboxed_pattern).contains("Search for \"foo\" in src"));
+
+        // Mode 3 fast-model fallback title displays when pattern summary is None.
+        let mut fallback_reading = CommandReading::of("custom_tool --sync");
+        fallback_reading.generated_title = Some("Sync custom state".to_string());
+        let sandboxed_fast = ToolDisplay::Terminal {
+            description: String::new(),
+            command: "custom_tool --sync".to_string(),
+            mode: SandboxMode::Sandboxed,
+            location: None,
+            interpreter: aither_sandbox::Interpreter::Shell,
+            status: ToolStatus::Done,
+            output: None,
+            pinned: None,
+            reading: Some(fallback_reading),
+            card: None,
+            diffs: Vec::new(),
+        };
+        assert!(line_text(&sandboxed_fast).contains("Sync custom state"));
+
+        // Unsafe call ALWAYS displays the model-provided description over pattern summary.
+        let unsafe_call = ToolDisplay::Terminal {
+            description: "Need host Docker daemon to run integration tests".to_string(),
+            command: "cargo test".to_string(),
+            mode: SandboxMode::Unsandboxed,
+            location: None,
+            interpreter: aither_sandbox::Interpreter::Shell,
+            status: ToolStatus::Done,
+            output: None,
+            pinned: None,
+            reading: Some(CommandReading::of("cargo test")),
+            card: None,
+            diffs: Vec::new(),
+        };
+        let unsafe_header = line_text(&unsafe_call);
+        assert!(
+            unsafe_header.contains("Need host Docker daemon to run integration tests"),
+            "{unsafe_header}"
+        );
+        assert!(!unsafe_header.contains("Run cargo test"), "{unsafe_header}");
     }
 }

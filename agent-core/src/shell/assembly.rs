@@ -8,8 +8,8 @@ use aither_connectivity::Connectivity;
 use aither_core::AnyIdAllocator;
 use aither_core::llm::Approver;
 use aither_sandbox::{
-    Backend, ContainerShellRuntime, DomainApprover, Grants, Interpreter, Sandbox, Shell,
-    ShellSessionRegistry, SshServer, SshServerError, TerminalError,
+    Backend, ContainerShellRuntime, DescriptionPolicy, DomainApprover, Grants, Interpreter,
+    Sandbox, Shell, ShellSessionRegistry, SshServer, SshServerError, TerminalError,
 };
 use heel::HeelBinary;
 
@@ -94,6 +94,8 @@ pub struct ShellAssembly<P> {
     /// Shared session job registry reused across main-agent rebuilds so running
     /// PIDs remain reachable; `None` starts a fresh registry.
     pub jobs: Option<aither_sandbox::Jobs>,
+    /// Whether the model must supply `description` on `terminal` tool calls.
+    pub description_policy: DescriptionPolicy,
 }
 
 impl<P> ShellAssembly<P>
@@ -149,7 +151,8 @@ where
             .wording(MayShellWording)
             .treat_output(FileReadsAreVerbatim::with_outputs_dir(outputs_dir.clone()))
             .plan_pipelines(MayPipelinePlanner)
-            .tools(shell_tool_settings(&self.budgets))
+            .tools(shell_tool_settings(&self.budgets, self.description_policy))
+            .description_policy(self.description_policy)
             .policy(ServerApproval::new(sessions.clone()))
             .ipc(CommandBridge::new(commands, self.slot.clone()));
         if self.policies.edit_mode.auto_rewrites_reads() {

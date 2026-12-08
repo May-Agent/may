@@ -279,6 +279,8 @@ pub struct MayAgentConfig {
     pub memory_off: bool,
     /// Whether this session runs non-interactively (no user prompts or `unsafe` approval).
     pub non_interactive: bool,
+    /// Whether the model must supply `description` on `terminal` tool calls.
+    pub description_policy: aither_sandbox::DescriptionPolicy,
     /// Session-scoped planning workflow state.
     pub plan_state: SessionPlanState,
     /// Session-scoped execution mode, orthogonal to `plan_state`.
@@ -573,6 +575,8 @@ pub struct MayAgent {
     network_restricted: bool,
     /// Whether this session runs non-interactively (no user prompts or `unsafe` approval).
     non_interactive: bool,
+    /// Description requirement policy this agent's `terminal` tool was built with.
+    description_policy: aither_sandbox::DescriptionPolicy,
     /// Issue backend metadata for live `<work>` instruction updates.
     issue_backend: crate::issue::IssueBackendInfo,
     /// Whether this session works in a derived repository clone.
@@ -1123,6 +1127,7 @@ impl MayAgent {
             pool: Some(pool),
             connectivity: Some(config.connectivity.clone()),
             jobs: config.shared_jobs.clone(),
+            description_policy: config.description_policy,
         };
         let (sandbox, shared_terminal_commands_res) = futures_util::join!(
             assembly.sandbox(),
@@ -1460,7 +1465,7 @@ impl MayAgent {
                     .map_or_else(WorkEvents::new, |runtime| {
                         runtime.task_events(config.session_id.as_str())
                     });
-                let mut toolkit = ShellToolkit::of(&budgets)
+                let mut toolkit = ShellToolkit::of(&budgets, config.description_policy)
                     .with_skill_registry(skill_registry)
                     .with_read_epochs(read_epochs.clone());
                 if let Some(truman) = config.truman_mode.as_ref()
@@ -1972,6 +1977,7 @@ impl MayAgent {
             shared_grants: config.shared_grants,
             network_restricted,
             non_interactive: config.non_interactive,
+            description_policy: config.description_policy,
             issue_backend,
             works_in_clone,
         })
@@ -2257,6 +2263,10 @@ impl MayAgent {
             profile_memories,
             memory_off,
             non_interactive,
+            description_policy: crate::shell::description_policy_for(
+                may_config.preferences.tool_description_mode,
+                non_interactive,
+            ),
             plan_state,
             execution_mode,
             network_policy: may_config
@@ -2706,6 +2716,12 @@ impl MayAgent {
     #[must_use]
     pub const fn is_non_interactive(&self) -> bool {
         self.non_interactive
+    }
+
+    /// The `terminal` tool description policy this agent was built with.
+    #[must_use]
+    pub const fn description_policy(&self) -> aither_sandbox::DescriptionPolicy {
+        self.description_policy
     }
 
     /// The agent's model as the request log names it: `provider::model`.
@@ -3354,6 +3370,73 @@ async fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>, std::io::Err
 struct SessionTitlePrompt<'a> {
     user: &'a str,
     assistant: &'a str,
+}
+
+#[derive(askama::Template)]
+#[template(path = "tool_title_prompt.txt", escape = "none")]
+struct ToolTitlePrompt<'a> {
+    script: &'a str,
+}
+
+/// Generates a concise title for an unrecognised `terminal` script using the
+/// configured `fast` model tier. Returns `None` if no fast model is available
+/// or generation fails.
+pub async fn generate_tool_title(
+    providers: super::Providers<'_>,
+    script: &str,
+    redactor: &crate::secrets::SecretRedactor,
+) -> Option<String> {
+    use aither_core::LanguageModel;
+    use aither_core::llm::{LLMRequest, Message};
+    use askama::Template;
+    use futures_lite::StreamExt;
+
+    let selector = providers
+        .tier(crate::config::ModelTier::Fast)
+        .into_iter()
+        .next()
+        .or_else(|| providers.config().last_model.clone())?;
+    let provider_id = selector.provider_id();
+    let provider = providers.get(provider_id)?;
+
+    let llm = super::provider::build_cloud_provider_from_instance(
+        provider_id,
+        &provider,
+        selector.model_id(),
+        redactor,
+    )
+    .await
+    .ok()?;
+
+    let truncated = truncate_at_char_boundary(script, 600);
+    let prompt = ToolTitlePrompt { script: truncated }.render().ok()?;
+
+    let request = LLMRequest::new(vec![Message::user(&prompt)]);
+    let mut stream = std::pin::pin!(llm.respond(request));
+    let mut title = String::new();
+
+    while let Some(result) = stream.next().await {
+        if let Ok(event) = result
+            && let aither_core::llm::Event::Text(text) = event
+        {
+            title.push_str(&text);
+        }
+    }
+
+    let first_line = title
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim_matches('`')
+        .trim_end_matches('.')
+        .trim();
+    if first_line.is_empty() {
+        None
+    } else {
+        Some(truncate_at_char_boundary(first_line, 96).to_string())
+    }
 }
 
 /// Returns None if title generation fails.

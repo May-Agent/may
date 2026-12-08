@@ -431,6 +431,20 @@ export const enUS = {
       title: 'Decode speed',
       description: 'Show live token generation speed while May responds.',
     },
+    toolDescriptions: {
+      title: 'Tool descriptions',
+      description:
+        'Choose how terminal command titles are generated. Unsafe commands always require a model description.',
+      patternWithFastFallback: 'Pattern + fast model',
+      patternWithFastFallbackHint:
+        'Recognises common commands locally and uses the fast model only for unrecognised scripts.',
+      patternOnly: 'Pattern only',
+      patternOnlyHint:
+        'Recognises commands purely by local patterns with zero extra model tokens (always used in non-interactive runs).',
+      modelAndPattern: 'Main model + pattern',
+      modelAndPatternHint:
+        'Primary model generates descriptions on every call; local pattern summaries take precedence for sandboxed commands.',
+    },
     profiles: {
       title: 'Profiles',
       description: 'Profiles group sessions and their permissions.',

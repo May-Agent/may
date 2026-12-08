@@ -145,6 +145,8 @@ export interface PersistedPermissionRequest {
   id: string;
   mode: string;
   script: string;
+  /** Model-provided explanation for elevated/unsafe requests. */
+  description?: string | null;
   sessionId?: string | null;
   /** How the daemon read the script; absent for a request with no script. */
   reading?: CommandReading | null;
@@ -185,6 +187,7 @@ export type CommandIntent =
   | { kind: 'git'; subcommand?: string | null }
   | { kind: 'build'; tool: string; subcommand?: string | null; target?: string | null }
   | { kind: 'tasks'; args: string[] }
+  | { kind: 'command'; program: string; subcommand?: string | null; detail?: string | null }
   | { kind: 'unknown'; source: string };
 
 export type StepLink = 'start' | 'pipe' | 'and' | 'or' | 'then';
@@ -200,12 +203,16 @@ export interface CommandSummary {
   intent: CommandIntent;
   /** The whole script in plain words. */
   line: string;
+  /** True when auxiliary non-scaffolding commands ran alongside the primary intent. */
+  hasOtherCommands?: boolean;
 }
 
 export interface CommandReading {
   steps: CommandStep[];
   /** Whole-command intent when the entire script reduces to one coherent command. */
   summary?: CommandSummary | null;
+  /** Short title generated asynchronously by the fast model when pattern matching missed. */
+  generatedTitle?: string | null;
 }
 
 export type RowChangeKind = 'added' | 'started' | 'finished' | 'blocked' | 'unblocked' | 'edited';
@@ -437,6 +444,8 @@ export interface ToolSummary {
   reading?: CommandReading | null;
   /** The interpreter a terminal call's script runs under; absent means shell. */
   interpreter?: string | null;
+  /** Whether the terminal call runs outside the sandbox (`unsafe`). */
+  unsandboxed?: boolean;
   /** Why a terminal-family call's complete arguments do not match the tool's schema. */
   argumentsError?: string | null;
   /** The card of a call that ran one of May's commands, once the daemon built it. */
@@ -489,6 +498,17 @@ export interface SseToolCard {
   id: string;
   /** Absent when the call has none, so the ordinary command row shows. */
   card: CommandCard | null;
+}
+
+/**
+ * The reading of the terminal call `id` was updated (for example after the
+ * fast model generated a fallback title for an unrecognised script).
+ */
+export interface SseToolReading {
+  kind: 'tool_reading';
+  turnId: string;
+  id: string;
+  reading: CommandReading;
 }
 
 /** A section of `tasks.md` that holds rows. */
@@ -628,6 +648,7 @@ export type ChatStreamEvent =
   | SseToolDelta
   | SseToolEnd
   | SseToolCard
+  | SseToolReading
   | SseTodoUpdate
   | SseError
   | SseDone

@@ -446,6 +446,7 @@ pub(super) fn render_preferences_section(frame: &mut Frame, area: Rect, app: &Ap
         "Warn on model change",
         "Show decode speed",
         "Job pool size",
+        "Tool descriptions",
     ];
     let pref_values: Vec<String> = vec![
         if config.max_iterations == 0 {
@@ -459,6 +460,7 @@ pub(super) fn render_preferences_section(frame: &mut Frame, area: Rect, app: &Ap
             || format!("auto ({})", may_config::jobserver::default_pool_size()),
             |size| size.to_string(),
         ),
+        config.preferences.tool_description_mode.label().to_string(),
     ];
 
     let mut items: Vec<ListItem> = pref_names

@@ -482,6 +482,7 @@ async fn build_exec_shell(
         pool,
         connectivity: None,
         jobs: None,
+        description_policy: aither_sandbox::DescriptionPolicy::Omitted,
     }
     .build(commands)
     .await
@@ -553,7 +554,10 @@ where
             // exec launches no subagent of its own; the assembly is only
             // what the `subagent` command names.
             subagents: may_agent::terminal_commands::SubagentAssembly {
-                toolkit: may_agent::shell::ShellToolkit::of(budgets),
+                toolkit: may_agent::shell::ShellToolkit::of(
+                    budgets,
+                    aither_sandbox::DescriptionPolicy::Omitted,
+                ),
                 cache_lifetime: may_agent::cache_lifetime::CacheLifetime::default().into(),
                 keep_alive: None,
                 instructions: Vec::new(),

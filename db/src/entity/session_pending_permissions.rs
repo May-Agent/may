@@ -15,4 +15,6 @@ pub struct Model {
     pub created_at: String,
     /// Agent that raised the request, when recorded.
     pub agent_id: Option<String>,
+    /// Model-authored explanation for why escalation was requested, when recorded.
+    pub description: Option<String>,
 }

@@ -17,6 +17,11 @@ use serde_json::Value;
 use crate::daemon::types::ToolVariant;
 use may_protocol::command_reading::CommandReading;
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Per-variant subset of tool arguments shown in the UI summary chip.
 ///
 /// Fields are populated based on `ToolVariant`:
@@ -59,6 +64,9 @@ pub struct ToolSummary {
     /// is shell.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpreter: Option<String>,
+    /// Whether a `terminal` call requested `sandbox: "unsandboxed"` (`unsafe` mode).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unsandboxed: bool,
     /// Why a `terminal`, `terminal_input` or `terminal_read`
     /// call's complete arguments do not deserialize into the tool's argument
     /// type. Present only once the arguments are complete.
@@ -72,6 +80,7 @@ impl ToolSummary {
     pub const fn has_any(&self) -> bool {
         self.reading.is_some()
             || self.interpreter.is_some()
+            || self.unsandboxed
             || self.arguments_error.is_some()
             || self.description.is_some()
             || self.script.is_some()
@@ -188,11 +197,16 @@ fn project_fields(fields: &Value, variant: ToolVariant, complete: bool) -> ToolS
                 })
                 .flatten()
                 .map(|interpreter| interpreter_name(interpreter).to_string());
+            let unsandboxed = fields
+                .get("sandbox")
+                .and_then(Value::as_str)
+                .is_some_and(|mode| mode == "unsandboxed");
             ToolSummary {
                 description: pick("description"),
                 script,
                 reading,
                 interpreter,
+                unsandboxed,
                 ..ToolSummary::default()
             }
         }

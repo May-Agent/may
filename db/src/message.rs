@@ -1072,6 +1072,53 @@ impl ChatDb {
         .await?)
     }
 
+    /// Update the stored `reading` field on persisted tool-event rows for
+    /// `call_id` (used when the fast model asynchronously fills in a fallback
+    /// title after the turn started or flushed).
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure.
+    pub async fn set_tool_event_reading(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        reading: &may_protocol::command_reading::CommandReading,
+    ) -> Result<(), ChatDbError> {
+        self.check_write_fault()?;
+        let reading_value = serde_json::to_value(reading)
+            .map_err(|error| storage_error(format!("failed to serialize reading: {error}")))?;
+        let rows = query!(
+            self.db,
+            "SELECT * FROM messages WHERE session_id = ? AND role = ? AND tool_call_id = ?",
+            session_id,
+            MessageRole::Tool.as_str(),
+            call_id
+        )
+        .fetch_all::<messages::Model>()
+        .await?;
+        for row in rows {
+            let Ok(mut record) = serde_json::from_str::<serde_json::Value>(&row.content) else {
+                continue;
+            };
+            let Some(object) = record.as_object_mut() else {
+                continue;
+            };
+            object.insert("reading".to_string(), reading_value.clone());
+            let updated = serde_json::to_string(&record).map_err(|error| {
+                storage_error(format!("failed to serialize tool event: {error}"))
+            })?;
+            query!(
+                self.db,
+                "UPDATE messages SET content = ? WHERE id = ?",
+                updated,
+                row.id
+            )
+            .execute()
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Summarize persisted cache-token usage across assistant messages.
     ///
     /// # Errors

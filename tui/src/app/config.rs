@@ -214,6 +214,12 @@ impl App {
                             .map_or_default(|size| size.to_string());
                         state.start_text_edit(&current);
                     }
+                    4 => {
+                        // Cycle tool_description_mode
+                        self.config.preferences.tool_description_mode =
+                            self.config.preferences.tool_description_mode.next();
+                        self.persist_config_background();
+                    }
                     _ => {}
                 }
             }
@@ -613,6 +619,7 @@ impl App {
         self.config.preferences.warn_on_model_change = full.preferences.warn_on_model_change;
         self.config.preferences.show_token_usage = full.preferences.show_token_usage;
         self.config.preferences.show_decode_speed = full.preferences.show_decode_speed;
+        self.config.preferences.tool_description_mode = full.preferences.tool_description_mode;
         self.config.preferences.network_policy.mode = full.preferences.network_policy_mode;
         self.config.preferences.network_policy.hosts = full.preferences.network_policy_hosts;
         self.config.sandbox.job_pool_size = full
@@ -794,6 +801,7 @@ fn overlay_tui_config(full: &mut UiFullConfig, config: &may_config::config::MayC
     full.preferences.warn_on_model_change = config.preferences.warn_on_model_change;
     full.preferences.show_token_usage = config.preferences.show_token_usage;
     full.preferences.show_decode_speed = config.preferences.show_decode_speed;
+    full.preferences.tool_description_mode = config.preferences.tool_description_mode;
     full.preferences.network_policy_mode = config.preferences.network_policy.mode;
     full.preferences
         .network_policy_hosts

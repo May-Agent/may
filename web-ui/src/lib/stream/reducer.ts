@@ -132,9 +132,22 @@ function appendToolSegment(segments: TurnSegment[], toolId: string, seq: number)
  */
 function mergeSummary(existing: ToolSummary, incoming: ToolSummary | undefined): ToolSummary {
   if (!incoming) return existing;
-  return incoming.card === undefined && existing.card !== undefined
-    ? { ...incoming, card: existing.card }
-    : incoming;
+  let merged = incoming;
+  if (merged.card === undefined && existing.card !== undefined) {
+    merged = { ...merged, card: existing.card };
+  }
+  if (
+    existing.reading?.generatedTitle &&
+    merged.reading &&
+    !merged.reading.generatedTitle &&
+    !merged.reading.summary
+  ) {
+    merged = {
+      ...merged,
+      reading: { ...merged.reading, generatedTitle: existing.reading.generatedTitle },
+    };
+  }
+  return merged;
 }
 
 function upsertTool(tools: TurnToolState[], id: string, apply: (tool: TurnToolState) => TurnToolState, fallback: () => TurnToolState): TurnToolState[] {
@@ -162,6 +175,16 @@ export function applyEvent(state: TurnState, event: ChatStreamEvent): TurnState 
       tools: state.tools.map((tool) =>
         tool.id === event.id
           ? { ...tool, summary: { ...tool.summary, card: event.card } }
+          : tool,
+      ),
+    };
+  }
+  if (event.kind === 'tool_reading') {
+    return {
+      ...state,
+      tools: state.tools.map((tool) =>
+        tool.id === event.id
+          ? { ...tool, summary: { ...tool.summary, reading: event.reading } }
           : tool,
       ),
     };

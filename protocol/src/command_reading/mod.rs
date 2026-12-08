@@ -30,6 +30,81 @@ pub use patch::{DiffLine, DiffOp, FileChange, FileEdit, Hunk};
 pub use shell_actions::{ShellAction, ShellActionKind, inspect_shell_actions};
 pub use top_level::{CommandWord, TopLevelSimpleCommand, extract_top_level_simple_commands};
 
+/// How May generates human-readable titles for `terminal` tool calls.
+///
+/// Unsandboxed (`unsafe`) calls always require a model-provided `description`
+/// regardless of this mode. Non-interactive sessions always behave as
+/// [`Self::PatternOnly`] so no model tokens are spent on titles nobody reads.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, skyzen::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolDescriptionMode {
+    /// Pattern matching only: the model omits `description` for sandboxed calls
+    /// and no fast-model fallback runs.
+    PatternOnly,
+    /// The primary model generates `description` on every call; pattern matching
+    /// takes precedence in the UI for sandboxed calls.
+    ModelAndPattern,
+    /// Pattern matching runs first; unrecognised or compound sandboxed scripts
+    /// fall back asynchronously to the `fast` tier model for a short title.
+    #[default]
+    PatternWithFastFallback,
+}
+
+impl ToolDescriptionMode {
+    /// Effective mode after applying the non-interactive rule (non-interactive
+    /// sessions never spend model tokens generating UI tool titles).
+    #[must_use]
+    pub const fn effective(self, non_interactive: bool) -> Self {
+        if non_interactive {
+            Self::PatternOnly
+        } else {
+            self
+        }
+    }
+
+    /// Whether unrecognised sandboxed calls should asynchronously ask the
+    /// `fast` tier model for a short title.
+    #[must_use]
+    pub const fn fast_model_fallback(self, non_interactive: bool) -> bool {
+        matches!(
+            self.effective(non_interactive),
+            Self::PatternWithFastFallback
+        )
+    }
+
+    /// Next mode in the UI cycle order.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::PatternWithFastFallback => Self::PatternOnly,
+            Self::PatternOnly => Self::ModelAndPattern,
+            Self::ModelAndPattern => Self::PatternWithFastFallback,
+        }
+    }
+
+    /// Short human-readable label for TUI display.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PatternOnly => "pattern only",
+            Self::ModelAndPattern => "main model + pattern",
+            Self::PatternWithFastFallback => "pattern + fast model",
+        }
+    }
+
+    /// Canonical serialized name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PatternOnly => "pattern_only",
+            Self::ModelAndPattern => "model_and_pattern",
+            Self::PatternWithFastFallback => "pattern_with_fast_fallback",
+        }
+    }
+}
+
 /// A terminal call's script, read into its per-command steps and, when the
 /// script reduces to one coherent command, its whole-command summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, skyzen::ToSchema)]
@@ -41,6 +116,15 @@ pub struct CommandReading {
     /// scripts and scripts containing unrecognised actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<Box<CommandSummary>>,
+    /// Short title generated asynchronously by the fast-tier model when pattern
+    /// matching did not produce a [`CommandSummary`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_title: Option<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The single intent a whole terminal script reduces to.
@@ -51,6 +135,11 @@ pub struct CommandSummary {
     pub intent: Intent,
     /// The whole script in plain words.
     pub line: String,
+    /// True when the script also ran other non-scaffolding commands alongside
+    /// the primary intent (for example auxiliary reads around a file edit), so
+    /// approval prompts must still display the raw script.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_other_commands: bool,
 }
 
 /// One command of a script.
@@ -137,6 +226,18 @@ pub enum Intent {
     Tasks {
         /// The command's arguments.
         args: Vec<String>,
+    },
+    /// A recognised CLI or May IPC command (for example `gh pr view`,
+    /// `session search`, `issue list`, `tsc`, `pytest`).
+    Command {
+        /// Program name.
+        program: String,
+        /// Optional subcommand or aggregated subcommands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subcommand: Option<String>,
+        /// Optional concise target/detail.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     /// Anything May does not understand.
     Unknown {
@@ -227,14 +328,14 @@ impl CommandReading {
         shell::read(script, Some(dir))
     }
 
-    /// Whether a step writes or edits a file whose pre-edit contents live on
-    /// disk, so reading the script in the directory it runs in adds line
-    /// numbers or diffs against the existing file.
+    /// Whether a step or whole-command summary writes or edits a file whose
+    /// pre-edit contents live on disk, so reading the script in the directory
+    /// it runs in adds line numbers or diffs against the existing file.
     #[must_use]
     pub fn updates_files(&self) -> bool {
-        self.steps.iter().any(|step| {
+        let edit_updates = |intent: &Intent| {
             matches!(
-                &step.intent,
+                intent,
                 Intent::Edit { files }
                     if files.iter().any(|file| match &file.change {
                         FileChange::Add { .. } => true,
@@ -242,7 +343,23 @@ impl CommandReading {
                         FileChange::Delete => false,
                     })
             )
-        })
+        };
+        self.steps.iter().any(|step| edit_updates(&step.intent))
+            || self
+                .summary
+                .as_deref()
+                .is_some_and(|summary| edit_updates(&summary.intent))
+    }
+
+    /// The concise headline for this command: the pattern-matched summary line
+    /// when recognised, falling back to the fast-model generated title.
+    #[must_use]
+    pub fn headline(&self) -> Option<&str> {
+        self.summary
+            .as_deref()
+            .map(|summary| summary.line.as_str())
+            .or(self.generated_title.as_deref())
+            .filter(|line| !line.trim().is_empty())
     }
 
     /// The `tasks.md` edits the script makes, in order.
@@ -268,6 +385,21 @@ impl CommandReading {
             _ => None,
         }
     }
+
+    /// The edited files only when the script performs pure file edits with no
+    /// other non-scaffolding commands alongside them (safe for approval prompts
+    /// that focus on the file diff).
+    #[must_use]
+    pub fn pure_edit_files(&self) -> Option<&[FileEdit]> {
+        let summary = self.summary.as_deref()?;
+        if summary.has_other_commands {
+            return None;
+        }
+        match &summary.intent {
+            Intent::Edit { files } if !files.is_empty() => Some(files),
+            _ => None,
+        }
+    }
 }
 
 impl CommandSummary {
@@ -275,7 +407,22 @@ impl CommandSummary {
     #[must_use]
     pub fn new(intent: Intent) -> Self {
         let line = describe::describe(&intent);
-        Self { intent, line }
+        Self {
+            intent,
+            line,
+            has_other_commands: false,
+        }
+    }
+
+    /// A whole-command summary with a custom aggregated `line` and an indicator
+    /// of whether other non-scaffolding commands also ran.
+    #[must_use]
+    pub const fn with_line(intent: Intent, line: String, has_other_commands: bool) -> Self {
+        Self {
+            intent,
+            line,
+            has_other_commands,
+        }
     }
 }
 

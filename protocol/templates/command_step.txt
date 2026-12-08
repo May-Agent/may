@@ -30,6 +30,10 @@ Run {{ tool.name() -}}
 {%- if let Some(target) = target %} {{ target }}{%- endif -%}
 {%- when Intent::Tasks { args } -%}
 Update tasks ({{ args[0] }})
+{%- when Intent::Command { program, subcommand, detail } -%}
+Run {{ program -}}
+{%- if let Some(subcommand) = subcommand %} {{ subcommand }}{%- endif -%}
+{%- if let Some(detail) = detail %} {{ detail }}{%- endif -%}
 {%- when Intent::Unknown { source } -%}
 {{ source }}
 {%- endmatch -%}

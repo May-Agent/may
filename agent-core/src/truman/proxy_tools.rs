@@ -325,7 +325,8 @@ mod tests {
         let executor = Arc::new(RecordingTrumanExecutor::default());
         let ctx = test_ctx(executor.clone());
         let budgets = ShellBudgets::of(&ShellSettings::default());
-        let shell_settings = shell_tool_settings(&budgets);
+        let shell_settings =
+            shell_tool_settings(&budgets, aither_sandbox::DescriptionPolicy::Required);
         let mon_settings = monitor_settings(&budgets);
 
         let search_tool = TrumanWebSearchTool { ctx: ctx.clone() };
@@ -352,7 +353,6 @@ mod tests {
         registry.register(input_tool).expect("register input");
 
         let required = term_schema["required"].as_array().expect("required array");
-        assert!(required.contains(&Value::String("description".to_string())));
         assert!(required.contains(&Value::String("script".to_string())));
         assert!(required.contains(&Value::String("timeout".to_string())));
         assert!(
@@ -405,26 +405,23 @@ mod tests {
         let executor = Arc::new(RecordingTrumanExecutor::default());
         let ctx = test_ctx(executor.clone());
         let budgets = ShellBudgets::of(&ShellSettings::default());
-        let shell_settings = shell_tool_settings(&budgets);
+        let shell_settings =
+            shell_tool_settings(&budgets, aither_sandbox::DescriptionPolicy::Required);
 
         let mut registry = Tools::new();
         registry
             .register(TrumanTerminalTool::new(shell_settings.shell, ctx))
             .expect("register terminal");
 
-        // Missing required `description` must fail deserialization instead of running.
-        let missing_desc = registry
-            .call(
-                "terminal",
-                r#"{"script":"date -u","timeout":5}"#,
-                ToolContext::new(),
-            )
+        // Missing required `timeout` must fail deserialization instead of running.
+        let missing_timeout = registry
+            .call("terminal", r#"{"script":"date -u"}"#, ToolContext::new())
             .await;
-        match missing_desc {
+        match missing_timeout {
             Err(ToolDispatchError::InvalidArguments { tool, source }) => {
                 assert_eq!(tool, "terminal");
                 assert!(
-                    source.to_string().contains("description"),
+                    source.to_string().contains("timeout"),
                     "unexpected error: {source}"
                 );
             }

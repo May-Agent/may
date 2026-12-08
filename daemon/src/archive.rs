@@ -199,6 +199,7 @@ mod tests {
                 request: PersistedPermissionRequestPayload {
                     mode: crate::PermissionRequestMode::Unsafe,
                     script: "ls".into(),
+                    description: None,
                     session_id: Some("permission".into()),
                     agent_id: None,
                     reading: None,

@@ -433,6 +433,20 @@ export const ja: Messages = {
       title: 'デコード速度',
       description: 'May の応答中にトークン生成速度をリアルタイム表示します。',
     },
+    toolDescriptions: {
+      title: 'ツール説明の生成モード',
+      description:
+        'ターミナルコマンドのタイトル生成方法を選択します。unsafe コマンドは常にモデルの説明が必要です。',
+      patternWithFastFallback: 'パターン + Fast モデル',
+      patternWithFastFallbackHint:
+        '一般的なコマンドはローカルで認識し、未認識のスクリプトのみ fast モデルでタイトルを生成します。',
+      patternOnly: 'パターンのみ',
+      patternOnlyHint:
+        'ローカルのパターン認識のみを使用し、モデルトークンを消費しません（非対話モードでは常に有効）。',
+      modelAndPattern: 'メインモデル + パターン',
+      modelAndPatternHint:
+        'メインモデルが毎回説明を生成し、サンドボックス内のコマンドではパターン認識を優先表示します。',
+    },
     profiles: {
       title: 'プロファイル',
       description: 'プロファイルはセッションとその権限をまとめます。',

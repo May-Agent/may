@@ -1429,6 +1429,7 @@ impl TaskRuntime {
             pool,
             connectivity: self.connectivity.clone(),
             jobs: None,
+            description_policy: aither_sandbox::DescriptionPolicy::Omitted,
         }
         .build(commands.build())
         .await

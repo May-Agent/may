@@ -56,6 +56,7 @@ use std::time::Duration;
 
 use aither_sandbox::network_policy::NetworkPolicyConfig;
 use may_protocol::cache_lifetime::CacheLifetime;
+pub use may_protocol::command_reading::ToolDescriptionMode;
 use may_protocol::model_selector::{ModelSelector, TierModel};
 
 pub use aither_models::{ModelTier, tier as get_model_tier};
@@ -946,6 +947,9 @@ pub struct Preferences {
     /// Show real-time decode speed (tok/s) while responses stream.
     #[serde(default = "default_true")]
     pub show_decode_speed: bool,
+    /// How human-readable titles for `terminal` calls are generated.
+    #[serde(default)]
+    pub tool_description_mode: ToolDescriptionMode,
     /// Park a turn on an upstream quota or rate limit and resume it at the
     /// reset instant the provider announces.
     #[serde(default = "default_true")]
@@ -961,6 +965,7 @@ impl Default for Preferences {
             warn_on_model_change: true,
             show_token_usage: true,
             show_decode_speed: true,
+            tool_description_mode: ToolDescriptionMode::default(),
             auto_continue_on_quota_reset: true,
             network_policy: NetworkPolicyConfig::default(),
         }

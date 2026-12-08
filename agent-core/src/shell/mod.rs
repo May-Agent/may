@@ -23,7 +23,8 @@ pub use hashline_rewrite::{HashlineReadRewriter, HashlineRewrite};
 pub use output_treatment::FileReadsAreVerbatim;
 pub use pipeline_plan::MayPipelinePlanner;
 pub use settings::{
-    INPUT_TOOL, MONITOR_TOOL, READ_TOOL, SHELL_TOOL, monitor_settings, shell_tool_settings,
+    INPUT_TOOL, MONITOR_TOOL, READ_TOOL, SHELL_TOOL, description_policy_for, monitor_settings,
+    shell_tool_settings,
 };
 pub use tools::{ShellFileReferences, ShellToolkit, shell_restore_roots};
 pub use wording::MayShellWording;

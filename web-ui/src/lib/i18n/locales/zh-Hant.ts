@@ -433,6 +433,16 @@ export const zhHant: Messages = {
       title: 'Decode 速度',
       description: '在 May 回覆時即時顯示 token 產生速度。',
     },
+    toolDescriptions: {
+      title: '工具標題產生模式',
+      description: '決定終端機命令標題的產生方式。unsafe 命令一律要求模型提供說明。',
+      patternWithFastFallback: '模式比對 + Fast 模型',
+      patternWithFastFallbackHint: '優先以本地模式比對辨識，無法辨識的腳本再交由 fast 模型補齊標題。',
+      patternOnly: '僅模式比對',
+      patternOnlyHint: '完全依靠本地模式比對，不消耗模型 token（非互動模式預設強制採用）。',
+      modelAndPattern: '主模型 + 模式比對',
+      modelAndPatternHint: '由主模型產生說明，沙盒內命令優先顯示本地模式比對結果。',
+    },
     profiles: {
       title: '設定檔',
       description: '設定檔將會話與權限分組管理。',

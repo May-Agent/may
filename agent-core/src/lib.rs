@@ -171,7 +171,7 @@ pub use agent::{
     AgentEnvironment, ContextCategory, ContextCategoryRow, ContextReport, MayAgent,
     PermissionApprover, PermissionHistoryMode, PermissionRequest, PermissionRequestMode,
     ResolveAgentEnvironmentError, ResolvedProviderRuntime, TaskRuntimeKind, generate_session_title,
-    resolve_agent_environment_for_session, resolve_provider_runtime,
+    generate_tool_title, resolve_agent_environment_for_session, resolve_provider_runtime,
 };
 pub use config::MayConfig;
 pub use db::ChatDb;

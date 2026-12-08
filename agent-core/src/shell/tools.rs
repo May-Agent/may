@@ -8,8 +8,8 @@
 use aither_agent::{AgentBuilder, FileReferences, Hooks, context::HandoffSchema};
 use aither_core::LanguageModel;
 use aither_sandbox::{
-    AnyShellWording, JobInputTool, JobReadTool, MonitorSettings, MonitorTool, OutputPolicy,
-    ShellToolSettings,
+    AnyShellWording, DescriptionPolicy, JobInputTool, JobReadTool, MonitorSettings, MonitorTool,
+    OutputPolicy, ShellToolSettings,
 };
 use aither_skills::SkillRegistry;
 use std::collections::HashSet;
@@ -96,11 +96,12 @@ pub struct ShellToolkit {
 }
 
 impl ShellToolkit {
-    /// The toolkit describing the bounds `budgets` holds now.
+    /// The toolkit describing the bounds `budgets` holds now and the active
+    /// `description_policy`.
     #[must_use]
-    pub fn of(budgets: &ShellBudgets) -> Self {
+    pub fn of(budgets: &ShellBudgets, description_policy: DescriptionPolicy) -> Self {
         Self {
-            tools: shell_tool_settings(budgets),
+            tools: shell_tool_settings(budgets, description_policy),
             monitor: monitor_settings(budgets),
             output: budgets.output(),
             skill_registry: None,

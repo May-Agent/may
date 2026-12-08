@@ -1,5 +1,5 @@
 import type { TurnToolState } from './stream/reducer';
-import { wholeSummary } from './commandReading';
+import { readingHeadline } from './commandReading';
 import { searchFetchLabel } from './hostedLabel';
 
 function firstLine(text: string): string {
@@ -17,8 +17,10 @@ export function pickPrimaryLabel(tool: TurnToolState, fallback: string): string 
     case 'terminal':
     case 'terminal_input':
     case 'terminal_read': {
-      const summaryLine = wholeSummary(s.reading)?.line;
-      if (summaryLine) return summaryLine;
+      // Unsandboxed (`unsafe`) calls always show the model-authored description.
+      if (s.unsandboxed && s.description) return s.description;
+      const headline = readingHeadline(s.reading);
+      if (headline) return headline;
       if (s.description) return s.description;
       if (s.script) return firstLine(s.script);
       return fallback;

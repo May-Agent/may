@@ -163,6 +163,7 @@ impl ChatDb {
     async fn apply_schema(db: &SkyDb) -> Result<(), ChatDbError> {
         Self::initialize_schema(db).await?;
         Self::migrate_session_runtimes_pid(db).await?;
+        Self::migrate_session_pending_permissions_description(db).await?;
         Self::migrate_session_repo_clones(db).await?;
         Self::migrate_pr_external_numbers(db).await?;
         Self::ensure_session_context_snapshot_table(db).await?;
@@ -182,6 +183,27 @@ impl ChatDb {
             query!(
                 db,
                 "ALTER TABLE session_runtimes ADD COLUMN terminal_pid INTEGER"
+            )
+            .execute()
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn migrate_session_pending_permissions_description(
+        db: &SkyDb,
+    ) -> Result<(), ChatDbError> {
+        let has_description = query!(
+            db,
+            "SELECT 1 AS value FROM pragma_table_info('session_pending_permissions') WHERE name = 'description'"
+        )
+        .fetch_optional::<I64ValueRow>()
+        .await?
+        .is_some();
+        if !has_description {
+            query!(
+                db,
+                "ALTER TABLE session_pending_permissions ADD COLUMN description TEXT"
             )
             .execute()
             .await?;
