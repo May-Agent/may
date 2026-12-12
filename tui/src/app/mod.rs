@@ -199,9 +199,6 @@ pub struct App {
     pub model_select_query: String,
     /// What selecting a model in `AppMode::ModelSelect` configures.
     pub model_select_purpose: ModelSelectPurpose,
-    /// Whether the model select popup also lists models a newer generation
-    /// of their line replaced; `!` toggles it.
-    pub model_select_show_outdated: bool,
     /// Last fetched provider catalog; seeds the next `/model` open so the
     /// picker does not paint the configured-only list while a fetch lands
     pub model_catalog: Vec<FetchedModel>,
@@ -248,9 +245,6 @@ pub struct App {
     pub tier_picker_models: Vec<FetchedModel>,
     /// Filtered models based on search query
     pub tier_picker_filtered: Vec<usize>,
-    /// Whether the picker also lists models a newer generation of their
-    /// line replaced; `!` toggles it.
-    pub tier_picker_show_outdated: bool,
     /// Selected index in filtered list
     pub tier_picker_selected: usize,
     /// Search query in tier picker
@@ -887,7 +881,6 @@ impl App {
             model_select_list: Vec::new(),
             model_select_query: String::new(),
             model_select_purpose: ModelSelectPurpose::SessionModel,
-            model_select_show_outdated: false,
             model_catalog: Vec::new(),
             effort_ladder: Vec::new(),
             family_effort_rungs: std::collections::HashMap::new(),
@@ -909,7 +902,6 @@ impl App {
             tier_picker_tier: None,
             tier_picker_models: Vec::new(),
             tier_picker_filtered: Vec::new(),
-            tier_picker_show_outdated: false,
             tier_picker_selected: 0,
             tier_picker_query: String::new(),
             tier_picker_loading: false,
@@ -6334,7 +6326,17 @@ impl App {
                     .parse::<may_protocol::model_selector::ModelSelector>()
                     .map_or_else(
                         |_| model.clone(),
-                        |selector| may_providers::models::effort_family_base(selector.model_id()),
+                        |selector| {
+                            may_providers::models::model_display_name(selector.model_id())
+                                .map_or_else(
+                                    || {
+                                        may_providers::models::effort_family_base(
+                                            selector.model_id(),
+                                        )
+                                    },
+                                    str::to_string,
+                                )
+                        },
                     )
             },
         )

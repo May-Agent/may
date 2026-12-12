@@ -911,6 +911,8 @@ fn render_tier_model_picker(frame: &mut Frame, area: Rect, app: &App) {
             .map(|(display_idx, &model_idx)| {
                 let fetched = app.tier_picker_models.get(model_idx);
                 let model_id = fetched.map_or("", |m| m.id.as_str());
+                let provider_id = fetched.map_or("", |m| m.provider_id.as_str());
+                let label = may_providers::models::model_display_name(model_id).unwrap_or(model_id);
                 // Check if model matches tier (for visual indicator)
                 let info = aither_models::lookup(model_id);
                 let tier_match = app
@@ -929,25 +931,25 @@ fn render_tier_model_picker(frame: &mut Frame, area: Rect, app: &App) {
                 } else {
                     Style::default().fg(Color::DarkGray)
                 };
+                let provider_style = if display_idx == selected {
+                    Style::default().fg(Color::DarkGray).bg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
                 let prefix = if display_idx == selected { "> " } else { "  " };
-                ListItem::new(format!("{prefix}{model_id}")).style(style)
+                let mut spans = vec![
+                    Span::styled(prefix, style),
+                    Span::styled(label.to_string(), style),
+                ];
+                if !provider_id.is_empty() {
+                    spans.push(Span::styled(format!(" [{provider_id}]"), provider_style));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect();
 
-        let hidden = if app.tier_picker_show_outdated {
-            0
-        } else {
-            app.tier_picker_models
-                .iter()
-                .filter(|model| model.outdated)
-                .count()
-        };
         let title = if total > 0 {
-            if hidden > 0 {
-                format!(" {tier_name} ({total}, {hidden} outdated hidden, ! shows all) ")
-            } else {
-                format!(" {tier_name} ({total}) ")
-            }
+            format!(" {tier_name} ({total}) ")
         } else {
             format!(" {tier_name} (no models) ")
         };
@@ -981,6 +983,24 @@ pub(super) fn render_search_line(frame: &mut Frame, area: Rect, query: &str) {
     };
     let caret_x = area.x + u16::try_from(caret_col).unwrap_or(u16::MAX);
     frame.set_cursor_position((caret_x.min(area.right().saturating_sub(1)), area.y));
+}
+
+/// Render a `provider::model` selector as `<display_name_or_id> [provider]`
+/// with `[provider]` in `provider_style`.
+pub(super) fn model_selector_spans(
+    raw: &str,
+    primary_style: Style,
+    provider_style: Style,
+) -> Vec<Span<'static>> {
+    let Ok(selector) = raw.parse::<may_protocol::model_selector::ModelSelector>() else {
+        return vec![Span::styled(raw.to_string(), primary_style)];
+    };
+    let label = may_providers::models::model_display_name(selector.model_id())
+        .unwrap_or_else(|| selector.model_id());
+    vec![
+        Span::styled(label.to_string(), primary_style),
+        Span::styled(format!(" [{}]", selector.provider_id()), provider_style),
+    ]
 }
 
 /// Render model select popup (anchored near input area): a search line, the
@@ -1033,6 +1053,7 @@ fn render_model_select_popup(frame: &mut Frame, area: Rect, app: &App) {
 
     let fallback_model = app.config.last_model.as_ref().map(ToString::to_string);
     let current_model = app.current_model.as_deref().or(fallback_model.as_deref());
+    let provider_style = Style::default().fg(Color::DarkGray);
     let mut items: Vec<ListItem> = filtered
         .iter()
         .enumerate()
@@ -1042,8 +1063,6 @@ fn render_model_select_popup(frame: &mut Frame, area: Rect, app: &App) {
             let prefix = if display_idx == selected { "> " } else { "  " };
             let current = current_model
                 .is_some_and(|m| may_providers::models::same_selectable_model(m, model));
-            let suffix = if current { " (current)" } else { "" };
-            let text = format!("{prefix}{model}{suffix}");
             let style = if display_idx == selected {
                 Style::default()
                     .fg(Color::Yellow)
@@ -1051,7 +1070,12 @@ fn render_model_select_popup(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 Style::default().fg(Color::White)
             };
-            ListItem::new(text).style(style)
+            let mut spans = vec![Span::styled(prefix, style)];
+            spans.extend(model_selector_spans(model, style, provider_style));
+            if current {
+                spans.push(Span::styled(" (current)", style));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
     if filtered_len == 0 {
@@ -4166,5 +4190,30 @@ mod tests {
             screen.contains("cat $D/in.txt"),
             "auxiliary reads alongside an edit must still display the raw script:\n{screen}"
         );
+    }
+
+    #[test]
+    fn model_selector_spans_render_display_name_and_gray_provider() {
+        use ratatui::style::{Color, Style};
+
+        let primary = Style::default().fg(Color::White);
+        let gray = Style::default().fg(Color::DarkGray);
+
+        let known = super::model_selector_spans("grok::grok-4.7", primary, gray);
+        assert_eq!(known.len(), 2);
+        assert_eq!(known[0].content.as_ref(), "Grok 4.7");
+        assert_eq!(known[0].style, primary);
+        assert_eq!(known[1].content.as_ref(), " [grok]");
+        assert_eq!(known[1].style, gray);
+
+        let hyphen = super::model_selector_spans("devin::grok-4-7", primary, gray);
+        assert_eq!(hyphen[0].content.as_ref(), "Grok 4.7");
+        assert_eq!(hyphen[1].content.as_ref(), " [devin]");
+        assert_eq!(hyphen[1].style, gray);
+
+        let unknown = super::model_selector_spans("devin::swe-2-1", primary, gray);
+        assert_eq!(unknown[0].content.as_ref(), "swe-2-1");
+        assert_eq!(unknown[1].content.as_ref(), " [devin]");
+        assert_eq!(unknown[1].style, gray);
     }
 }
