@@ -159,7 +159,7 @@ jobs:
           sudo bash -c 'for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; do
             mv "$dir" "/tmp/gc-$(basename "$dir")" 2>/dev/null || true
           done
-          rm -rf /tmp/gc-* &'
+          setsid -f rm -rf /tmp/gc-* </dev/null >/dev/null 2>&1'
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -454,7 +454,7 @@ jobs:
           sudo bash -c 'for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; do
             mv "$dir" "/tmp/gc-$(basename "$dir")" 2>/dev/null || true
           done
-          rm -rf /tmp/gc-* &'
+          setsid -f rm -rf /tmp/gc-* </dev/null >/dev/null 2>&1'
       - uses: actions/checkout@v4
       - id: downloads
         uses: ./.github/actions/restore-test-downloads
