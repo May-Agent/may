@@ -1156,7 +1156,7 @@ fn build_models_response(
                     || (selector.model_id().to_string(), None, Vec::new()),
                     |info| {
                         (
-                            info.id().to_string(),
+                            info.display_name().unwrap_or_else(|| info.id()).to_string(),
                             info.max_input_tokens(),
                             info.abilities()
                                 .iter()
@@ -1191,7 +1191,7 @@ fn build_models_response(
     if include_static_metadata {
         for item in model_map.values_mut() {
             if let Some(info) = lookup_model_info(&item.model_id) {
-                item.nickname = info.id().to_string();
+                item.nickname = info.display_name().unwrap_or_else(|| info.id()).to_string();
             }
         }
     }

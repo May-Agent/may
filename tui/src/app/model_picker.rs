@@ -44,12 +44,6 @@ impl App {
                         (self.tier_picker_selected + 1).min(self.tier_picker_filtered.len() - 1);
                 }
             }
-            KeyCode::Char('!') => {
-                // A model retired or superseded by a newer generation of its
-                // line stays pickable — the picker only hides it by default.
-                self.tier_picker_show_outdated = !self.tier_picker_show_outdated;
-                self.update_tier_picker_filter();
-            }
             KeyCode::Backspace => {
                 self.tier_picker_query.pop();
                 self.update_tier_picker_filter();
@@ -66,14 +60,23 @@ impl App {
     /// Update tier picker filtered list based on query.
     pub(super) fn update_tier_picker_filter(&mut self) {
         let query_lower = self.tier_picker_query.to_lowercase();
-        let show_outdated = self.tier_picker_show_outdated;
         self.tier_picker_filtered = self
             .tier_picker_models
             .iter()
             .enumerate()
             .filter(|(_, model)| {
-                (show_outdated || !model.outdated)
-                    && (query_lower.is_empty() || model.id.to_lowercase().contains(&query_lower))
+                if query_lower.is_empty() {
+                    return true;
+                }
+                let id_lower = model.id.to_lowercase();
+                let provider_lower = model.provider_id.to_lowercase();
+                let display_lower =
+                    may_providers::models::model_display_name(&model.id).map(str::to_lowercase);
+                id_lower.contains(&query_lower)
+                    || provider_lower.contains(&query_lower)
+                    || display_lower
+                        .as_deref()
+                        .is_some_and(|name| name.contains(&query_lower))
             })
             .map(|(i, _)| i)
             .collect();
@@ -163,19 +166,29 @@ impl App {
         let mut seen = std::collections::HashSet::new();
         self.model_select_list
             .retain(|entry| seen.insert(entry.clone()));
+        let registry = aither_models::ModelRegistry::bundled();
+        let outdated_index = may_providers::models::OutdatedIndex::of(registry);
+        let mut outdated_selectors = std::collections::HashSet::new();
         for model in &models {
-            if model.outdated && !self.model_select_show_outdated {
-                continue;
-            }
             let id =
                 family_base_of(&model.provider_id, &model.id).unwrap_or_else(|| model.id.clone());
             let selector =
                 may_protocol::model_selector::ModelSelector::new(&model.provider_id, &id)
                     .to_string();
+            if model.outdated {
+                outdated_selectors.insert(selector.clone());
+            }
             if !self.model_select_list.contains(&selector) {
                 self.model_select_list.push(selector);
             }
         }
+        // Keep current models ahead of outdated ones without hiding any.
+        self.model_select_list.sort_by_key(|entry| {
+            outdated_selectors.contains(entry)
+                || entry
+                    .parse::<may_protocol::model_selector::ModelSelector>()
+                    .is_ok_and(|sel| outdated_index.is_outdated_id(registry, sel.model_id()))
+        });
         // A failed fetch returns an empty list: keep the previous catalog
         // then, or the next open falls back to the configured-only seed.
         if !models.is_empty() {
@@ -203,39 +216,46 @@ impl App {
 
     /// Handle fetched models from async task.
     pub fn handle_fetched_models(&mut self, mut models: Vec<FetchedModel>) {
-        // Sort by tier relevance:
-        // 1. Models matching the current tier (from aither_models database)
-        // 2. Models in the database but not matching this tier
-        // 3. Unknown models (not in database)
+        // Sort by freshness and tier relevance:
+        // 1. Current models before outdated ones
+        // 2. Models matching the current tier (from aither_models database)
+        // 3. Models in the database but not matching this tier
+        // 4. Unknown models (not in database)
         let current_tier = self.tier_picker_tier;
 
         models.sort_by(|a, b| {
-            let a_info = aither_models::lookup(&a.id);
-            let b_info = aither_models::lookup(&b.id);
+            a.outdated.cmp(&b.outdated).then_with(|| {
+                let a_info = aither_models::lookup(&a.id);
+                let b_info = aither_models::lookup(&b.id);
 
-            // Check tier match
-            let a_tier_match = current_tier
-                .and_then(|tier| a_info.map(|info| get_model_tier(info.id()) == tier))
-                .unwrap_or(false);
-            let b_tier_match = current_tier
-                .and_then(|tier| b_info.map(|info| get_model_tier(info.id()) == tier))
-                .unwrap_or(false);
+                // Check tier match
+                let a_tier_match = current_tier
+                    .and_then(|tier| a_info.map(|info| get_model_tier(info.id()) == tier))
+                    .unwrap_or(false);
+                let b_tier_match = current_tier
+                    .and_then(|tier| b_info.map(|info| get_model_tier(info.id()) == tier))
+                    .unwrap_or(false);
 
-            // Priority: tier match > in database > unknown
-            match (a_tier_match, b_tier_match) {
-                (true, false) => std::cmp::Ordering::Less,
-                (false, true) => std::cmp::Ordering::Greater,
-                _ => match (a_info.is_some(), b_info.is_some()) {
+                // Priority: tier match > in database > unknown
+                match (a_tier_match, b_tier_match) {
                     (true, false) => std::cmp::Ordering::Less,
                     (false, true) => std::cmp::Ordering::Greater,
-                    _ => a.id.cmp(&b.id),
-                },
-            }
+                    _ => match (a_info.is_some(), b_info.is_some()) {
+                        (true, false) => std::cmp::Ordering::Less,
+                        (false, true) => std::cmp::Ordering::Greater,
+                        _ => {
+                            a.id.cmp(&b.id)
+                                .then_with(|| a.provider_id.cmp(&b.provider_id))
+                        }
+                    },
+                }
+            })
         });
 
-        // Dedupe by model ID (keep first occurrence which has correct provider)
+        // Dedupe by (provider, model ID) so models offered by multiple
+        // providers remain selectable under each provider.
         let mut seen = std::collections::HashSet::new();
-        models.retain(|m| seen.insert(m.id.clone()));
+        models.retain(|m| seen.insert((m.provider_id.clone(), m.id.clone())));
 
         self.tier_picker_models = models;
         self.update_tier_picker_filter();
@@ -364,14 +384,6 @@ impl App {
                             }
                             return None;
                         }
-                        '!' => {
-                            // Retired or superseded models stay selectable —
-                            // the picker only hides them by default.
-                            self.model_select_show_outdated = !self.model_select_show_outdated;
-                            let catalog = self.model_catalog.clone();
-                            self.merge_model_select_models(catalog);
-                            return None;
-                        }
                         _ => {}
                     }
                 }
@@ -458,14 +470,17 @@ enum ModelSearchRank {
 struct ModelSearchMatch<'a> {
     index: usize,
     selector: &'a String,
+    exact: bool,
+    outdated: bool,
     rank: ModelSearchRank,
     score: u32,
 }
 
 /// `list` narrowed by `query` — a case-insensitive substring on the
-/// `provider::model` selector, so a query can hit either side — returned as
-/// `(list_index, selector)` pairs ordered by relevance. An empty query keeps
-/// every entry in its original order.
+/// `provider::model` selector, its official display name, or the rendered
+/// `<name> [provider]` form — returned as `(list_index, selector)` pairs
+/// ordered by relevance with current models ahead of outdated ones. An empty
+/// query keeps every entry in its original order.
 fn filter_model_list<'a>(list: &'a [String], query: &str) -> Vec<(usize, &'a String)> {
     if query.is_empty() {
         return list.iter().enumerate().collect();
@@ -482,51 +497,79 @@ fn filter_model_list<'a>(list: &'a [String], query: &str) -> Vec<(usize, &'a Str
     config.prefer_prefix = true;
     let mut matcher = Matcher::new(config);
     let mut chars = Vec::new();
+    let registry = aither_models::ModelRegistry::bundled();
+    let outdated_index = may_providers::models::OutdatedIndex::of(registry);
 
     let mut ranked: Vec<ModelSearchMatch<'a>> = list
         .iter()
         .enumerate()
         .filter_map(|(index, selector)| {
             let selector_lower = selector.to_lowercase();
-            if !selector_lower.contains(&query) {
-                return None;
-            }
             let (provider, model_id) = selector_lower
                 .split_once("::")
                 .map_or(("", selector_lower.as_str()), |(provider, model_id)| {
                     (provider, model_id)
                 });
-            let rank = if selector_lower == query {
+            let display_lower =
+                may_providers::models::model_display_name(model_id).map(str::to_lowercase);
+            let label_lower = display_lower.as_deref().unwrap_or(model_id);
+            let rendered_lower = if provider.is_empty() {
+                label_lower.to_string()
+            } else {
+                format!("{label_lower} [{provider}]")
+            };
+            if !selector_lower.contains(&query)
+                && !rendered_lower.contains(&query)
+                && !label_lower.contains(&query)
+            {
+                return None;
+            }
+            let rank = if selector_lower == query || rendered_lower == query {
                 ModelSearchRank::ExactSelector
-            } else if model_id == query {
+            } else if model_id == query || label_lower == query {
                 ModelSearchRank::ExactModel
             } else if !provider.is_empty() && provider == query {
                 ModelSearchRank::ExactProvider
-            } else if model_id.contains(&query) {
+            } else if model_id.contains(&query) || label_lower.contains(&query) {
                 ModelSearchRank::ModelSubstring
             } else {
                 ModelSearchRank::SelectorSubstring
             };
             let haystack = if rank == ModelSearchRank::ModelSubstring {
-                model_id
-            } else {
+                if model_id.contains(&query) {
+                    model_id
+                } else {
+                    label_lower
+                }
+            } else if selector_lower.contains(&query) {
                 &selector_lower
+            } else {
+                &rendered_lower
             };
             let score = {
                 let haystack = Utf32Str::new(haystack, &mut chars);
                 u32::from(atom.score(haystack, &mut matcher).unwrap_or(0))
             };
+            let exact = matches!(
+                rank,
+                ModelSearchRank::ExactSelector | ModelSearchRank::ExactModel
+            );
+            let outdated = outdated_index.is_outdated_id(registry, model_id);
             Some(ModelSearchMatch {
                 index,
                 selector,
+                exact,
+                outdated,
                 rank,
                 score,
             })
         })
         .collect();
     ranked.sort_by(|a, b| {
-        a.rank
-            .cmp(&b.rank)
+        b.exact
+            .cmp(&a.exact)
+            .then_with(|| a.outdated.cmp(&b.outdated))
+            .then_with(|| a.rank.cmp(&b.rank))
             .then_with(|| b.score.cmp(&a.score))
             .then_with(|| a.index.cmp(&b.index))
     });
@@ -649,5 +692,29 @@ mod tests {
         assert_eq!(resolve_model_query(&list, "a"), None);
         assert_eq!(resolve_model_query(&list, "gpt-5"), None);
         assert_eq!(resolve_model_query(&list, ""), None);
+    }
+
+    #[test]
+    fn filter_matches_display_names_and_demotes_outdated_models() {
+        let registry = aither_models::ModelRegistry::bundled();
+        let outdated = may_providers::models::OutdatedIndex::of(registry);
+        assert!(outdated.is_outdated_id(registry, "gpt-4o"));
+        assert!(!outdated.is_outdated_id(registry, "gpt-future-test"));
+
+        let list = vec![
+            "openai::gpt-4o".to_string(),
+            "openai::gpt-future-test".to_string(),
+            "grok::grok-4.7".to_string(),
+            "devin::grok-4-7".to_string(),
+        ];
+        let by_family = filter_model_list(&list, "gpt");
+        assert_eq!(by_family.len(), 2, "outdated models stay visible");
+        assert_eq!(by_family[0].1, "openai::gpt-future-test");
+        assert_eq!(by_family[1].1, "openai::gpt-4o");
+
+        let by_display = filter_model_list(&list, "Grok 4.7");
+        assert_eq!(by_display.len(), 2);
+        assert_eq!(by_display[0].1, "grok::grok-4.7");
+        assert_eq!(by_display[1].1, "devin::grok-4-7");
     }
 }

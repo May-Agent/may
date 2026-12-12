@@ -17,7 +17,6 @@ interface ModelPickerProps {
 export function ModelPicker({ sessionId, currentModel, disabled }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
-  const [showOutdated, setShowOutdated] = useState(false);
   const setModel = useSessionsStore((s) => s.setModel);
   const groups = useModelsStore((s) => s.groups);
   const refresh = useModelsStore((s) => s.refresh);
@@ -28,18 +27,10 @@ export function ModelPicker({ sessionId, currentModel, disabled }: ModelPickerPr
     return groups
       .map((group) => ({
         ...group,
-        details: group.details.filter((d) => showOutdated || !d.outdated),
+        details: [...group.details].sort((a, b) => Number(Boolean(a.outdated)) - Number(Boolean(b.outdated))),
       }))
       .filter((group) => group.details.length > 0);
-  }, [groups, showOutdated]);
-
-  const hiddenOutdated = useMemo(() => {
-    if (!groups || showOutdated) return 0;
-    return groups.reduce(
-      (count, group) => count + group.details.filter((d) => d.outdated).length,
-      0,
-    );
-  }, [groups, showOutdated]);
+  }, [groups]);
 
   useEffect(() => {
     if (open) void refresh();
@@ -134,19 +125,6 @@ export function ModelPicker({ sessionId, currentModel, disabled }: ModelPickerPr
               </Command.Group>
             ))}
           </Command.List>
-          {(hiddenOutdated > 0 || showOutdated) && (
-            <div className="border-t border-border px-2 py-1">
-              <button
-                type="button"
-                onClick={() => setShowOutdated((v) => !v)}
-                className="w-full rounded-md px-1 py-1 text-left text-[11px] text-muted-foreground hover:bg-accent"
-              >
-                {showOutdated
-                  ? t('composer.modelPicker.hideOutdated')
-                  : t('composer.modelPicker.showOutdated', { count: hiddenOutdated })}
-              </button>
-            </div>
-          )}
         </Command>
       </PopoverContent>
     </Popover>

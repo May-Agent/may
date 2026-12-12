@@ -29,12 +29,7 @@ pub struct ModelListing {
 
 /// List the models a `subagent` call may name and what each tier resolves to.
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ModelsArgs {
-    /// Also list the models a newer generation of their line replaced,
-    /// hidden by default; `--model` keeps accepting them either way.
-    #[serde(default)]
-    pub full: bool,
-}
+pub struct ModelsArgs {}
 
 /// The `models` command.
 #[derive(Debug)]
@@ -82,10 +77,8 @@ struct ModelLine {
 struct ModelsText {
     /// The three tier rows.
     tiers: Vec<TierRow>,
-    /// The in-play selectors this call shows.
+    /// The in-play selectors this call shows, current models before outdated.
     lines: Vec<ModelLine>,
-    /// In-play selectors hidden as outdated; 0 under `--full`.
-    hidden: usize,
 }
 
 #[allow(clippy::unused_async_trait_impl, reason = "the trait method is async")]
@@ -100,17 +93,13 @@ impl Tool for ModelsTool {
 
     async fn call(
         &self,
-        args: Self::Arguments,
+        _args: Self::Arguments,
         _cx: aither_core::llm::ToolContext,
     ) -> Result<Self::Res, Self::Error> {
         let registry = aither_models::ModelRegistry::bundled();
         let index = crate::models::OutdatedIndex::of(registry);
         let outdated =
             |selector: &crate::ModelSelector| index.is_outdated_id(registry, selector.model_id());
-        // What a tier resolves to is shown either way — hiding it would
-        // misreport what runs; other outdated selectors are hidden unless
-        // `--full` asks for everything.
-        let mut resolved = HashSet::from([self.listing.session.to_string()]);
         let mut tiers = Vec::new();
         for (tier, entries) in &self.listing.tiers {
             let (model, effort, session) = entries.first().map_or_else(
@@ -126,7 +115,6 @@ impl Tool for ModelsTool {
                     )
                 },
             );
-            resolved.insert(model.to_string());
             tiers.push(TierRow {
                 label: tier.label(),
                 resolved: model.to_string(),
@@ -137,7 +125,6 @@ impl Tool for ModelsTool {
         }
         let mut lines = Vec::new();
         let mut seen = HashSet::new();
-        let mut hidden = 0;
         let provider_types = &self.listing.provider_types;
         let mut push = |selector: &crate::ModelSelector, note: String| {
             let name = selector.to_string();
@@ -145,10 +132,6 @@ impl Tool for ModelsTool {
                 return;
             }
             let is_outdated = outdated(selector);
-            if is_outdated && !resolved.contains(&name) && !args.full {
-                hidden += 1;
-                return;
-            }
             let ptype = provider_types
                 .get(selector.provider_id())
                 .copied()
@@ -168,13 +151,11 @@ impl Tool for ModelsTool {
                 push(entry.selector(), tier.label().to_string());
             }
         }
-        let text = ModelsText {
-            tiers,
-            lines,
-            hidden,
-        }
-        .render()
-        .expect("the models template renders");
+        // Keep current models ahead of outdated ones without hiding any.
+        lines.sort_by_key(|line| line.outdated);
+        let text = ModelsText { tiers, lines }
+            .render()
+            .expect("the models template renders");
         Ok(ToolResult::text(text))
     }
 }
@@ -220,7 +201,7 @@ mod tests {
         };
         let tool = ModelsTool::new(listing);
         let result = tool
-            .call(ModelsArgs { full: true }, ToolContext::default())
+            .call(ModelsArgs {}, ToolContext::default())
             .await
             .expect("models call");
         let text = result.as_text().expect("text output");
