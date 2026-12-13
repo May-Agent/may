@@ -37,8 +37,9 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-    # mv returns at once and the delete runs in the background while the
-    # toolchain installs; rm -rf used to block checkout for up to two minutes.
+    # mv returns at once and setsid -f detaches rm -rf from sudo's PTY
+    # (Ubuntu's Defaults use_pty) and the step's stdio pipes so deletion runs
+    # to completion in the background without stalling for 5s or getting SIGHUP.
     - name: Free runner disk
       if: runner.os == 'Linux'
       shell: bash
@@ -46,7 +47,7 @@ runs:
         sudo bash -c 'for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; do
           mv "$dir" "/tmp/gc-$(basename "$dir")" 2>/dev/null || true
         done
-        rm -rf /tmp/gc-* &'
+        setsid -f rm -rf /tmp/gc-* </dev/null >/dev/null 2>&1'
     # macOS GitHub runners ship a 256 soft RLIMIT_NOFILE, which exhausts file
     # descriptors (`os error 24`) when materializing large dependency closures.
     - name: Raise macOS open-file limits

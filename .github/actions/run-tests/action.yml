@@ -34,7 +34,7 @@ runs:
         sudo bash -c 'for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; do
           mv "$dir" "/tmp/gc-$(basename "$dir")" 2>/dev/null || true
         done
-        rm -rf /tmp/gc-* &'
+        setsid -f rm -rf /tmp/gc-* </dev/null >/dev/null 2>&1'
     - name: Raise macOS open-file limits
       if: runner.os == 'macOS'
       shell: bash
