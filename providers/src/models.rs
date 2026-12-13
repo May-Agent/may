@@ -440,52 +440,92 @@ pub fn record_family_effort_rungs(rungs: &mut FamilyEffortRungs, models: &[Fetch
     }
 }
 
+/// Parsed generation version of a model id within its product line.
+///
+/// `major` compares numerically (`4 < 5`), while `minor` components compare
+/// lexicographically as decimal fractions with trailing zeros trimmed
+/// (`4.20` → `"2"` < `4.3` → `"3"` < `4.7` → `"7"`, and `4.0` == `4`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LineVersion {
+    major: u32,
+    minor: Vec<String>,
+}
+
+/// Whether the suffix immediately following leading digits in a numeric token
+/// denotes a parameter or context size (`20b`, `8x7b`, `86m`, `32k`,
+/// `20b:batch`) rather than a version tag (`4o`).
+fn is_param_size_suffix(rest: &str) -> bool {
+    let base = rest.split_once(':').map_or(rest, |(head, _)| head);
+    if matches!(base, "b" | "B" | "m" | "M" | "k" | "K") {
+        return true;
+    }
+    let Some(after_x) = base.strip_prefix(['x', 'X']) else {
+        return false;
+    };
+    let Some(unit) = after_x.strip_suffix(['b', 'B', 'm', 'M', 'k', 'K']) else {
+        return false;
+    };
+    !unit.is_empty() && unit.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Grouping key and version of a model id within its product line.
 ///
-/// The key is the alpha tokens up to the first token carrying a digit
-/// (`claude-sonnet-5-5` → `claude-sonnet`); the version is that token's
-/// leading digits plus every following pure-digit token of at most two
-/// digits (`5-5` → `[5, 5]`). Everything after the version run is a variant
-/// tag, not part of the key (`gpt-4o-mini` shares `gpt-4o`'s `gpt`; `o4-mini`
-/// and `o5` share `o`). Dated or numeric run-ons end the run
-/// (`gpt-4o-2024-08-06` still parses as `gpt` `[4]`), and ids with no
-/// version or no key — `whisper`, `codex-mini-latest` — return `None`:
-/// without a version there is nothing to compare.
-fn line_version(id: &str) -> Option<(String, Vec<u32>)> {
+/// The key is the alpha tokens up to the first token carrying a generation
+/// digit (`claude-sonnet-5-5` → `claude-sonnet`); the version is that token's
+/// leading one- or two-digit major generation plus every following pure-digit
+/// token of at most two digits, normalized as decimal fractions
+/// (`4.20` → `4` `["2"]` < `4.7` → `4` `["7"]`, `4.0` → `4` `[]`).
+/// Everything after the version run is a variant tag, not part of the key
+/// (`gpt-4o-mini` shares `gpt-4o`'s `gpt`; `o4-mini` and `o5` share `o`).
+/// Dated or numeric run-ons (`2026-03-02`, `2512`), parameter sizes (`20b`,
+/// `120b`, `8x7b`), and ids with no version or no key — `whisper`,
+/// `codex-mini-latest` — return `None`: without a version there is nothing to
+/// compare.
+fn line_version(id: &str) -> Option<(String, LineVersion)> {
     let mut key = String::new();
-    let mut version: Vec<u32> = Vec::new();
+    let mut major: Option<u32> = None;
+    let mut minor: Vec<String> = Vec::new();
     for token in id.split(['-', '.']) {
-        match token.bytes().position(|byte| byte.is_ascii_digit()) {
-            _ if !version.is_empty() => {
-                if token.bytes().all(|byte| byte.is_ascii_digit()) && token.len() <= 2 {
-                    version.push(token.parse().ok()?);
-                } else {
-                    break;
-                }
+        if major.is_some() {
+            if !token.is_empty()
+                && token.len() <= 2
+                && token.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                minor.push(token.trim_end_matches('0').to_string());
+            } else {
+                break;
             }
-            None => {
-                if !key.is_empty() {
-                    key.push('-');
-                }
-                key.push_str(token);
-            }
-            Some(at) => {
-                if at > 0 {
-                    if !key.is_empty() {
-                        key.push('-');
-                    }
-                    key.push_str(&token[..at]);
-                }
-                let digits: String = token[at..]
-                    .bytes()
-                    .take_while(u8::is_ascii_digit)
-                    .map(char::from)
-                    .collect();
-                version.push(digits.parse().ok()?);
-            }
+            continue;
         }
+        let Some(at) = token.bytes().position(|byte| byte.is_ascii_digit()) else {
+            if !key.is_empty() {
+                key.push('-');
+            }
+            key.push_str(token);
+            continue;
+        };
+        let (prefix, from_digit) = token.split_at(at);
+        let digit_len = from_digit.bytes().take_while(u8::is_ascii_digit).count();
+        let (digits, rest) = from_digit.split_at(digit_len);
+        // Three or more digits (`2026`, `2512`, `120b`) and standalone size
+        // tokens (`20b`, `8x7b`) are dates or parameter counts, not
+        // generations.
+        if digits.len() > 2 || (at == 0 && is_param_size_suffix(rest)) {
+            break;
+        }
+        if !prefix.is_empty() {
+            if !key.is_empty() {
+                key.push('-');
+            }
+            key.push_str(prefix);
+        }
+        major = Some(digits.parse().ok()?);
     }
-    (!key.is_empty() && !version.is_empty()).then_some((key, version))
+    while minor.last().is_some_and(String::is_empty) {
+        minor.pop();
+    }
+    let major = major?;
+    (!key.is_empty()).then_some((key, LineVersion { major, minor }))
 }
 
 /// Latest generation per `(provider, mode, line)` of a model registry, for
@@ -497,14 +537,15 @@ fn line_version(id: &str) -> Option<(String, Vec<u32>)> {
 /// generation.
 #[derive(Debug)]
 pub struct OutdatedIndex {
-    latest: std::collections::HashMap<(Provider, ModelMode, String), Vec<u32>>,
+    latest: std::collections::HashMap<(Provider, ModelMode, String), LineVersion>,
 }
 
 impl OutdatedIndex {
     /// Indexes `registry`'s entries by product line.
     #[must_use]
     pub fn of(registry: &ModelRegistry) -> Self {
-        let mut latest: std::collections::HashMap<_, Vec<u32>> = std::collections::HashMap::new();
+        let mut latest: std::collections::HashMap<_, LineVersion> =
+            std::collections::HashMap::new();
         for entry in registry.all() {
             let Some((line, version)) = line_version(&effort_family_base(entry.id())) else {
                 continue;
@@ -647,7 +688,21 @@ mod tests {
                 "claude-sonnet-5-5": {"litellm_provider": "anthropic", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
                 "claude-opus-4-5": {"litellm_provider": "anthropic", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
                 "retired-model": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6, "deprecation_date": "2020-01-01"},
-                "unversioned": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}
+                "unversioned": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "xai/grok-4.20-0309-reasoning": {"litellm_provider": "xai", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "xai/grok-4.3": {"litellm_provider": "xai", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "xai/grok-4.7": {"litellm_provider": "xai", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "xai/grok-imagine-image-2.0": {"litellm_provider": "xai", "mode": "image_generation", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "xai/grok-imagine-image-2026-03-02": {"litellm_provider": "xai", "mode": "image_generation", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "gpt-realtime-2025-08-28": {"litellm_provider": "openai", "mode": "realtime", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "gpt-realtime-2": {"litellm_provider": "openai", "mode": "realtime", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "gpt-realtime-2.0": {"litellm_provider": "openai", "mode": "realtime", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "gpt-oss-20b": {"litellm_provider": "groq", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "gpt-oss-120b": {"litellm_provider": "groq", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "mistral-large-2512": {"litellm_provider": "mistral", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "mistral-large-3": {"litellm_provider": "mistral", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "ministral-8b-latest": {"litellm_provider": "mistral", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "ministral-3-14b-2512": {"litellm_provider": "mistral", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}
             }"#,
         )
     }
@@ -675,6 +730,39 @@ mod tests {
         assert!(
             !outdated("totally-unknown"),
             "unknown ids are never outdated"
+        );
+        assert!(
+            outdated("grok-4.20-0309-reasoning"),
+            "decimal 4.20 < 4.7, not 20 > 7"
+        );
+        assert!(outdated("grok-4.3"), "grok 4.3 < grok 4.7");
+        assert!(
+            !outdated("grok-4.7"),
+            "grok-4.7 is newer than grok-4.20 and must stay visible"
+        );
+        assert!(
+            !outdated("grok-imagine-image-2.0"),
+            "dated release 2026-03-02 must not outrank version 2.0"
+        );
+        assert!(
+            !outdated("gpt-realtime-2"),
+            "2 and 2.0 are the same version, and 2025-08-28 is a date"
+        );
+        assert!(
+            !outdated("gpt-realtime-2.0"),
+            "dated release 2025-08-28 must not outrank version 2.0"
+        );
+        assert!(
+            !outdated("gpt-oss-20b"),
+            "parameter size 120b must not outrank 20b"
+        );
+        assert!(
+            !outdated("mistral-large-3"),
+            "YYMM date 2512 must not outrank version 3"
+        );
+        assert!(
+            !outdated("ministral-3-14b-2512"),
+            "parameter size 8b must not outrank version 3"
         );
     }
 
