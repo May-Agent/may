@@ -54,7 +54,7 @@ pub struct FetchedModel {
     /// Provider ID that can serve this model.
     pub provider_id: String,
     /// Retired by its provider or superseded by a newer generation of its
-    /// line; listings hide it by default.
+    /// line; listings rank it below current models.
     pub outdated: bool,
 }
 
@@ -254,11 +254,16 @@ async fn fetch_models_for_provider(
         .map(|p| {
             let model_id = p.name;
             let provider_description = p.description.trim();
-            let nickname = if provider_description.is_empty() {
-                model_id.clone()
-            } else {
-                provider_description.to_string()
-            };
+            let nickname = model_display_name(&model_id).map_or_else(
+                || {
+                    if provider_description.is_empty() {
+                        model_id.clone()
+                    } else {
+                        provider_description.to_string()
+                    }
+                },
+                str::to_string,
+            );
 
             let mut abilities: Vec<String> = p
                 .abilities
@@ -323,10 +328,15 @@ async fn fetch_openai_compatible_models(
                     lookup_model_info(&model_id)
                         .and_then(aither_models::ModelEntry::max_input_tokens)
                 });
-            let nickname = model
-                .description
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| model_id.clone());
+            let nickname = model_display_name(&model_id).map_or_else(
+                || {
+                    model
+                        .description
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or_else(|| model_id.clone())
+                },
+                str::to_string,
+            );
 
             let abilities = aither_models::lookup(&model_id).map_or_default(|info| {
                 info.abilities()
@@ -371,6 +381,26 @@ pub use may_config::effort::{
     effort_uid_token, model_supports_reasoning_effort, provider_effort_ladder,
     validate_model_effort,
 };
+
+/// Official human-readable display name for `model_id` from `aither_models`.
+///
+/// Falls back to the effort-family base lookup so effort-suffixed variants
+/// resolve to their family's name (e.g. `"Grok 4.7"` for `"grok-4.7"` or
+/// `"grok-4-7"`). Returns `None` when the model is unknown or lacks an
+/// official display name.
+#[must_use]
+pub fn model_display_name(model_id: &str) -> Option<&'static str> {
+    if let Some(name) =
+        lookup_model_info(model_id).and_then(aither_models::ModelEntry::display_name)
+    {
+        return Some(name);
+    }
+    let family = effort_family_base(model_id);
+    if family != model_id {
+        return lookup_model_info(&family).and_then(aither_models::ModelEntry::display_name);
+    }
+    None
+}
 
 /// The context window of `model_id` on `provider_id`: what the provider
 /// reports in its model list, else the `aither_models` table (also looked up

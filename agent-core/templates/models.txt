@@ -6,6 +6,3 @@ The models in play, named as `provider::model` for `subagent --model` (with `--e
 {% for line in lines %}
   {{ line.selector }}{% if !line.note.is_empty() %} — {{ line.note }}{% endif %}{% if !line.efforts.is_empty() %} [efforts: {{ line.efforts }}]{% endif %}{% if line.outdated %} (outdated){% endif %}
 {% endfor %}
-{% if hidden > 0 %}
-{{ hidden }} outdated model{% if hidden > 1 %}s{% endif %} hidden — `models --full` lists {% if hidden > 1 %}them{% else %}it{% endif %}.
-{% endif %}

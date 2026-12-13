@@ -29,20 +29,23 @@ export function ExecutionModeToggle({ sessionId, executionMode }: ExecutionModeT
   }, [modelGroups, refreshModels]);
 
   const availableModels = useMemo(() => {
-    const ids: string[] = [];
+    const current: string[] = [];
+    const outdated: string[] = [];
     for (const group of modelGroups ?? []) {
       for (const item of group.details) {
-        if (!item.outdated) {
-          ids.push(item.id);
+        if (item.outdated) {
+          outdated.push(item.id);
+        } else {
+          current.push(item.id);
         }
       }
       if (group.details.length === 0) {
         for (const model of group.models) {
-          ids.push(`${group.providerId}::${model}`);
+          current.push(`${group.providerId}::${model}`);
         }
       }
     }
-    return ids;
+    return [...current, ...outdated];
   }, [modelGroups]);
 
   const currentSidekick = executionMode.mode === 'fusion' ? executionMode.sidekickModel : '';

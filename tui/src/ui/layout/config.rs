@@ -345,6 +345,65 @@ pub(super) fn render_providers_section(frame: &mut Frame, area: Rect, app: &App)
     frame.render_widget(list, area);
 }
 
+/// Format a `ModelSelector` list as styled spans: `<name> [provider]` with
+/// `[provider]` in `DarkGray`.
+fn selector_list_spans(
+    entries: &[may_protocol::model_selector::ModelSelector],
+    primary_style: Style,
+    provider_style: Style,
+) -> Vec<Span<'static>> {
+    if entries.is_empty() {
+        return vec![Span::styled("(not set)", primary_style)];
+    }
+    let mut spans = Vec::new();
+    for (i, selector) in entries.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(", ", primary_style));
+        }
+        spans.extend(super::model_selector_spans(
+            &selector.to_string(),
+            primary_style,
+            provider_style,
+        ));
+    }
+    spans
+}
+
+/// Format a `TierModel` list as styled spans: `<name> [provider]` (with
+/// optional `#effort` and `[provider]` in `DarkGray`).
+fn tier_model_spans(
+    entries: &[may_protocol::model_selector::TierModel],
+    primary_style: Style,
+    provider_style: Style,
+) -> Vec<Span<'static>> {
+    if entries.is_empty() {
+        return vec![Span::styled("(not set)", primary_style)];
+    }
+    let mut spans = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(", ", primary_style));
+        }
+        let label = may_providers::models::model_display_name(entry.model.model_id())
+            .unwrap_or_else(|| entry.model.model_id());
+        let name = entry.effort.map_or_else(
+            || label.to_string(),
+            |effort| {
+                format!(
+                    "{label}#{}",
+                    may_protocol::model_selector::reasoning_effort_label(effort)
+                )
+            },
+        );
+        spans.push(Span::styled(name, primary_style));
+        spans.push(Span::styled(
+            format!(" [{}]", entry.model.provider_id()),
+            provider_style,
+        ));
+    }
+    spans
+}
+
 /// Render models section content.
 pub(super) fn render_models_section(frame: &mut Frame, area: Rect, app: &App) {
     let state = &app.config_state;
@@ -357,50 +416,13 @@ pub(super) fn render_models_section(frame: &mut Frame, area: Rect, app: &App) {
         "Image Generation",
         "Compaction",
     ];
-    let tier_values: Vec<String> = vec![
-        config
-            .models
-            .advanced
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", "),
-        config
-            .models
-            .balanced
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", "),
-        config
-            .models
-            .fast
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", "),
-        config
-            .models
-            .image_generation
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", "),
-        config
-            .models
-            .compaction_model
-            .as_ref()
-            .map_or_default(ToString::to_string),
-    ];
+    let provider_style = Style::default().fg(Color::DarkGray);
 
     let mut items: Vec<ListItem> = tier_names
         .iter()
-        .zip(tier_values.iter())
         .enumerate()
-        .map(|(idx, (name, value))| {
+        .map(|(idx, name)| {
             let prefix = if idx == state.selected { "> " } else { "  " };
-            let display_value = if value.is_empty() { "(not set)" } else { value };
-            let text = format!("{prefix}{name:<20} {display_value}");
             let style = if idx == state.selected {
                 Style::default()
                     .fg(Color::Yellow)
@@ -408,7 +430,34 @@ pub(super) fn render_models_section(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 Style::default().fg(Color::White)
             };
-            ListItem::new(text).style(style)
+            let mut spans = vec![Span::styled(format!("{prefix}{name:<20} "), style)];
+            match idx {
+                0 => spans.extend(tier_model_spans(
+                    &config.models.advanced,
+                    style,
+                    provider_style,
+                )),
+                1 => spans.extend(tier_model_spans(
+                    &config.models.balanced,
+                    style,
+                    provider_style,
+                )),
+                2 => spans.extend(tier_model_spans(&config.models.fast, style, provider_style)),
+                3 => spans.extend(selector_list_spans(
+                    &config.models.image_generation,
+                    style,
+                    provider_style,
+                )),
+                _ => match &config.models.compaction_model {
+                    Some(selector) => spans.extend(super::model_selector_spans(
+                        &selector.to_string(),
+                        style,
+                        provider_style,
+                    )),
+                    None => spans.push(Span::styled("(not set)", style)),
+                },
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
