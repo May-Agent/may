@@ -2748,4 +2748,43 @@ mod tests {
         drop(db);
         ChatDb::open(&path).await.expect("migration is idempotent");
     }
+
+    #[tokio::test]
+    async fn active_truman_rows_backfill_memory_off() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("history.db");
+        let raw = ChatDb::connect(&path).await.expect("raw db");
+        query!(
+            raw,
+            "CREATE TABLE session_truman (session_id TEXT PRIMARY KEY, prompt TEXT NOT NULL, model TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        .execute()
+        .await
+        .expect("legacy table");
+        query!(
+            raw,
+            "INSERT INTO session_truman (session_id, prompt, model, updated_at) VALUES ('legacy', 'A simulated world', 'openai::gpt-5', '2026-01-01T00:00:00Z')"
+        )
+        .execute()
+        .await
+        .expect("legacy row");
+        drop(raw);
+
+        let db = ChatDb::open(&path).await.expect("db");
+        assert!(db.session_memory_off("legacy").await.expect("memory off"));
+        assert!(
+            !db.session_memory_off("ordinary")
+                .await
+                .expect("ordinary memory")
+        );
+
+        drop(db);
+        let reopened = ChatDb::open(&path).await.expect("migration is idempotent");
+        assert!(
+            reopened
+                .session_memory_off("legacy")
+                .await
+                .expect("memory off after reopen")
+        );
+    }
 }

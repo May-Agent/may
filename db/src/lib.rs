@@ -163,6 +163,7 @@ impl ChatDb {
     async fn apply_schema(db: &SkyDb) -> Result<(), ChatDbError> {
         Self::initialize_schema(db).await?;
         Self::migrate_session_truman_effort(db).await?;
+        Self::backfill_truman_memory_off(db).await?;
         Self::migrate_session_runtimes_pid(db).await?;
         Self::migrate_session_pending_permissions_description(db).await?;
         Self::migrate_session_repo_clones(db).await?;
@@ -170,6 +171,16 @@ impl ChatDb {
         Self::ensure_session_context_snapshot_table(db).await?;
         Self::ensure_search_outbox(db).await?;
         Self::ensure_session_interval_triggers(db).await
+    }
+
+    async fn backfill_truman_memory_off(db: &SkyDb) -> Result<(), ChatDbError> {
+        query!(
+            db,
+            "INSERT INTO session_memory (session_id, disabled, updated_at) SELECT session_id, 1, updated_at FROM session_truman WHERE true ON CONFLICT DO NOTHING"
+        )
+        .execute()
+        .await?;
+        Ok(())
     }
 
     async fn migrate_session_truman_effort(db: &SkyDb) -> Result<(), ChatDbError> {
