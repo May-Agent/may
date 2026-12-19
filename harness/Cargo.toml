@@ -22,12 +22,12 @@ may-protocol = { path = "../protocol" }
 may-config = { path = "../config" }
 # The tasks.md parser `tasks_md` and `task_rows` build on.
 may-tasks = { path = "../tasks" }
-aither-agent = { version = "0.31.0", default-features = false }
-aither-codex = { version = "0.31.0", default-features = false }
-aither-copilot = { version = "0.31.0", default-features = false }
-aither-core = { version = "0.31.0", default-features = false, features = ["std", "derive", "serde"] }
-aither-mcp = { version = "0.31.0", default-features = false, features = ["client", "http"] }
-aither-sandbox = { version = "0.31.0", default-features = false }
+aither-agent = { version = "0.32.0", default-features = false }
+aither-codex = { version = "0.32.0", default-features = false }
+aither-copilot = { version = "0.32.0", default-features = false }
+aither-core = { version = "0.32.0", default-features = false, features = ["std", "derive", "serde"] }
+aither-mcp = { version = "0.32.0", default-features = false, features = ["client", "http"] }
+aither-sandbox = { version = "0.32.0", default-features = false }
 aho-corasick = { version = "1.1.5", default-features = false, features = ["std", "perf-literal"] }
 anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
 arc-swap = { version = "1", default-features = false, features = ["weak"] }
@@ -83,7 +83,7 @@ may-protocol = { path = "../protocol", features = ["testing"] }
 # `SecretStore::in_memory` and the other test fixtures.
 may-config = { path = "../config", features = ["test-fixtures"] }
 # The test budgets and wording the payload tests build output stores with.
-aither-sandbox = { version = "0.31.0", default-features = false, features = ["test-util"] }
+aither-sandbox = { version = "0.32.0", default-features = false, features = ["test-util"] }
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [lints]

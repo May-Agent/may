@@ -29,9 +29,9 @@ may-repo-search = { path = "../repo-search" }
 may-tasks = { path = "../tasks" }
 # The apply_patch parser the command reading mirrors.
 may-patch = { path = "../patch" }
-aither-agent = { version = "0.31.0", default-features = false, features = ["serde"] }
-aither-core = { version = "0.31.0", default-features = false, features = ["std", "derive", "serde"] }
-aither-sandbox = { version = "0.31.0", default-features = false, features = ["code-folding", "connectivity", "jobserver"] }
+aither-agent = { version = "0.32.0", default-features = false, features = ["serde"] }
+aither-core = { version = "0.32.0", default-features = false, features = ["std", "derive", "serde"] }
+aither-sandbox = { version = "0.32.0", default-features = false, features = ["code-folding", "connectivity", "jobserver"] }
 anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
 askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
 async-channel = { version = "2", default-features = false, features = ["std"] }

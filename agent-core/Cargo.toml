@@ -47,22 +47,22 @@ may-harness = { path = "../harness" }
 # The content-addressed container image references.
 may-container-image = { path = "../container-image" }
 # Aither framework
-aither-core = { version = "0.31.0", default-features = false, features = ["std", "derive", "serde"] }
-aither-agent = { version = "0.31.0", default-features = false, features = ["mcp", "webfetch", "skills", "connectivity", "serde"] }
-aither-connectivity = { version = "0.31.0", default-features = false }
-aither-sandbox = { version = "0.31.0", default-features = false, features = ["code-folding", "connectivity", "jobserver"] }
-aither-cloud = { version = "0.31.0", default-features = false }
-aither-skills = { version = "0.31.0", default-features = false }
-aither-codex = { version = "0.31.0", default-features = false }
-aither-models = { version = "0.31.0", default-features = false }
-aither-browser = { version = "0.31.0", default-features = false }
-aither-dap = { version = "0.31.0", default-features = false }
-aither-acp = { version = "0.31.0", default-features = false }
+aither-core = { version = "0.32.0", default-features = false, features = ["std", "derive", "serde"] }
+aither-agent = { version = "0.32.0", default-features = false, features = ["mcp", "webfetch", "skills", "connectivity", "serde"] }
+aither-connectivity = { version = "0.32.0", default-features = false }
+aither-sandbox = { version = "0.32.0", default-features = false, features = ["code-folding", "connectivity", "jobserver"] }
+aither-cloud = { version = "0.32.0", default-features = false }
+aither-skills = { version = "0.32.0", default-features = false }
+aither-codex = { version = "0.32.0", default-features = false }
+aither-models = { version = "0.32.0", default-features = false }
+aither-browser = { version = "0.32.0", default-features = false }
+aither-dap = { version = "0.32.0", default-features = false }
+aither-acp = { version = "0.32.0", default-features = false }
 # The sandbox ACP agents and their terminal commands run in; the version
 # aither-sandbox builds its own sandboxes with.
 heel = { version = "0.10.9", default-features = false }
 # ACP agents as subagents (`/connect`); its CLI and second SQLite stay off.
-acpsub = { git = "https://github.com/lexoliu/acpsub", branch = "dev", default-features = false }
+acpsub = { version = "0.3.1", default-features = false }
 # Container runtime (Docker/OrbStack/Podman)
 bollard = { version = "0.21", default-features = false, features = ["http", "pipe"] }
 futures = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
@@ -160,7 +160,7 @@ may-config = { path = "../config", features = ["test-fixtures"] }
 may-media = { path = "../media", features = ["testing"] }
 # The `tasks.md` fixtures the session and issue tests build.
 may-harness = { path = "../harness", features = ["testing"] }
-aither-sandbox = { version = "0.31.0", default-features = false, features = ["test-util"] }
+aither-sandbox = { version = "0.32.0", default-features = false, features = ["test-util"] }
 async-net = { version = "2", default-features = false }
 tokio-test = { version = "0.4", default-features = false }
 

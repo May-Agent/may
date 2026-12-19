@@ -27,17 +27,17 @@ may-config = { path = "../config" }
 # The media layer: the virtual desktop and on-device OCR.
 may-media = { path = "../media" }
 # Aither framework
-aither-core = { version = "0.31.0", default-features = false, features = ["std", "derive", "serde"] }
-aither-agent = { version = "0.31.0", default-features = false, features = ["serde"] }
-aither-connectivity = { version = "0.31.0", default-features = false }
-aither-sandbox = { version = "0.31.0", default-features = false, features = ["code-folding", "connectivity", "jobserver"] }
-aither-models = { version = "0.31.0", default-features = false }
-aither-mcp = { version = "0.31.0", default-features = false, features = ["client", "http"] }
-aither-copilot = { version = "0.31.0", default-features = false }
-aither-codex = { version = "0.31.0", default-features = false }
+aither-core = { version = "0.32.0", default-features = false, features = ["std", "derive", "serde"] }
+aither-agent = { version = "0.32.0", default-features = false, features = ["serde"] }
+aither-connectivity = { version = "0.32.0", default-features = false }
+aither-sandbox = { version = "0.32.0", default-features = false, features = ["code-folding", "connectivity", "jobserver"] }
+aither-models = { version = "0.32.0", default-features = false }
+aither-mcp = { version = "0.32.0", default-features = false, features = ["client", "http"] }
+aither-copilot = { version = "0.32.0", default-features = false }
+aither-codex = { version = "0.32.0", default-features = false }
 heel = { version = "0.10.9", default-features = false }
 # ACP agents as subagents (`/connect`); its CLI and second SQLite stay off.
-acpsub = { git = "https://github.com/lexoliu/acpsub", branch = "dev", default-features = false }
+acpsub = { version = "0.3.1", default-features = false }
 
 # Async runtime
 tokio = { version = "1", default-features = false, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
