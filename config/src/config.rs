@@ -54,6 +54,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use aither_core::llm::model::ReasoningEffort;
 use aither_sandbox::network_policy::NetworkPolicyConfig;
 use may_protocol::cache_lifetime::CacheLifetime;
 pub use may_protocol::command_reading::ToolDescriptionMode;
@@ -1608,6 +1609,9 @@ pub struct ExperimentalConfig {
     /// Model `provider::model` selector used by the hidden Truman simulator agent in `/truman` mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truman_model: Option<ModelSelector>,
+    /// Default reasoning effort of the hidden Truman simulator agent; unset means low.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truman_effort: Option<ReasoningEffort>,
     /// Grace window for open `ask_user` and approval waits while Fusion `keep_warm` stays active.
     #[serde(
         default = "default_fusion_keep_warm_grace",
@@ -1660,6 +1664,7 @@ impl Default for ExperimentalConfig {
             execution_mode: DefaultExecutionMode::Standard,
             fusion_sidekick_model: None,
             truman_model: None,
+            truman_effort: None,
             fusion_keep_warm_grace: default_fusion_keep_warm_grace(),
             swarm: false,
             swarm_mention_wake_limit: default_swarm_mention_wake_limit(),
@@ -2955,6 +2960,24 @@ mod tests {
         assert_eq!(
             loaded.models.compaction_model,
             config.models.compaction_model
+        );
+    }
+
+    #[test]
+    fn truman_effort_survives_a_toml_roundtrip() {
+        let config: MayConfig =
+            toml::from_str("[experimental]\ntruman_effort = \"high\"\n").unwrap();
+        assert_eq!(
+            config.experimental.truman_effort,
+            Some(ReasoningEffort::High)
+        );
+
+        let saved = toml::to_string(&config).unwrap();
+        assert!(saved.contains("truman_effort = \"high\""), "{saved}");
+        let reloaded: MayConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(
+            reloaded.experimental.truman_effort,
+            config.experimental.truman_effort
         );
     }
 

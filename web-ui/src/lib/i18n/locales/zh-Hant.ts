@@ -158,6 +158,10 @@ export const zhHant: Messages = {
       xhigh: '超高',
       max: '最高',
     },
+    trumanEffortPicker: {
+      label: 'Truman 思考',
+      unavailable: '這個模型不支援思考強度調整。',
+    },
   },
   chat: {
     copy: '拷貝',

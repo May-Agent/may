@@ -36,7 +36,7 @@ import type { ApiAttachment, ApiMessage } from '@/lib/types';
 import { enqueueMessage, removeQueueEntry } from '@/lib/api/chat';
 import { bashTranscript, runBash } from '@/lib/api/bash';
 import { isConfigUsable } from '@/lib/api/config';
-import { setTrumanModel } from '@/lib/api/profiles';
+import { setTrumanEffort, setTrumanModel } from '@/lib/api/profiles';
 import { updateSession } from '@/lib/api/sessions';
 import { endSleep, parseSleepCommand, startSleep } from '@/lib/api/sleep';
 import { useRuntimeStore } from '@/lib/stores/runtime';
@@ -44,6 +44,7 @@ import { cn } from '@/lib/utils';
 import { isTurnStop } from '@/lib/turnStop';
 import { formatGroupTime, startsGroup } from '@/lib/chat/time';
 import { chatRows, type ChatRow } from '@/lib/chat/rows';
+import { TrumanEffortPicker } from './TrumanEffortPicker';
 
 const STICKY_BOTTOM_THRESHOLD_PX = 48;
 const NO_MESSAGES: ApiMessage[] = [];
@@ -75,6 +76,11 @@ export function ChatView({ sessionId }: { sessionId: string }) {
     pendingPrompt: string | null;
   } | null>(null);
   const [trumanPickerSaving, setTrumanPickerSaving] = useState(false);
+  const [trumanEffortPicker, setTrumanEffortPicker] = useState<{
+    sessionId: string;
+    model: string;
+  } | null>(null);
+  const [trumanEffortPickerSaving, setTrumanEffortPickerSaving] = useState(false);
   const asleep = useRuntimeStore((s) => s.sleep?.asleep ?? false);
   const liveRuntime = useRuntimeStore((s) => s.runtimes[sessionId]);
   const setSessionRuntime = useRuntimeStore((s) => s.setSessionRuntime);
@@ -256,7 +262,7 @@ export function ChatView({ sessionId }: { sessionId: string }) {
         if (currentTruman) {
           toast.info(`Truman mode active (${currentTruman.model}): ${currentTruman.prompt}`);
         } else {
-          toast.info('Usage: /truman <prompt> | /truman model | /truman off');
+          toast.info('Usage: /truman <prompt> | /truman model | /truman effort | /truman off');
         }
         return;
       }
@@ -271,6 +277,16 @@ export function ChatView({ sessionId }: { sessionId: string }) {
       }
       if (arg.toLowerCase() === 'model') {
         setTrumanPicker({ sessionId: sid, pendingPrompt: null });
+        return;
+      }
+      if (arg.toLowerCase() === 'effort') {
+        const model =
+          effectiveRuntime?.truman?.model ?? config?.fullConfig.trumanModel?.trim() ?? '';
+        if (!model) {
+          toast.info('Choose a Truman model first with /truman model');
+          return;
+        }
+        setTrumanEffortPicker({ sessionId: sid, model });
         return;
       }
       const configuredTrumanModel = config?.fullConfig.trumanModel?.trim();
@@ -467,6 +483,40 @@ export function ChatView({ sessionId }: { sessionId: string }) {
                 : t('composer.bashFailed', { error: bashStatus.error })}
             </div>
           )}
+          {trumanEffortPicker ? (
+            <TrumanEffortPicker
+              model={trumanEffortPicker.model}
+              current={
+                effectiveRuntime?.truman?.effort ?? config?.fullConfig.trumanEffort ?? 'low'
+              }
+              saving={trumanEffortPickerSaving}
+              onClose={() => setTrumanEffortPicker(null)}
+              onCommit={(effort) => {
+                const target = trumanEffortPicker;
+                setTrumanEffortPickerSaving(true);
+                void (async () => {
+                  try {
+                    const truman = effectiveRuntime?.truman;
+                    if (truman) {
+                      await updateSession(target.sessionId, {
+                        truman: { ...truman, effort },
+                      });
+                      toast.info(`Truman effort set to ${effort}`);
+                    } else {
+                      await setTrumanEffort(effort);
+                      toast.info(`Default Truman effort set to ${effort}`);
+                    }
+                    await refreshConfig();
+                    setTrumanEffortPicker(null);
+                  } catch (err) {
+                    toast.error(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setTrumanEffortPickerSaving(false);
+                  }
+                })();
+              }}
+            />
+          ) : null}
           {trumanPicker && (
             <div className="mb-2 rounded-lg border border-border bg-card p-3 shadow-sm">
               <div className="flex items-center justify-between gap-2 mb-2">

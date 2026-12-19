@@ -6,6 +6,7 @@ import { ladderForModel, patchOfEffort, stopOfEffort } from '@/lib/effort';
 import { useModelsStore } from '@/lib/stores/models';
 import { useSessionsStore } from '@/lib/stores/sessions';
 import { EffortSlider } from './EffortSlider';
+import { useEffortLevelLabel } from './useEffortLevelLabel';
 
 interface ThinkingPickerProps {
   sessionId: string;
@@ -30,29 +31,7 @@ export function ThinkingPicker({ sessionId, currentModel, current, disabled }: T
   const stored = stopOfEffort(levels, current);
   const shown = preview ?? stored;
 
-  const labelOf = useCallback(
-    (level: string) => {
-      switch (level) {
-        case 'none':
-          return t('composer.thinkingPicker.none');
-        case 'minimal':
-          return t('composer.thinkingPicker.minimal');
-        case 'low':
-          return t('composer.thinkingPicker.low');
-        case 'medium':
-          return t('composer.thinkingPicker.medium');
-        case 'high':
-          return t('composer.thinkingPicker.high');
-        case 'xhigh':
-          return t('composer.thinkingPicker.xhigh');
-        case 'max':
-          return t('composer.thinkingPicker.max');
-        default:
-          return level;
-      }
-    },
-    [t],
-  );
+  const labelOf = useEffortLevelLabel();
 
   const commit = useCallback(
     (stop: number) => {

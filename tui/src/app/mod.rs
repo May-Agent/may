@@ -202,8 +202,10 @@ pub struct App {
     /// Last fetched provider catalog; seeds the next `/model` open so the
     /// picker does not paint the configured-only list while a fetch lands
     pub model_catalog: Vec<FetchedModel>,
-    /// Effort rungs offered by the `/effort` popup
+    /// Effort rungs offered by the effort popup
     pub effort_ladder: Vec<&'static str>,
+    /// What confirming the effort popup configures.
+    pub effort_select_purpose: EffortSelectPurpose,
     /// Effort rungs each fetched model family serves, keyed by
     /// `(provider_id, family base)` — the `/effort` popup shows a family's
     /// own ladder when the catalog reports one.
@@ -883,6 +885,7 @@ impl App {
             model_select_purpose: ModelSelectPurpose::SessionModel,
             model_catalog: Vec::new(),
             effort_ladder: Vec::new(),
+            effort_select_purpose: EffortSelectPurpose::Session,
             family_effort_rungs: std::collections::HashMap::new(),
             turn_started_at: None,
             effort_index: 0,
@@ -3932,6 +3935,17 @@ impl App {
         self.session_list = list;
     }
 
+    /// The provider type serving `selector`, when that provider is configured.
+    fn provider_type_for_selector(
+        &self,
+        selector: &may_protocol::model_selector::ModelSelector,
+    ) -> Option<may_config::config::ProviderType> {
+        self.config
+            .provider
+            .get(selector.provider_id())
+            .map(|instance| instance.resolve_type(selector.provider_id()))
+    }
+
     /// The provider type serving the session's current model; picks the
     /// effort ladder's vocabulary.
     fn current_provider_type(&self) -> Option<may_config::config::ProviderType> {
@@ -3942,10 +3956,7 @@ impl App {
         let selector = model
             .parse::<may_protocol::model_selector::ModelSelector>()
             .ok()?;
-        self.config
-            .provider
-            .get(selector.provider_id())
-            .map(|instance| instance.resolve_type(selector.provider_id()))
+        self.provider_type_for_selector(&selector)
     }
 
     /// Fetch the session's stored reasoning effort so the popup highlights
@@ -4924,10 +4935,7 @@ impl App {
             }
             SlashCommand::Model => self.open_model_select(""),
             SlashCommand::Effort => {
-                self.effort_ladder = self.effort_ladder_for_current();
-                self.effort_index = self.effort_ladder_index();
-                self.mode = AppMode::EffortSelect;
-                self.fetch_current_effort();
+                self.open_session_effort_select();
                 None
             }
             SlashCommand::Rewind => {
@@ -5377,12 +5385,20 @@ impl App {
             if arg.is_empty() {
                 if let Some(truman) = &self.session_runtime.truman {
                     self.chat.push_notice(&format!(
-                        "Truman mode active (model: {}): {} — use `/truman off` to disable or `/truman model` to switch model",
-                        truman.model, truman.prompt
+                        "Truman mode active (model: {}, effort: {}): {} — use `/truman off` to disable, `/truman model` to switch model, or `/truman effort` to adjust effort",
+                        truman.model,
+                        may_protocol::model_selector::reasoning_effort_label(
+                            truman
+                                .effort
+                                .or(self.config.experimental.truman_effort)
+                                .unwrap_or(may_protocol::truman::DEFAULT_TRUMAN_EFFORT),
+                        ),
+                        truman.prompt
                     ));
                 } else {
-                    self.chat
-                        .push_notice("Usage: /truman <prompt> | /truman model | /truman off");
+                    self.chat.push_notice(
+                        "Usage: /truman <prompt> | /truman model | /truman effort | /truman off",
+                    );
                 }
                 return None;
             }
@@ -5391,6 +5407,10 @@ impl App {
             }
             if arg.eq_ignore_ascii_case("model") {
                 self.open_truman_model_select(None);
+                return None;
+            }
+            if arg.eq_ignore_ascii_case("effort") {
+                self.open_truman_effort_select();
                 return None;
             }
             if let Some(model) = &self.config.experimental.truman_model {
@@ -6280,6 +6300,20 @@ impl App {
             .unwrap_or(may_providers::models::DEFAULT_EFFORT)
     }
 
+    /// The effort rungs one model selector offers: the family's served rungs
+    /// when the catalog reports them, else the provider protocol's generic ladder.
+    fn effort_ladder_for_selector(
+        &self,
+        selector: &may_protocol::model_selector::ModelSelector,
+    ) -> Vec<&'static str> {
+        may_providers::models::effort_ladder(
+            &self.family_effort_rungs,
+            selector.provider_id(),
+            selector.model_id(),
+            self.provider_type_for_selector(selector),
+        )
+    }
+
     /// The effort rungs `/effort` offers for the current model: the
     /// family's served rungs when the catalog reports them, else the
     /// provider protocol's generic ladder.
@@ -6291,29 +6325,28 @@ impl App {
         });
         selector.map_or_else(
             || may_providers::models::provider_effort_ladder(self.current_provider_type()).to_vec(),
-            |selector| {
-                may_providers::models::effort_ladder(
-                    &self.family_effort_rungs,
-                    selector.provider_id(),
-                    selector.model_id(),
-                    self.current_provider_type(),
-                )
-            },
+            |selector| self.effort_ladder_for_selector(&selector),
         )
     }
 
-    /// The ladder index of [`Self::effective_effort`], falling back to the
-    /// medium rung when the effective level is not on this provider's ladder.
-    pub fn effort_ladder_index(&self) -> usize {
+    /// The ladder index of `effort`, falling back to the medium rung when it
+    /// is not on this model's ladder.
+    pub fn effort_ladder_index_for(&self, effort: &str) -> usize {
         self.effort_ladder
             .iter()
-            .position(|rung| *rung == self.effective_effort())
+            .position(|rung| *rung == effort)
             .or_else(|| {
                 self.effort_ladder
                     .iter()
                     .position(|rung| *rung == may_providers::models::DEFAULT_EFFORT)
             })
             .unwrap_or(0)
+    }
+
+    /// The ladder index of [`Self::effective_effort`], falling back to the
+    /// medium rung when the effective level is not on this provider's ladder.
+    pub fn effort_ladder_index(&self) -> usize {
+        self.effort_ladder_index_for(self.effective_effort())
     }
 
     /// Get model name for display.
@@ -6377,6 +6410,16 @@ fn pretty_arguments(arguments: &str) -> Vec<String> {
             )
         },
     )
+}
+
+/// What confirming `AppMode::EffortSelect` configures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EffortSelectPurpose {
+    /// The current session's main agent (`/effort`).
+    #[default]
+    Session,
+    /// The hidden Truman simulator (`/truman effort`).
+    Truman,
 }
 
 /// What selecting a model in `AppMode::ModelSelect` configures.
@@ -6533,6 +6576,8 @@ pub enum SendAction {
     SwitchModel(String),
     /// Set the session's reasoning effort (`None` clears to provider default).
     SetEffort(Option<String>),
+    /// Set the active Truman simulator's reasoning effort.
+    SetTrumanEffort(String),
     /// Compact the conversation history with optional focus hint.
     Compact(Option<String>),
     /// Write the recent-log snapshot to `~/.may/bugs`.
@@ -6748,8 +6793,8 @@ fn open_sandbox_dir(dir: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, AppEvent, Attachment, ClipboardPasteResult, KeyCode, KeyModifiers, MayConfig,
-        MessageRole, STATUS_TEXT_ALREADY_ATTACHED, STATUS_TEXT_ATTACHED,
+        App, AppEvent, Attachment, ClipboardPasteResult, EffortSelectPurpose, KeyCode,
+        KeyModifiers, MayConfig, MessageRole, STATUS_TEXT_ALREADY_ATTACHED, STATUS_TEXT_ATTACHED,
         STATUS_TEXT_ATTACHED_REPASTE, SendAction, TextManager, TimedEvent, pasted_text,
     };
     use super::{AppMode, ConfigEditMode, same_click_spot, utf8_complete_len};
@@ -8694,6 +8739,75 @@ mod tests {
         assert!(matches!(app.mode, crate::AppMode::Chat));
         assert_eq!(app.current_effort.as_deref(), Some("medium"));
         assert_eq!(app.effective_effort(), "medium");
+    }
+
+    #[tokio::test]
+    async fn truman_effort_uses_the_simulator_ladder_and_applies_to_truman() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _) = app_with_session(dir.path()).await;
+        app.session_runtime.truman = Some(may_protocol::truman::TrumanModeState {
+            prompt: "A simulated world".to_string(),
+            model: "anthropic::claude-test"
+                .parse::<may_protocol::model_selector::ModelSelector>()
+                .expect("selector"),
+            effort: Some(aither_core::llm::model::ReasoningEffort::Low),
+        });
+        app.family_effort_rungs.insert(
+            ("anthropic".to_string(), "claude-test".to_string()),
+            vec!["low", "high"],
+        );
+        app.input = "/truman effort".to_string();
+        app.cursor = app.input.len();
+
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        assert!(matches!(app.mode, crate::AppMode::EffortSelect));
+        assert_eq!(app.effort_select_purpose, EffortSelectPurpose::Truman);
+        assert_eq!(app.effort_ladder, vec!["low", "high"]);
+        assert_eq!(app.effort_index, 0, "the current Truman effort is selected");
+
+        assert!(press(&mut app, KeyCode::Right).is_none());
+        match press(&mut app, KeyCode::Enter) {
+            Some(SendAction::SetTrumanEffort(effort)) => assert_eq!(effort, "high"),
+            other => panic!("Enter must apply the Truman effort, got {other:?}"),
+        }
+        assert!(matches!(app.mode, crate::AppMode::Chat));
+        assert_eq!(app.effort_select_purpose, EffortSelectPurpose::Session);
+    }
+
+    #[tokio::test]
+    async fn truman_effort_without_truman_model_stays_in_chat() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _) = app_with_session(dir.path()).await;
+        app.input = "/truman effort".to_string();
+        app.cursor = app.input.len();
+
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        assert!(matches!(app.mode, crate::AppMode::Chat));
+        assert_eq!(app.effort_select_purpose, EffortSelectPurpose::Session);
+    }
+
+    #[tokio::test]
+    async fn truman_effort_opens_before_activation_with_the_configured_default() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _) = app_with_session(dir.path()).await;
+        app.config.experimental.truman_model = Some(
+            "anthropic::claude-test"
+                .parse::<may_protocol::model_selector::ModelSelector>()
+                .expect("selector"),
+        );
+        app.config.experimental.truman_effort =
+            Some(aither_core::llm::model::ReasoningEffort::High);
+        app.family_effort_rungs.insert(
+            ("anthropic".to_string(), "claude-test".to_string()),
+            vec!["low", "high"],
+        );
+        app.input = "/truman effort".to_string();
+        app.cursor = app.input.len();
+
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        assert!(matches!(app.mode, crate::AppMode::EffortSelect));
+        assert_eq!(app.effort_select_purpose, EffortSelectPurpose::Truman);
+        assert_eq!(app.effort_index, 1, "the configured default is selected");
     }
 
     #[tokio::test]

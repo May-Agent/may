@@ -1273,6 +1273,15 @@ pub async fn patch_session(
             .set_truman(&id, truman_state.as_ref())
             .await
             .map_err(internal_error)?;
+        if let Some(effort) = truman_state.as_ref().and_then(|truman| truman.effort) {
+            let _ = state
+                .save_and_update_config(|config| {
+                    config.experimental.truman_effort = Some(effort);
+                })
+                .await
+                .map_err(internal_error)?;
+            state.notify_ui_events(UiEventTopics::CONFIG);
+        }
         state.session_prewarms.cancel(&id);
         state.parked_agents.evict_and_wait(&id).await;
         if let Ok(Some(truman_companion_id)) = db

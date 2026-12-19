@@ -158,6 +158,10 @@ export const ja: Messages = {
       xhigh: '非常に高',
       max: '最大',
     },
+    trumanEffortPicker: {
+      label: 'Truman の思考',
+      unavailable: 'このモデルには思考強度の調整がありません。',
+    },
   },
   chat: {
     copy: 'コピー',

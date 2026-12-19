@@ -103,7 +103,9 @@ pub fn reduce_event(app: &mut App, event: AppEvent) -> AppResult<Option<SendActi
 
         AppEvent::EffortLoaded(effort) => {
             app.current_effort = effort;
-            if matches!(app.mode, AppMode::EffortSelect) {
+            if matches!(app.mode, AppMode::EffortSelect)
+                && app.effort_select_purpose == super::app::EffortSelectPurpose::Session
+            {
                 app.effort_index = app.effort_ladder_index();
             }
             Ok(None)

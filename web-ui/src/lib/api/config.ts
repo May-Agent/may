@@ -162,6 +162,7 @@ export interface UiFullConfig {
   recap?: UiRecapConfig;
   sessions?: UiSessionsConfig;
   trumanModel?: string | null;
+  trumanEffort?: string | null;
 }
 
 export interface UiSessionsConfig {

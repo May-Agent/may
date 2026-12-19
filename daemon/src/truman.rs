@@ -15,7 +15,6 @@ use may_agent_core::truman::{
     TRUMAN_ROLE, TrumanExecutor, TrumanService, TrumanToolRequest, render_truman_tool_call,
 };
 
-use crate::model_selector::ModelSelector;
 use crate::session::{MayHomePaths, SandboxResourceLayout, SessionStore};
 use crate::state::DaemonState;
 
@@ -60,7 +59,7 @@ impl DaemonTrumanExecutor {
     async fn ensure_truman_session(
         &self,
         parent_session_id: &str,
-        truman_model: &ModelSelector,
+        truman: &may_protocol::truman::TrumanModeState,
     ) -> Result<String, String> {
         let db = self.state.db();
         let parent = db
@@ -69,7 +68,12 @@ impl DaemonTrumanExecutor {
             .map_err(|error| format!("failed to load parent session: {error}"))?
             .ok_or_else(|| format!("parent session '{parent_session_id}' not found"))?;
         let store = SessionStore::new(MayHomePaths::new(self.state.may_dir.clone()));
-        let model_str = truman_model.to_string();
+        let model_str = truman.model.to_string();
+        let effort = truman
+            .effort
+            .or(self.state.config_snapshot().experimental.truman_effort)
+            .unwrap_or(may_protocol::truman::DEFAULT_TRUMAN_EFFORT);
+        let effort = may_protocol::model_selector::reasoning_effort_label(effort);
 
         let existing = db
             .companion_session_for(parent_session_id, TRUMAN_ROLE)
@@ -82,9 +86,6 @@ impl DaemonTrumanExecutor {
                 .await
                 .map_err(|error| format!("failed to check truman companion session: {error}"))?
         {
-            db.update_session(&id, None, Some(&model_str), None)
-                .await
-                .map_err(|error| format!("failed to update truman companion model: {error}"))?;
             id
         } else {
             let candidate = format!("{parent_session_id}-truman");
@@ -119,6 +120,11 @@ impl DaemonTrumanExecutor {
             id
         };
 
+        db.update_session(&truman_id, None, Some(&model_str), Some(Some(effort)))
+            .await
+            .map_err(|error| {
+                format!("failed to update truman companion model and effort: {error}")
+            })?;
         store
             .create_session_dirs(
                 &truman_id,
@@ -135,7 +141,7 @@ impl DaemonTrumanExecutor {
         let _turn_lock = lock.lock().await;
 
         let truman_id = self
-            .ensure_truman_session(&request.parent_session_id, &request.truman.model)
+            .ensure_truman_session(&request.parent_session_id, &request.truman)
             .await?;
 
         let guard = self
@@ -157,5 +163,132 @@ impl TrumanExecutor for DaemonTrumanExecutor {
         request: TrumanToolRequest,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(async move { self.execute_inner(request).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DaemonTrumanExecutor, TRUMAN_ROLE};
+    use aither_core::llm::model::ReasoningEffort;
+    use may_config::config::MayConfig;
+    use may_protocol::model_selector::ModelSelector;
+    use may_protocol::truman::TrumanModeState;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    async fn test_state(
+        effort: Option<ReasoningEffort>,
+    ) -> (tempfile::TempDir, Arc<crate::state::DaemonState>) {
+        crate::test_support::install_global_executor();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut config = MayConfig::default();
+        config.experimental.truman_effort = effort;
+        let state = Arc::new(
+            crate::state::DaemonState::for_test(dir.path(), config)
+                .await
+                .expect("daemon state"),
+        );
+        if state
+            .db()
+            .get_profile(&state.default_profile_id)
+            .await
+            .expect("profile lookup")
+            .is_none()
+        {
+            state
+                .db()
+                .create_profile(crate::db::CreateProfileParams {
+                    id: &state.default_profile_id,
+                    name: "Test",
+                    environment: crate::db::ProfileEnvironmentKind::Local,
+                    slug: None,
+                    icon: None,
+                    persona: None,
+                    preferences: None,
+                    location_aware: false,
+                })
+                .await
+                .expect("create default profile");
+        }
+        (dir, state)
+    }
+
+    fn truman_state(effort: Option<ReasoningEffort>) -> TrumanModeState {
+        TrumanModeState {
+            prompt: "A simulated world".to_string(),
+            model: ModelSelector::new("openai", "gpt-5"),
+            effort,
+        }
+    }
+
+    #[tokio::test]
+    async fn companion_effort_uses_session_then_config_then_low() {
+        let (_dir, state) = test_state(Some(ReasoningEffort::High)).await;
+        state
+            .db()
+            .create_session_in_profile(
+                "truman-parent",
+                Some("Parent"),
+                Some("openai::gpt-5"),
+                Some(&state.default_profile_id),
+            )
+            .await
+            .expect("create parent");
+        let executor = DaemonTrumanExecutor {
+            state: state.clone(),
+            locks: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let mut truman = truman_state(Some(ReasoningEffort::Max));
+        let companion_id = executor
+            .ensure_truman_session("truman-parent", &truman)
+            .await
+            .expect("create companion");
+        let companion = state
+            .db()
+            .get_session(&companion_id)
+            .await
+            .expect("read companion")
+            .expect("companion exists");
+        assert_eq!(companion.reasoning_effort.as_deref(), Some("max"));
+
+        truman.effort = None;
+        let again = executor
+            .ensure_truman_session("truman-parent", &truman)
+            .await
+            .expect("update companion");
+        assert_eq!(again, companion_id);
+        let companion = state
+            .db()
+            .get_session(&companion_id)
+            .await
+            .expect("read companion")
+            .expect("companion exists");
+        assert_eq!(companion.reasoning_effort.as_deref(), Some("high"));
+
+        let _ = state
+            .save_and_update_config(|config| {
+                config.experimental.truman_effort = None;
+            })
+            .await
+            .expect("clear configured default");
+        executor
+            .ensure_truman_session("truman-parent", &truman)
+            .await
+            .expect("update companion to fallback");
+        let companion = state
+            .db()
+            .get_session(&companion_id)
+            .await
+            .expect("read companion")
+            .expect("companion exists");
+        assert_eq!(companion.reasoning_effort.as_deref(), Some("low"));
+
+        let linked = state
+            .db()
+            .companion_session_for("truman-parent", TRUMAN_ROLE)
+            .await
+            .expect("companion link");
+        assert_eq!(linked.as_deref(), Some(companion_id.as_str()));
     }
 }

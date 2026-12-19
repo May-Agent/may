@@ -616,6 +616,11 @@ impl App {
             self.config.time.timezone = Some(timezone);
         }
         self.config.last_model = full.last_model.and_then(|model| model.parse().ok());
+        self.config.experimental.truman_model =
+            full.truman_model.and_then(|model| model.parse().ok());
+        self.config.experimental.truman_effort = full
+            .truman_effort
+            .and_then(|effort| may_protocol::model_selector::parse_reasoning_effort(&effort));
         self.config.preferences.warn_on_model_change = full.preferences.warn_on_model_change;
         self.config.preferences.show_token_usage = full.preferences.show_token_usage;
         self.config.preferences.show_decode_speed = full.preferences.show_decode_speed;

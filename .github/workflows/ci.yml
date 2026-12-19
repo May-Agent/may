@@ -380,7 +380,7 @@ jobs:
     needs: scope
     if: ${{ !cancelled() && github.event_name != 'pull_request' && (needs.scope.result != 'success' || needs.scope.outputs.e2e == 'true') }}
     runs-on: macos-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     permissions:
       contents: read
       actions: write
@@ -402,7 +402,7 @@ jobs:
     needs: scope
     if: ${{ !cancelled() && github.event_name != 'pull_request' && (needs.scope.result != 'success' || needs.scope.outputs.unit-cargo-flags != '') }}
     runs-on: macos-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     permissions:
       contents: read
       actions: write

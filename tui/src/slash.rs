@@ -163,7 +163,7 @@ impl SlashCommand {
             ),
             Self::Truman => (
                 "/truman",
-                "<prompt>|model|off",
+                "<prompt>|model|effort|off",
                 "Run this session inside Truman mode (simulated world)",
             ),
             Self::Yolo => (
