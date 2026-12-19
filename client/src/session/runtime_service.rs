@@ -438,7 +438,8 @@ impl SessionRuntimeService {
     ///
     /// Enabling Truman mode also turns on `yolo` so the main agent perceives
     /// unrestricted permissions while every tool call is routed to the sandboxed
-    /// Truman simulator agent.
+    /// Truman simulator agent, and turns memory off for the rest of the session
+    /// so simulated content neither reads nor contaminates real memories.
     ///
     /// # Errors
     /// Returns [`may_db::ChatDbError`] on storage failure.
@@ -449,7 +450,11 @@ impl SessionRuntimeService {
     ) -> Result<SessionRuntimeSummary, may_db::ChatDbError> {
         let summary = match truman {
             Some(truman) => {
-                let _ = self.db.set_session_yolo(session_id, true).await?;
+                let _ = futures_lite::future::try_zip(
+                    self.db.set_session_yolo(session_id, true),
+                    self.db.set_session_memory_off(session_id),
+                )
+                .await?;
                 self.db.set_session_truman(session_id, truman).await?
             }
             None => self.db.clear_session_truman(session_id).await?,

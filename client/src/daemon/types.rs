@@ -1437,6 +1437,7 @@ pub struct SessionPatch {
     #[serde(default)]
     pub execution_mode: Option<may_protocol::execution_mode::ExecutionMode>,
     /// Tri-state Truman mode patch: absent leaves unchanged, `null` disables, value enables/updates.
+    /// Enabling Truman also turns memory off for the rest of the session.
     #[serde(default, deserialize_with = "deserialize_present_truman_patch")]
     pub truman: Option<NullableTrumanPatch>,
 }

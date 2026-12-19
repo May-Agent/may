@@ -138,6 +138,53 @@ async fn a_truman_patch_carries_effort_and_remembers_explicit_choices() {
 }
 
 #[tokio::test]
+async fn enabling_truman_turns_memory_off_for_the_rest_of_the_session() {
+    let state = state().await;
+    seed(&state).await;
+    let router = build_router(state.clone(), DaemonMode::Rest, SocketOwner);
+
+    let (status, body) = call(
+        &router,
+        "PATCH",
+        &format!("/api/sessions/{SESSION}"),
+        Some(json!({
+            "truman": {
+                "prompt": "A simulated world",
+                "model": "openai::gpt-5"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "patch body: {body}");
+    assert_eq!(body["runtime"]["memoryOff"].as_bool(), Some(true));
+    assert!(
+        state
+            .db()
+            .session_memory_off(SESSION)
+            .await
+            .expect("memory off")
+    );
+
+    let (status, body) = call(
+        &router,
+        "PATCH",
+        &format!("/api/sessions/{SESSION}"),
+        Some(json!({ "truman": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "clear body: {body}");
+    assert!(body["runtime"]["truman"].is_null());
+    assert_eq!(body["runtime"]["memoryOff"].as_bool(), Some(true));
+    assert!(
+        state
+            .db()
+            .session_memory_off(SESSION)
+            .await
+            .expect("memory stays off")
+    );
+}
+
+#[tokio::test]
 async fn the_truman_effort_config_endpoint_validates_and_remembers_choices() {
     let state = state().await;
     let router = build_router(state.clone(), DaemonMode::Rest, SocketOwner);
