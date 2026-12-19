@@ -22,7 +22,7 @@ What the user sees and sets. Read the file for the area a question touches.
 
 ## Truman mode
 
-`/truman <prompt>` runs the session against a hidden simulated world; `/truman model` selects its simulator model, `/truman effort` opens the simulator's reasoning-effort ladder, and `/truman off` leaves the mode. Enabling Truman turns memory off for the rest of the session, and leaving the mode does not turn it back on because the transcript already contains simulated-world content. A chosen effort persists on the active session and as `[experimental] truman_effort` for later sessions; a session without its own choice uses that default, then low.
+`/truman <prompt>` runs the session against a hidden simulated world; `/truman model` selects its simulator model, `/truman effort` opens the simulator's reasoning-effort ladder, and `/truman off` leaves the mode. A model chosen to activate Truman or while it is active applies to that session and becomes `[experimental] truman_model` for later sessions; `/truman model` in an inactive session changes only that default. Enabling Truman turns memory off for the rest of the session, and leaving the mode does not turn it back on because the transcript already contains simulated-world content. A chosen effort persists on the active session and as `[experimental] truman_effort` for later sessions; a session without its own choice uses that default, then low.
 
 ## Terminal
 

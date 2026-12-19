@@ -46,6 +46,10 @@ export interface UpdateSessionPatch {
    */
   reasoningEffort?: ReasoningEffortPatch;
   truman?: TrumanModeState | null;
+  /** Remember the accompanying explicit Truman model as the default for later sessions. */
+  rememberTrumanModel?: boolean;
+  /** Remember the accompanying explicit Truman effort as the default for later sessions. */
+  rememberTrumanEffort?: boolean;
 }
 
 export async function updateSession(

@@ -1440,6 +1440,16 @@ pub struct SessionPatch {
     /// Enabling Truman also turns memory off for the rest of the session.
     #[serde(default, deserialize_with = "deserialize_present_truman_patch")]
     pub truman: Option<NullableTrumanPatch>,
+    /// Whether the model in an accompanying explicit Truman value also becomes
+    /// `[experimental] truman_model`. `/truman model` sets this; activation
+    /// that merely uses the configured default leaves it false.
+    #[serde(default)]
+    pub remember_truman_model: bool,
+    /// Whether the effort in an accompanying explicit Truman value also becomes
+    /// `[experimental] truman_effort`. `/truman effort` sets this; updates that
+    /// merely carry the session's existing effort leave it false.
+    #[serde(default)]
+    pub remember_truman_effort: bool,
 }
 
 fn deserialize_present_truman_patch<'de, D>(

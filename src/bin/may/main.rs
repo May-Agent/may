@@ -1994,7 +1994,10 @@ where
                                         let patch = client
                                             .patch::<_, serde_json::Value>(
                                                 &format!("/api/sessions/{session_id}"),
-                                                &serde_json::json!({ "truman": truman }),
+                                                &serde_json::json!({
+                                                    "truman": truman,
+                                                    "rememberTrumanEffort": true,
+                                                }),
                                             )
                                             .await;
                                         match patch {
@@ -2164,18 +2167,21 @@ where
                         pending_prompt,
                     }) => {
                         if let Some(client) = runtime_deps.daemon().cloned() {
-                            let save = client
-                                .post::<_, serde_json::Value>(
-                                    "/api/config/truman-model",
-                                    &serde_json::json!({ "model": model }),
-                                )
-                                .await;
-                            match save {
-                                Ok(_) => {
-                                    app.config.experimental.truman_model = model.parse().ok();
-                                    if let Some(prompt) = pending_prompt {
-                                        if let Some(build) =
-                                            runtime_deps.materialize_session(app).await?
+                            match model.parse::<may_agent::model_selector::ModelSelector>() {
+                                Err(error) => app
+                                    .chat
+                                    .push_error(&format!("Invalid Truman model '{model}': {error}")),
+                                Ok(selector) => {
+                                    let patch_state =
+                                        may_agent::tui::app::truman_model_patch_state(
+                                            app.session_runtime.truman.as_ref(),
+                                            pending_prompt.as_deref(),
+                                            selector.clone(),
+                                        );
+                                    if let Some(truman) = patch_state {
+                                        if pending_prompt.is_some()
+                                            && let Some(build) =
+                                                runtime_deps.materialize_session(app).await?
                                         {
                                             worker_build = Some(WorkerBuild {
                                                 purpose: WorkerBuildPurpose::Session,
@@ -2187,21 +2193,32 @@ where
                                             .current()
                                             .map(|session| session.id.clone());
                                         if let Some(session_id) = session_id {
+                                            let activating = pending_prompt.is_some();
                                             let patch = client
                                                 .patch::<_, serde_json::Value>(
                                                     &format!("/api/sessions/{session_id}"),
                                                     &serde_json::json!({
-                                                        "truman": {
-                                                            "prompt": prompt,
-                                                            "model": model,
-                                                        }
+                                                        "truman": truman.clone(),
+                                                        "rememberTrumanModel": true,
                                                     }),
                                                 )
                                                 .await;
                                             match patch {
-                                                Ok(_) => app.chat.push_notice(&format!(
-                                                    "Truman mode on (model: {model}): {prompt}"
-                                                )),
+                                                Ok(_) => {
+                                                    let prompt = truman.prompt.clone();
+                                                    app.config.experimental.truman_model =
+                                                        Some(selector);
+                                                    app.session_runtime.truman = Some(truman);
+                                                    if activating {
+                                                        app.chat.push_notice(&format!(
+                                                            "Truman mode on (model: {model}): {prompt}"
+                                                        ));
+                                                    } else {
+                                                        app.chat.push_notice(&format!(
+                                                            "Truman model set to {model}"
+                                                        ));
+                                                    }
+                                                }
                                                 Err(error) => {
                                                     app.chat.push_error(&error.to_string());
                                                 }
@@ -2210,11 +2227,24 @@ where
                                             app.chat.push_notice("No session is attached");
                                         }
                                     } else {
-                                        app.chat
-                                            .push_notice(&format!("Truman model set to {model}"));
+                                        let save = client
+                                            .post::<_, serde_json::Value>(
+                                                "/api/config/truman-model",
+                                                &serde_json::json!({ "model": model }),
+                                            )
+                                            .await;
+                                        match save {
+                                            Ok(_) => {
+                                                app.config.experimental.truman_model =
+                                                    Some(selector);
+                                                app.chat.push_notice(&format!(
+                                                    "Default Truman model set to {model}"
+                                                ));
+                                            }
+                                            Err(error) => app.chat.push_error(&error.to_string()),
+                                        }
                                     }
                                 }
-                                Err(error) => app.chat.push_error(&error.to_string()),
                             }
                         } else {
                             app.chat.push_notice("Daemon is not connected");

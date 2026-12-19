@@ -332,7 +332,7 @@ impl App {
         self.mode = AppMode::EffortSelect;
     }
 
-    /// Open the model select popup to choose `experimental.truman_model`
+    /// Open the model select popup to choose the Truman simulator model
     /// (and optionally activate `pending_prompt` right after selection).
     pub fn open_truman_model_select(&mut self, pending_prompt: Option<String>) {
         self.model_select_purpose = super::ModelSelectPurpose::TrumanModel { pending_prompt };
@@ -343,14 +343,24 @@ impl App {
         self.model_select_query.clear();
         self.model_select_index = 0;
         if let Some(current) = self
-            .config
-            .experimental
-            .truman_model
+            .session_runtime
+            .truman
             .as_ref()
-            .map(ToString::to_string)
-            && let Some(idx) = self.model_select_position(&current)
+            .map(|truman| truman.model.to_string())
+            .or_else(|| {
+                self.config
+                    .experimental
+                    .truman_model
+                    .as_ref()
+                    .map(ToString::to_string)
+            })
         {
-            self.model_select_index = idx;
+            if self.model_select_position(&current).is_none() {
+                self.model_select_list.insert(0, current.clone());
+            }
+            if let Some(idx) = self.model_select_position(&current) {
+                self.model_select_index = idx;
+            }
         }
         self.mode = AppMode::ModelSelect;
     }

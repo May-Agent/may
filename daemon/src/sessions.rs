@@ -1086,6 +1086,28 @@ pub async fn patch_session(
             "memory stays off for the rest of the session once turned off",
         ));
     }
+    let remember_truman_model = req.remember_truman_model;
+    let remember_truman_effort = req.remember_truman_effort;
+    if (remember_truman_model || remember_truman_effort)
+        && !matches!(
+            req.truman.as_ref(),
+            Some(super::types::NullableTrumanPatch::Set(_))
+        )
+    {
+        return Err(bad_request_error(
+            "remembering Truman defaults requires a truman value",
+        ));
+    }
+    if remember_truman_effort
+        && !matches!(
+            req.truman.as_ref(),
+            Some(super::types::NullableTrumanPatch::Set(truman)) if truman.effort.is_some()
+        )
+    {
+        return Err(bad_request_error(
+            "rememberTrumanEffort requires a truman effort",
+        ));
+    }
     let next_pinned = req.pinned.unwrap_or(session.pinned);
     let next_archived = req.archived.unwrap_or(session.archived);
     let next_folder = match req.folder_id.as_ref() {
@@ -1273,10 +1295,25 @@ pub async fn patch_session(
             .set_truman(&id, truman_state.as_ref())
             .await
             .map_err(internal_error)?;
-        if let Some(effort) = truman_state.as_ref().and_then(|truman| truman.effort) {
+        let truman_model = if remember_truman_model {
+            truman_state.as_ref().map(|truman| truman.model.clone())
+        } else {
+            None
+        };
+        let truman_effort = if remember_truman_effort {
+            truman_state.as_ref().and_then(|truman| truman.effort)
+        } else {
+            None
+        };
+        if truman_model.is_some() || truman_effort.is_some() {
             let _ = state
-                .save_and_update_config(|config| {
-                    config.experimental.truman_effort = Some(effort);
+                .save_and_update_config(move |config| {
+                    if let Some(model) = truman_model {
+                        config.experimental.truman_model = Some(model);
+                    }
+                    if let Some(effort) = truman_effort {
+                        config.experimental.truman_effort = Some(effort);
+                    }
                 })
                 .await
                 .map_err(internal_error)?;
