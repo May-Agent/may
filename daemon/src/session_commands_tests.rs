@@ -85,6 +85,91 @@ async fn call(
 }
 
 #[tokio::test]
+async fn a_truman_patch_carries_effort_and_remembers_explicit_choices() {
+    let state = state().await;
+    seed(&state).await;
+    let router = build_router(state.clone(), DaemonMode::Rest, SocketOwner);
+
+    let (status, body) = call(
+        &router,
+        "PATCH",
+        &format!("/api/sessions/{SESSION}"),
+        Some(json!({
+            "truman": {
+                "prompt": "A simulated world",
+                "model": "openai::gpt-5"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "patch body: {body}");
+    assert!(body["runtime"]["truman"].get("effort").is_none());
+    assert!(state.config_snapshot().experimental.truman_effort.is_none());
+
+    let (status, body) = call(
+        &router,
+        "PATCH",
+        &format!("/api/sessions/{SESSION}"),
+        Some(json!({
+            "truman": {
+                "prompt": "A simulated world",
+                "model": "openai::gpt-5",
+                "effort": "high"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "patch body: {body}");
+    assert_eq!(body["runtime"]["truman"]["effort"].as_str(), Some("high"));
+    let truman = state
+        .db()
+        .session_truman(SESSION)
+        .await
+        .expect("read truman")
+        .expect("truman row");
+    assert_eq!(
+        truman.effort,
+        Some(aither_core::llm::model::ReasoningEffort::High)
+    );
+    assert_eq!(
+        state.config_snapshot().experimental.truman_effort,
+        Some(aither_core::llm::model::ReasoningEffort::High)
+    );
+}
+
+#[tokio::test]
+async fn the_truman_effort_config_endpoint_validates_and_remembers_choices() {
+    let state = state().await;
+    let router = build_router(state.clone(), DaemonMode::Rest, SocketOwner);
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/config/truman-effort",
+        Some(json!({ "effort": "xhigh" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "post body: {body}");
+    assert_eq!(
+        state.config_snapshot().experimental.truman_effort,
+        Some(aither_core::llm::model::ReasoningEffort::XHigh)
+    );
+
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/config/truman-effort",
+        Some(json!({ "effort": "impossible" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        state.config_snapshot().experimental.truman_effort,
+        Some(aither_core::llm::model::ReasoningEffort::XHigh)
+    );
+}
+
+#[tokio::test]
 async fn a_patch_applies_every_field_and_notifies_the_list_once() {
     let state = state().await;
     seed(&state).await;

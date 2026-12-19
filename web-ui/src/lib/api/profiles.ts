@@ -54,6 +54,10 @@ export function setTrumanModel(model: string): Promise<void> {
   return apiPost<void>('/config/truman-model', { model });
 }
 
+export function setTrumanEffort(effort: string): Promise<void> {
+  return apiPost<void>('/config/truman-effort', { effort });
+}
+
 /** The machine types a cloud session of the profile on `repo` may start on. */
 export async function getCloudCatalog(
   profileId: string,

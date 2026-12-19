@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use askama::Template;
 
-pub use may_protocol::truman::{TRUMAN_ROLE, TrumanModeState};
+pub use may_protocol::truman::{DEFAULT_TRUMAN_EFFORT, TRUMAN_ROLE, TrumanModeState};
 pub use proxy_tools::{TrumanProxyBinding, WEBSEARCH_TOOL, register_truman_proxy_tools};
 
 /// Clears every provider-hosted web search / web fetch flag on `parameters`

@@ -162,6 +162,7 @@ impl ChatDb {
 
     async fn apply_schema(db: &SkyDb) -> Result<(), ChatDbError> {
         Self::initialize_schema(db).await?;
+        Self::migrate_session_truman_effort(db).await?;
         Self::migrate_session_runtimes_pid(db).await?;
         Self::migrate_session_pending_permissions_description(db).await?;
         Self::migrate_session_repo_clones(db).await?;
@@ -169,6 +170,22 @@ impl ChatDb {
         Self::ensure_session_context_snapshot_table(db).await?;
         Self::ensure_search_outbox(db).await?;
         Self::ensure_session_interval_triggers(db).await
+    }
+
+    async fn migrate_session_truman_effort(db: &SkyDb) -> Result<(), ChatDbError> {
+        let has_effort = query!(
+            db,
+            "SELECT 1 AS value FROM pragma_table_info('session_truman') WHERE name = 'effort'"
+        )
+        .fetch_optional::<I64ValueRow>()
+        .await?
+        .is_some();
+        if !has_effort {
+            query!(db, "ALTER TABLE session_truman ADD COLUMN effort TEXT")
+                .execute()
+                .await?;
+        }
+        Ok(())
     }
 
     async fn migrate_session_runtimes_pid(db: &SkyDb) -> Result<(), ChatDbError> {

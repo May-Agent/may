@@ -285,6 +285,8 @@ export interface PersistedAskUserRequest {
 export interface TrumanModeState {
   prompt: string;
   model: string;
+  /** Session override; absent means the configured Truman default. */
+  effort?: string;
 }
 
 export interface SessionRuntimeSummary {

@@ -197,6 +197,7 @@ async fn truman_mode_does_not_watch_or_inject_host_load_alerts() {
         model: "session::session-model"
             .parse::<crate::model_selector::ModelSelector>()
             .expect("selector"),
+        effort: Some(crate::truman::DEFAULT_TRUMAN_EFFORT),
     };
     let mut session = Box::pin(Session::start_in_truman_mode(&config, truman)).await;
 

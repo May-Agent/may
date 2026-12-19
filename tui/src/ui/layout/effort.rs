@@ -141,10 +141,18 @@ pub(super) fn panel_lines(
 
 /// Render the effort panel into `area`.
 pub(super) fn render_effort_select_popup(frame: &mut Frame, area: Rect, app: &App) {
+    let default = match app.effort_select_purpose {
+        crate::app::EffortSelectPurpose::Session => may_providers::models::DEFAULT_EFFORT,
+        crate::app::EffortSelectPurpose::Truman => {
+            may_protocol::model_selector::reasoning_effort_label(
+                may_protocol::truman::DEFAULT_TRUMAN_EFFORT,
+            )
+        }
+    };
     let lines = panel_lines(
         &app.effort_ladder,
         app.effort_index,
-        may_providers::models::DEFAULT_EFFORT,
+        default,
         usize::from(area.width),
     );
     frame.render_widget(Paragraph::new(lines), area);

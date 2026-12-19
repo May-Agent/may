@@ -20,6 +20,10 @@ What the user sees and sets. Read the file for the area a question touches.
 - `references/remote-access.md`: Tailscale remote access, allowed logins and Funnel.
 - `references/bots.md`: resident May Bots (non-bash-first bridge agents, delegated-worker authority, `decide_approval`, git-backed hierarchical memory, and hybrid RAG).
 
+## Truman mode
+
+`/truman <prompt>` runs the session against a hidden simulated world; `/truman model` selects its simulator model, `/truman effort` opens the simulator's reasoning-effort ladder, and `/truman off` leaves the mode. A chosen effort persists on the active session and as `[experimental] truman_effort` for later sessions; a session without its own choice uses that default, then low.
+
 ## Terminal
 
 `terminal` runs a command in the session sandbox. `timeout` (seconds, at most 7200) is required; the command and its process tree are killed when it passes.

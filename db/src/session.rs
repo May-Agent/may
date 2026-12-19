@@ -57,6 +57,22 @@ struct SessionModeRows<'a> {
     memory: Option<&'a session_memory::Model>,
 }
 
+fn parse_truman_effort(
+    effort: Option<&str>,
+    session_id: &str,
+) -> Result<Option<aither_core::llm::model::ReasoningEffort>, ChatDbError> {
+    let Some(token) = effort else {
+        return Ok(None);
+    };
+    may_protocol::model_selector::parse_reasoning_effort(token)
+        .map(Some)
+        .ok_or_else(|| {
+            ChatDbError::Storage(format!(
+                "invalid truman effort '{token}' for session '{session_id}'"
+            ))
+        })
+}
+
 impl ChatDb {
     /// Create a new session.
     ///
@@ -371,6 +387,7 @@ impl ChatDb {
                     Ok::<_, ChatDbError>(may_protocol::truman::TrumanModeState {
                         prompt: row.prompt.clone(),
                         model,
+                        effort: parse_truman_effort(row.effort.as_deref(), &row.session_id)?,
                     })
                 })
                 .transpose()?,
@@ -745,9 +762,11 @@ impl ChatDb {
                     row.model
                 ))
             })?;
+        let effort = parse_truman_effort(row.effort.as_deref(), session_id)?;
         Ok(Some(may_protocol::truman::TrumanModeState {
             prompt: row.prompt,
             model,
+            effort,
         }))
     }
 
@@ -762,12 +781,16 @@ impl ChatDb {
     ) -> Result<SessionRuntimeSummary, ChatDbError> {
         let now = jiff::Timestamp::now().to_string();
         let model = truman.model.to_string();
+        let effort = truman
+            .effort
+            .map(may_protocol::model_selector::reasoning_effort_label);
         query!(
             self.db,
-            "INSERT INTO session_truman (session_id, prompt, model, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET prompt = excluded.prompt, model = excluded.model, updated_at = excluded.updated_at",
+            "INSERT INTO session_truman (session_id, prompt, model, effort, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET prompt = excluded.prompt, model = excluded.model, effort = excluded.effort, updated_at = excluded.updated_at",
             session_id,
             truman.prompt.as_str(),
             model.as_str(),
+            effort,
             now.as_str()
         )
         .execute()
@@ -2673,6 +2696,7 @@ mod tests {
             model: "openai::gpt-5"
                 .parse::<may_protocol::model_selector::ModelSelector>()
                 .expect("selector"),
+            effort: Some(aither_core::llm::model::ReasoningEffort::High),
         };
         let summary = db
             .set_session_truman("s-truman", &state)
@@ -2690,5 +2714,38 @@ mod tests {
             .expect("clear truman");
         assert!(cleared.truman.is_none());
         assert!(db.session_truman("s-truman").await.expect("get").is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_truman_rows_gain_a_nullable_effort_column() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("history.db");
+        let raw = ChatDb::connect(&path).await.expect("raw db");
+        query!(
+            raw,
+            "CREATE TABLE session_truman (session_id TEXT PRIMARY KEY, prompt TEXT NOT NULL, model TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        .execute()
+        .await
+        .expect("legacy table");
+        query!(
+            raw,
+            "INSERT INTO session_truman (session_id, prompt, model, updated_at) VALUES ('legacy', 'A simulated world', 'openai::gpt-5', '2026-01-01T00:00:00Z')"
+        )
+        .execute()
+        .await
+        .expect("legacy row");
+        drop(raw);
+
+        let db = ChatDb::open(&path).await.expect("db");
+        let state = db
+            .session_truman("legacy")
+            .await
+            .expect("read legacy truman")
+            .expect("legacy truman row");
+        assert_eq!(state.effort, None);
+
+        drop(db);
+        ChatDb::open(&path).await.expect("migration is idempotent");
     }
 }

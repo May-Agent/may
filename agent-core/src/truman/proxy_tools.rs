@@ -316,6 +316,7 @@ mod tests {
             truman: TrumanModeState {
                 prompt: "A world where dogs can speak".to_string(),
                 model: "openai::gpt-5".parse::<ModelSelector>().expect("selector"),
+                effort: Some(may_protocol::truman::DEFAULT_TRUMAN_EFFORT),
             },
         }
     }

@@ -156,6 +156,10 @@ export const enUS = {
       xhigh: 'Extra high',
       max: 'Max',
     },
+    trumanEffortPicker: {
+      label: 'Truman thinking',
+      unavailable: 'This model has no thinking effort control.',
+    },
   },
   chat: {
     copy: 'Copy',

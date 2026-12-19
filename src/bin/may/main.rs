@@ -1976,6 +1976,77 @@ where
                             .detach();
                         }
                     }
+                    Some(SendAction::SetTrumanEffort(effort)) => {
+                        match may_agent::model_selector::parse_reasoning_effort(&effort) {
+                            None => app
+                                .chat
+                                .push_error(&format!("Unknown Truman effort '{effort}'")),
+                            Some(parsed) => {
+                                if let Some(mut truman) = app.session_runtime.truman.clone() {
+                                    let session_id = app
+                                        .session_manager
+                                        .current()
+                                        .map(|session| session.id.clone());
+                                    if let (Some(client), Some(session_id)) =
+                                        (runtime_deps.daemon(), session_id)
+                                    {
+                                        truman.effort = Some(parsed);
+                                        let patch = client
+                                            .patch::<_, serde_json::Value>(
+                                                &format!("/api/sessions/{session_id}"),
+                                                &serde_json::json!({ "truman": truman }),
+                                            )
+                                            .await;
+                                        match patch {
+                                            Ok(_) => {
+                                                if let Some(current) =
+                                                    app.session_runtime.truman.as_mut()
+                                                {
+                                                    current.effort = Some(parsed);
+                                                }
+                                                app.config.experimental.truman_effort =
+                                                    Some(parsed);
+                                                app.chat.push_notice(&format!(
+                                                    "Truman effort set to {effort}"
+                                                ));
+                                            }
+                                            Err(error) => {
+                                                app.chat.push_error(&error.to_string());
+                                            }
+                                        }
+                                    } else {
+                                        app.chat.push_error(
+                                            "Cannot set Truman effort while the daemon is unavailable",
+                                        );
+                                    }
+                                } else if let Some(client) = runtime_deps.daemon() {
+                                    let saved = client
+                                        .post::<_, serde_json::Value>(
+                                            "/api/config/truman-effort",
+                                            &serde_json::json!({ "effort": effort.as_str() }),
+                                        )
+                                        .await;
+                                    match saved {
+                                        Ok(_) => {
+                                            app.config.experimental.truman_effort = Some(parsed);
+                                            app.chat.push_notice(&format!(
+                                                "Default Truman effort set to {effort}"
+                                            ));
+                                        }
+                                        Err(error) => app.chat.push_error(&error.to_string()),
+                                    }
+                                } else {
+                                    app.config.experimental.truman_effort = Some(parsed);
+                                    if let Err(error) = app.config.clone().save().await {
+                                        tracing::warn!("Failed to save config: {}", error);
+                                    }
+                                    app.chat.push_notice(&format!(
+                                        "Default Truman effort set to {effort}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     Some(
                         SendAction::OpenChatgptAuthUrl { url, code }
                         | SendAction::OpenCopilotAuthUrl { url, code }

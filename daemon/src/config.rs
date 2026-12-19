@@ -27,10 +27,11 @@ use super::state::DaemonState;
 use super::types::{
     ApiHealth, CopilotAuthEvent, CopilotAuthStatus, CopilotStartResponse, CopilotStatusResponse,
     JobPoolRequest, LastModelRequest, McpCreateRequest, MemoryPayload, MemorySaveRequest,
-    SkillInfoDto, SkillInstallRequest, SseHeartbeat, SshServerRequest, UiAppearanceConfig,
-    UiBrowserConfig, UiConfigResponse, UiFullConfig, UiModelsConfig, UiNativeToolsConfig,
-    UiPreferencesConfig, UiProviderConfig, UiRecapConfig, UiRemoteAccessConfig, UiSandboxConfig,
-    UiSessionsConfig, UiStreamConfig, UiSuggestionsConfig, UpdateChannelRequest,
+    SkillInfoDto, SkillInstallRequest, SseHeartbeat, SshServerRequest, TrumanEffortRequest,
+    UiAppearanceConfig, UiBrowserConfig, UiConfigResponse, UiFullConfig, UiModelsConfig,
+    UiNativeToolsConfig, UiPreferencesConfig, UiProviderConfig, UiRecapConfig,
+    UiRemoteAccessConfig, UiSandboxConfig, UiSessionsConfig, UiStreamConfig, UiSuggestionsConfig,
+    UpdateChannelRequest,
 };
 use crate::computer::proto::{AgentRequest, AgentResponse};
 
@@ -166,6 +167,11 @@ pub fn build_ui_full_config(config: &MayConfig) -> UiFullConfig {
             .experimental
             .truman_model
             .as_ref()
+            .map(ToString::to_string),
+        truman_effort: config
+            .experimental
+            .truman_effort
+            .map(may_protocol::model_selector::reasoning_effort_label)
             .map(ToString::to_string),
         max_iterations: config.max_iterations,
         browser: UiBrowserConfig {
@@ -324,6 +330,17 @@ async fn run_save_full_config(state: Arc<DaemonState>, req: UiFullConfig) -> Sky
                 trimmed
                     .parse::<ModelSelector>()
                     .map_err(bad_request_error)?,
+            )
+        };
+    }
+    if let Some(truman_effort) = &req.truman_effort {
+        let trimmed = truman_effort.trim();
+        updated.experimental.truman_effort = if trimmed.is_empty() {
+            None
+        } else {
+            Some(
+                may_protocol::model_selector::parse_reasoning_effort(trimmed)
+                    .ok_or_else(|| bad_request_error("unknown truman effort"))?,
             )
         };
     }
@@ -545,6 +562,23 @@ pub async fn set_truman_model(
     let _ = state
         .save_and_update_config(|config| {
             config.experimental.truman_model = Some(selector);
+        })
+        .await
+        .map_err(internal_error)?;
+    state.notify_ui_events(UiEventTopics::CONFIG);
+    Ok(Json(ApiHealth { ok: true }))
+}
+
+pub async fn set_truman_effort(
+    Json(req): Json<TrumanEffortRequest>,
+    State(state): State<Arc<DaemonState>>,
+) -> SkyResult<Json<ApiHealth>> {
+    let token = req.effort.trim();
+    let effort = may_protocol::model_selector::parse_reasoning_effort(token)
+        .ok_or_else(|| bad_request_error(format!("unknown truman effort '{token}'")))?;
+    let _ = state
+        .save_and_update_config(|config| {
+            config.experimental.truman_effort = Some(effort);
         })
         .await
         .map_err(internal_error)?;
@@ -1230,6 +1264,17 @@ mod tests {
         object.remove("recap");
         let saved: super::UiFullConfig = serde_json::from_value(ui).expect("deserializes");
         assert!(saved.suggestions.is_none() && saved.recap.is_none());
+    }
+
+    #[test]
+    fn full_config_carries_the_truman_effort() {
+        let mut config = MayConfig::default();
+        config.experimental.truman_effort = Some(aither_core::llm::model::ReasoningEffort::XHigh);
+        let ui = serde_json::to_value(build_ui_full_config(&config)).expect("serializes");
+        assert_eq!(ui["trumanEffort"], "xhigh");
+
+        let saved: super::UiFullConfig = serde_json::from_value(ui).expect("deserializes");
+        assert_eq!(saved.truman_effort.as_deref(), Some("xhigh"));
     }
 
     #[test]

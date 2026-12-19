@@ -300,6 +300,38 @@ impl App {
         None
     }
 
+    /// Open the effort popup for the session's main agent (`/effort`).
+    pub fn open_session_effort_select(&mut self) {
+        self.effort_select_purpose = super::EffortSelectPurpose::Session;
+        self.effort_ladder = self.effort_ladder_for_current();
+        self.effort_index = self.effort_ladder_index();
+        self.mode = AppMode::EffortSelect;
+        self.fetch_current_effort();
+    }
+
+    /// Open the same effort popup for the Truman simulator (`/truman effort`).
+    pub fn open_truman_effort_select(&mut self) {
+        let truman = self.session_runtime.truman.clone();
+        let model = truman
+            .as_ref()
+            .map(|state| state.model.clone())
+            .or_else(|| self.config.experimental.truman_model.clone());
+        let Some(model) = model else {
+            self.chat
+                .push_notice("Choose a Truman model first with `/truman model`");
+            return;
+        };
+        let effort = truman
+            .and_then(|state| state.effort)
+            .or(self.config.experimental.truman_effort)
+            .unwrap_or(may_protocol::truman::DEFAULT_TRUMAN_EFFORT);
+        self.effort_select_purpose = super::EffortSelectPurpose::Truman;
+        self.effort_ladder = self.effort_ladder_for_selector(&model);
+        self.effort_index = self
+            .effort_ladder_index_for(may_protocol::model_selector::reasoning_effort_label(effort));
+        self.mode = AppMode::EffortSelect;
+    }
+
     /// Open the model select popup to choose `experimental.truman_model`
     /// (and optionally activate `pending_prompt` right after selection).
     pub fn open_truman_model_select(&mut self, pending_prompt: Option<String>) {
@@ -409,10 +441,15 @@ impl App {
                 }
             }
             KeyCode::Enter => {
+                let purpose = std::mem::replace(
+                    &mut self.effort_select_purpose,
+                    super::EffortSelectPurpose::Session,
+                );
                 self.mode = AppMode::Chat;
-                return self.selected_effort();
+                return self.selected_effort(purpose);
             }
             KeyCode::Esc => {
+                self.effort_select_purpose = super::EffortSelectPurpose::Session;
                 self.mode = AppMode::Chat;
             }
             _ => {}
@@ -420,11 +457,13 @@ impl App {
         None
     }
 
-    /// The effort token at the highlighted rung.
-    fn selected_effort(&self) -> Option<SendAction> {
-        self.effort_ladder
-            .get(self.effort_index)
-            .map(|token| SendAction::SetEffort(Some((*token).to_string())))
+    /// The effort token at the highlighted rung, as the action its target expects.
+    fn selected_effort(&self, purpose: super::EffortSelectPurpose) -> Option<SendAction> {
+        let token = (*self.effort_ladder.get(self.effort_index)?).to_string();
+        Some(match purpose {
+            super::EffortSelectPurpose::Session => SendAction::SetEffort(Some(token)),
+            super::EffortSelectPurpose::Truman => SendAction::SetTrumanEffort(token),
+        })
     }
 
     /// Collect all unique models from config for model select.

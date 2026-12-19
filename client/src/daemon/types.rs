@@ -2383,6 +2383,9 @@ pub struct UiFullConfig {
     /// Model selector (`provider::model`) configured for experimental Truman mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truman_model: Option<String>,
+    /// Default reasoning effort configured for experimental Truman mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truman_effort: Option<String>,
     /// The turn's iteration cap.
     pub max_iterations: usize,
     /// The managed browser's settings.
@@ -2543,6 +2546,14 @@ pub struct SkillInfoDto {
 pub struct LastModelRequest {
     /// The model id.
     pub model: String,
+}
+
+/// The reasoning effort to remember as the Truman simulator default.
+#[derive(Debug, serde::Serialize, serde::Deserialize, skyzen::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TrumanEffortRequest {
+    /// The effort token (`none` through `max`, as the model's ladder serves).
+    pub effort: String,
 }
 
 /// Body of `PUT /api/config/update-channel`: the channel `may update` and the
