@@ -18,9 +18,9 @@ may-command-policy = { path = "../command-policy" }
 may-harness = { path = "../harness" }
 # The tasks.md rows stored per session.
 may-tasks = { path = "../tasks" }
-aither-agent = { version = "0.31.0", default-features = false }
-aither-core = { version = "0.31.0", default-features = false, features = ["std", "derive", "serde"] }
-aither-sandbox = { version = "0.31.0", default-features = false }
+aither-agent = { version = "0.32.0", default-features = false }
+aither-core = { version = "0.32.0", default-features = false, features = ["std", "derive", "serde"] }
+aither-sandbox = { version = "0.32.0", default-features = false }
 askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
 async-channel = { version = "2", default-features = false, features = ["std"] }
 async-io = { version = "2.6", default-features = false }

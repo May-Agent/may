@@ -49,13 +49,13 @@ may-config = { path = "config" }
 # Feature edge the release build's update channel reads.
 may-harness = { path = "harness" }
 # Aither framework
-aither-core = { version = "0.31.0", default-features = false, features = ["std", "derive", "serde"] }
-aither-agent = { version = "0.31.0", default-features = false }
-aither-sandbox = { version = "0.31.0", default-features = false }
-aither-copilot = { version = "0.31.0", default-features = false }
-aither-codex = { version = "0.31.0", default-features = false }
+aither-core = { version = "0.32.0", default-features = false, features = ["std", "derive", "serde"] }
+aither-agent = { version = "0.32.0", default-features = false }
+aither-sandbox = { version = "0.32.0", default-features = false }
+aither-copilot = { version = "0.32.0", default-features = false }
+aither-codex = { version = "0.32.0", default-features = false }
 # Exact token counts (`LanguageModel::count_text`) for the decode meter.
-aither-openai = { version = "0.31.0", default-features = false, features = ["tokenizer"] }
+aither-openai = { version = "0.32.0", default-features = false, features = ["tokenizer"] }
 
 # repo-search daemon client; the daemon refuses a client of another version,
 # so it is the version inside the v0.0.15 binary pinned in
@@ -124,7 +124,7 @@ may-tool-dist = { path = "tool-dist", features = ["test-fixtures"] }
 may-config = { path = "config", features = ["test-fixtures"] }
 may-harness = { path = "harness", features = ["testing"] }
 # Places jobs in a container or on a remote host for the memory guard's tests.
-aither-sandbox = { version = "0.31.0", default-features = false, features = ["test-util"] }
+aither-sandbox = { version = "0.32.0", default-features = false, features = ["test-util"] }
 
 [workspace.lints]
 rust.missing_docs = "warn"
@@ -259,28 +259,5 @@ inherits = "release"
 lto = "thin"
 
 [patch.crates-io]
-aither-acp = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-agent = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-attachments = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-browser = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-claude = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-cloud = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-codex = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-connectivity = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-copilot = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-core = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-dap = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-derive = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-gemini = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-mcp = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-models = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-openai = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-sandbox = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-skills = { git = "https://github.com/May-Agent/aither", branch = "main" }
-aither-webfetch = { git = "https://github.com/May-Agent/aither", branch = "main" }
-# The same git source aither-sandbox declares, so the patched `heel` shares
-# one lockfile source with it and the `shim` feature unifies across both.
-heel = { git = "https://github.com/May-Agent/heel.git", branch = "main" }
-heel-shim = { git = "https://github.com/May-Agent/heel.git", branch = "main" }
 # Preserves single `~` characters in inline text (upstream PR pending).
 streamdown-parser = { git = "https://github.com/lexoliu/streamdown-rs", branch = "fix/preserve-single-tilde" }

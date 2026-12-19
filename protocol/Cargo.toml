@@ -21,9 +21,9 @@ testing = [
 ]
 
 [dependencies]
-aither-agent = { version = "0.31.0", default-features = false }
-aither-core = { version = "0.31.0", default-features = false, features = ["std", "derive", "serde"] }
-aither-sandbox = { version = "0.31.0", default-features = false }
+aither-agent = { version = "0.32.0", default-features = false }
+aither-core = { version = "0.32.0", default-features = false, features = ["std", "derive", "serde"] }
+aither-sandbox = { version = "0.32.0", default-features = false }
 arc-swap = { version = "1", default-features = false, features = ["weak"] }
 askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
 async-channel = { version = "2", default-features = false, features = ["std"] }

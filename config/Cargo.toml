@@ -23,10 +23,10 @@ test-fixtures = []
 may-protocol = { path = "../protocol" }
 # The tasks.md line limit `[limits] tasks_lines` defaults from.
 may-tasks = { path = "../tasks" }
-aither-agent = { version = "0.31.0", default-features = false }
-aither-core = { version = "0.31.0", default-features = false, features = ["std", "derive", "serde"] }
-aither-models = { version = "0.31.0", default-features = false }
-aither-sandbox = { version = "0.31.0", default-features = false, features = ["jobserver"] }
+aither-agent = { version = "0.32.0", default-features = false }
+aither-core = { version = "0.32.0", default-features = false, features = ["std", "derive", "serde"] }
+aither-models = { version = "0.32.0", default-features = false }
+aither-sandbox = { version = "0.32.0", default-features = false, features = ["jobserver"] }
 arc-swap = { version = "1", default-features = false, features = ["weak"] }
 async-channel = { version = "2", default-features = false, features = ["std"] }
 async-fs = { version = "2.1", default-features = false }

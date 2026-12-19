@@ -4,8 +4,9 @@ version = 4
 
 [[package]]
 name = "acpsub"
-version = "0.2.0"
-source = "git+https://github.com/lexoliu/acpsub?branch=dev#966750c5293d42d07cad54582fe168d43bb959b0"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbb1e9d06ccde2d8085d7032ff81d172c4108d6057286c17f3e2b378adc89c56"
 dependencies = [
  "aither-acp",
  "aither-core",
@@ -145,8 +146,9 @@ dependencies = [
 
 [[package]]
 name = "aither-acp"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5aea2833efcbf6a59bbe8efc3a576cba0b1aed286449df3d2ccc266ecad7cd53"
 dependencies = [
  "async-channel",
  "async-process",
@@ -162,8 +164,9 @@ dependencies = [
 
 [[package]]
 name = "aither-agent"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01b5ae74e2653cd833d8f2b05f8748ec3d706a7e0e232c293fd50268d76400ad"
 dependencies = [
  "aither-attachments",
  "aither-connectivity",
@@ -198,8 +201,9 @@ dependencies = [
 
 [[package]]
 name = "aither-attachments"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0e2b063dd4dd4cdcef918e33935704d91edf87e856813d6074bc27cf163cf7d"
 dependencies = [
  "async-fs",
  "const-hex",
@@ -211,8 +215,9 @@ dependencies = [
 
 [[package]]
 name = "aither-browser"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b6ccad6965de4328bd51dc03935ea4ec2398bf3edacd143d1179bc909184155"
 dependencies = [
  "aither-core",
  "askama 0.16.1",
@@ -224,8 +229,9 @@ dependencies = [
 
 [[package]]
 name = "aither-claude"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fa9a43ef2cc0db4b1d9ab0e5df725b865b54b9ea4b42353020d40334214ecbc"
 dependencies = [
  "aither-core",
  "aither-models",
@@ -244,8 +250,9 @@ dependencies = [
 
 [[package]]
 name = "aither-cloud"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54fe01a21c8c502e9ff5e5d5ad3b6394ca09ae7ab98b9b76c4aa57d49611019b"
 dependencies = [
  "aither-claude",
  "aither-codex",
@@ -263,8 +270,9 @@ dependencies = [
 
 [[package]]
 name = "aither-codex"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8430443f7327f0aa74703855299d39161a0bb5ad80fb7ea2d74bac53bf95a554"
 dependencies = [
  "aither-core",
  "aither-models",
@@ -287,8 +295,9 @@ dependencies = [
 
 [[package]]
 name = "aither-connectivity"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce4e7463bfc9886ea58986c604dafbd659273b0a6beec9de2cbf35486fdb8726"
 dependencies = [
  "async-broadcast",
  "async-channel",
@@ -312,8 +321,9 @@ dependencies = [
 
 [[package]]
 name = "aither-copilot"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51d0a4b1529c997a6f39218782d8f39d0acc4631c7a3b0d19e3e674a1404b915"
 dependencies = [
  "aither-core",
  "aither-models",
@@ -333,8 +343,9 @@ dependencies = [
 
 [[package]]
 name = "aither-core"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dd194714751a8052046b51989ab1450b3912aa41edd518fe2c864e272a2f601"
 dependencies = [
  "aither-derive",
  "askama 0.16.1",
@@ -361,8 +372,9 @@ dependencies = [
 
 [[package]]
 name = "aither-dap"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d45738288f64416c22c46988e2a903b7bbeb92e8bc53113e0c67ffd07994bf5"
 dependencies = [
  "aither-core",
  "askama 0.16.1",
@@ -382,8 +394,9 @@ dependencies = [
 
 [[package]]
 name = "aither-derive"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82a2e65ab5027d029f35dc78d969d5ed1e7c8ff3c850922f6967f0d6a0ae6e0b"
 dependencies = [
  "convert_case 0.12.0",
  "proc-macro2",
@@ -394,8 +407,9 @@ dependencies = [
 
 [[package]]
 name = "aither-gemini"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d962293c3b0bdb1669330568f7b4a215a97db6f2692d10f276bc8343d5b4507"
 dependencies = [
  "aither-attachments",
  "aither-core",
@@ -419,8 +433,9 @@ dependencies = [
 
 [[package]]
 name = "aither-mcp"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7aec1452a1b409545ccf62e02fef796987b13f0a462a0a3be813620a0f66df4b"
 dependencies = [
  "aither-core",
  "arc-swap",
@@ -443,8 +458,9 @@ dependencies = [
 
 [[package]]
 name = "aither-models"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac09371911d61ab16131879f081b6828a423b0d3d16ef5a091cff003877b3c91"
 dependencies = [
  "aither-core",
  "serde",
@@ -453,8 +469,9 @@ dependencies = [
 
 [[package]]
 name = "aither-openai"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "892def09ee613f599e8751bb8bf48ddaf7665df377949eab3c03494dd3e3594a"
 dependencies = [
  "aither-attachments",
  "aither-core",
@@ -478,8 +495,9 @@ dependencies = [
 
 [[package]]
 name = "aither-sandbox"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43c9513a35175daf9ac5a4db3deb5c937394c428ad968fdef7314d3048e74f6c"
 dependencies = [
  "aither-connectivity",
  "aither-core",
@@ -530,8 +548,9 @@ dependencies = [
 
 [[package]]
 name = "aither-skills"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c2e2cbcf8786ae96062b36c8eeb6cda7bf93bc37e78c742e12c112f3b5b6e44"
 dependencies = [
  "async-fs",
  "futures-lite",
@@ -542,8 +561,9 @@ dependencies = [
 
 [[package]]
 name = "aither-webfetch"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#1bda9185a20c3e9824f28fdc7a249fdf2b4365a4"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf51891e72ac88c64a2cf8c8227d06036f069e6d76738cf43642edab73ccb110"
 dependencies = [
  "aither-core",
  "askama 0.16.1",
@@ -2925,7 +2945,7 @@ checksum = "263c0ccfc6b3b6a93e959edad4f985779e76c0b36dbb2e13e3d27c690974adf1"
 dependencies = [
  "cfg-if",
  "libc",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "windows-sys 0.61.2",
 ]
 
@@ -3935,7 +3955,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.58.0",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -4113,7 +4133,8 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "heel"
 version = "0.10.9"
-source = "git+https://github.com/May-Agent/heel.git?branch=main#b6605905408d8cef43440f2e1f927730032a7a03"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8bb61a738f552b42cd72820e8138a94275fe5aa816851f89cbcfb200567a892"
 dependencies = [
  "askama 0.12.1",
  "async-channel",
@@ -4156,7 +4177,8 @@ dependencies = [
 [[package]]
 name = "heel-shim"
 version = "0.2.0"
-source = "git+https://github.com/May-Agent/heel.git?branch=main#50d36cf106adbd47f5fc06af99b4811378cb4581"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39b2c8c1f721cc6530ad46e763056e2f5c27f6cf02bbe6f14fac3bba672c1dbe"
 dependencies = [
  "blocking",
  "clap",
@@ -4632,7 +4654,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.58.0",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -8667,7 +8689,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.3",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -8706,7 +8728,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tracing",
  "windows-sys 0.61.2",
 ]

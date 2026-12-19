@@ -28,9 +28,9 @@ may-harness = { path = "../harness" }
 may-providers = { path = "../providers" }
 # The tasks.md rows the sidebar lists.
 may-tasks = { path = "../tasks" }
-aither-agent = { version = "0.31.0", default-features = false }
-aither-core = { version = "0.31.0", default-features = false, features = ["std", "derive", "serde"] }
-aither-sandbox = { version = "0.31.0", default-features = false }
+aither-agent = { version = "0.32.0", default-features = false }
+aither-core = { version = "0.32.0", default-features = false, features = ["std", "derive", "serde"] }
+aither-sandbox = { version = "0.32.0", default-features = false }
 arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
 askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
 async-channel = { version = "2", default-features = false, features = ["std"] }
@@ -65,7 +65,7 @@ thiserror = { version = "2", default-features = false, features = ["std"] }
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "rt-multi-thread"] }
 toml = { version = "1.2", default-features = false, features = ["parse", "display", "serde"] }
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
-aither-models = { version = "0.31.0", default-features = false }
+aither-models = { version = "0.32.0", default-features = false }
 fastrand = { version = "2", default-features = false, features = ["std"] }
 shlex = { version = "2.0.1", default-features = false, features = ["std"] }
 shell-words = { version = "1.1", default-features = false, features = ["std"] }

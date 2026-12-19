@@ -21,7 +21,7 @@ testing = []
 may-protocol = { path = "../protocol" }
 # `StreamCodec` and the `MayConfig` the computer agent reads.
 may-config = { path = "../config" }
-aither-core = { version = "0.31.0", default-features = false, features = ["std", "derive", "serde"] }
+aither-core = { version = "0.32.0", default-features = false, features = ["std", "derive", "serde"] }
 askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
 arc-swap = { version = "1", default-features = false }
 ahash = { version = "0.8.13", default-features = false, features = ["std", "runtime-rng"] }
