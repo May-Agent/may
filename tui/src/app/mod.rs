@@ -6422,6 +6422,27 @@ pub enum EffortSelectPurpose {
     Truman,
 }
 
+/// Truman state to patch after choosing a simulator model, or `None` when
+/// Truman is inactive and only the configured default changes.
+#[must_use]
+pub fn truman_model_patch_state(
+    active: Option<&may_protocol::truman::TrumanModeState>,
+    pending_prompt: Option<&str>,
+    model: may_protocol::model_selector::ModelSelector,
+) -> Option<may_protocol::truman::TrumanModeState> {
+    if let Some(prompt) = pending_prompt {
+        return Some(may_protocol::truman::TrumanModeState {
+            prompt: prompt.to_string(),
+            model,
+            effort: None,
+        });
+    }
+    active.map(|active| may_protocol::truman::TrumanModeState {
+        model,
+        ..active.clone()
+    })
+}
+
 /// What selecting a model in `AppMode::ModelSelect` configures.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ModelSelectPurpose {
@@ -6796,6 +6817,7 @@ mod tests {
         App, AppEvent, Attachment, ClipboardPasteResult, EffortSelectPurpose, KeyCode,
         KeyModifiers, MayConfig, MessageRole, STATUS_TEXT_ALREADY_ATTACHED, STATUS_TEXT_ATTACHED,
         STATUS_TEXT_ATTACHED_REPASTE, SendAction, TextManager, TimedEvent, pasted_text,
+        truman_model_patch_state,
     };
     use super::{AppMode, ConfigEditMode, same_click_spot, utf8_complete_len};
     use crate::ui::chat::ChatElement;
@@ -8702,6 +8724,37 @@ mod tests {
         app.handle_key(KeyCode::Char('f'), KeyModifiers::CONTROL)
             .expect("key");
         assert!(!app.new_year.animating());
+    }
+
+    #[test]
+    fn truman_model_patch_state_switches_only_the_simulator_model() {
+        let model = "openai::gpt-5"
+            .parse::<may_protocol::model_selector::ModelSelector>()
+            .expect("selector");
+        assert_eq!(
+            truman_model_patch_state(None, Some("A simulated world"), model.clone()),
+            Some(may_protocol::truman::TrumanModeState {
+                prompt: "A simulated world".to_string(),
+                model: model.clone(),
+                effort: None,
+            })
+        );
+
+        let active = may_protocol::truman::TrumanModeState {
+            prompt: "A simulated world".to_string(),
+            model: "anthropic::claude-test"
+                .parse::<may_protocol::model_selector::ModelSelector>()
+                .expect("selector"),
+            effort: Some(aither_core::llm::model::ReasoningEffort::High),
+        };
+        assert_eq!(
+            truman_model_patch_state(Some(&active), None, model.clone()),
+            Some(may_protocol::truman::TrumanModeState {
+                model: model.clone(),
+                ..active
+            })
+        );
+        assert_eq!(truman_model_patch_state(None, None, model), None);
     }
 
     async fn effort_app(dir: &std::path::Path) -> App {

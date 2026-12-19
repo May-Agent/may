@@ -85,7 +85,7 @@ async fn call(
 }
 
 #[tokio::test]
-async fn a_truman_patch_carries_effort_and_remembers_explicit_choices() {
+async fn a_truman_patch_carries_session_choices_and_remembers_them_as_defaults() {
     let state = state().await;
     seed(&state).await;
     let router = build_router(state.clone(), DaemonMode::Rest, SocketOwner);
@@ -104,6 +104,7 @@ async fn a_truman_patch_carries_effort_and_remembers_explicit_choices() {
     .await;
     assert_eq!(status, StatusCode::OK, "patch body: {body}");
     assert!(body["runtime"]["truman"].get("effort").is_none());
+    assert!(state.config_snapshot().experimental.truman_model.is_none());
     assert!(state.config_snapshot().experimental.truman_effort.is_none());
 
     let (status, body) = call(
@@ -115,26 +116,126 @@ async fn a_truman_patch_carries_effort_and_remembers_explicit_choices() {
                 "prompt": "A simulated world",
                 "model": "openai::gpt-5",
                 "effort": "high"
-            }
+            },
+            "rememberTrumanEffort": true
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "patch body: {body}");
     assert_eq!(body["runtime"]["truman"]["effort"].as_str(), Some("high"));
+    assert_eq!(
+        state.config_snapshot().experimental.truman_effort,
+        Some(aither_core::llm::model::ReasoningEffort::High)
+    );
+    assert!(state.config_snapshot().experimental.truman_model.is_none());
+
+    let (status, body) = call(
+        &router,
+        "PATCH",
+        &format!("/api/sessions/{SESSION}"),
+        Some(json!({
+            "truman": {
+                "prompt": "A simulated world",
+                "model": "anthropic::claude-test",
+                "effort": "high"
+            },
+            "rememberTrumanModel": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "patch body: {body}");
+    assert_eq!(
+        body["runtime"]["truman"]["model"].as_str(),
+        Some("anthropic::claude-test")
+    );
     let truman = state
         .db()
         .session_truman(SESSION)
         .await
         .expect("read truman")
         .expect("truman row");
+    assert_eq!(truman.model.to_string(), "anthropic::claude-test");
     assert_eq!(
         truman.effort,
         Some(aither_core::llm::model::ReasoningEffort::High)
     );
     assert_eq!(
+        state
+            .config_snapshot()
+            .experimental
+            .truman_model
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("anthropic::claude-test")
+    );
+    assert_eq!(
         state.config_snapshot().experimental.truman_effort,
         Some(aither_core::llm::model::ReasoningEffort::High)
     );
+
+    let (status, body) = call(
+        &router,
+        "PATCH",
+        &format!("/api/sessions/{SESSION}"),
+        Some(json!({
+            "truman": {
+                "prompt": "A simulated world",
+                "model": "openai::gpt-5",
+                "effort": "medium"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "patch body: {body}");
+    assert_eq!(
+        body["runtime"]["truman"]["model"].as_str(),
+        Some("openai::gpt-5")
+    );
+    assert_eq!(
+        state
+            .config_snapshot()
+            .experimental
+            .truman_model
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("anthropic::claude-test")
+    );
+    assert_eq!(
+        state.config_snapshot().experimental.truman_effort,
+        Some(aither_core::llm::model::ReasoningEffort::High)
+    );
+}
+
+#[tokio::test]
+async fn remember_truman_defaults_require_a_truman_value() {
+    let state = state().await;
+    seed(&state).await;
+    let router = build_router(state.clone(), DaemonMode::Rest, SocketOwner);
+
+    for patch in [
+        json!({ "rememberTrumanModel": true }),
+        json!({ "rememberTrumanEffort": true }),
+        json!({ "truman": null, "rememberTrumanModel": true }),
+        json!({ "truman": null, "rememberTrumanEffort": true }),
+        json!({
+            "truman": {
+                "prompt": "A simulated world",
+                "model": "openai::gpt-5"
+            },
+            "rememberTrumanEffort": true
+        }),
+    ] {
+        let (status, _) = call(
+            &router,
+            "PATCH",
+            &format!("/api/sessions/{SESSION}"),
+            Some(patch),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 }
 
 #[tokio::test]

@@ -44,6 +44,7 @@ import { cn } from '@/lib/utils';
 import { isTurnStop } from '@/lib/turnStop';
 import { formatGroupTime, startsGroup } from '@/lib/chat/time';
 import { chatRows, type ChatRow } from '@/lib/chat/rows';
+import { trumanModelPatchState } from '@/lib/truman';
 import { TrumanEffortPicker } from './TrumanEffortPicker';
 
 const STICKY_BOTTOM_THRESHOLD_PX = 48;
@@ -500,6 +501,7 @@ export function ChatView({ sessionId }: { sessionId: string }) {
                     if (truman) {
                       await updateSession(target.sessionId, {
                         truman: { ...truman, effort },
+                        rememberTrumanEffort: true,
                       });
                       toast.info(`Truman effort set to ${effort}`);
                     } else {
@@ -538,6 +540,7 @@ export function ChatView({ sessionId }: { sessionId: string }) {
                       ...(config?.fullConfig.models.advanced ?? []).map((m) => m.split('#')[0]),
                       ...(config?.fullConfig.models.balanced ?? []).map((m) => m.split('#')[0]),
                       ...(config?.fullConfig.models.fast ?? []).map((m) => m.split('#')[0]),
+                      effectiveRuntime?.truman?.model,
                       active.model,
                     ].filter((m): m is string => typeof m === 'string' && m.length > 0),
                   ),
@@ -545,23 +548,37 @@ export function ChatView({ sessionId }: { sessionId: string }) {
                   <Button
                     key={model}
                     size="sm"
-                    variant={config?.fullConfig.trumanModel === model ? 'default' : 'outline'}
+                    variant={
+                      (effectiveRuntime?.truman?.model ?? config?.fullConfig.trumanModel) === model
+                        ? 'default'
+                        : 'outline'
+                    }
                     disabled={trumanPickerSaving}
                     onClick={() => {
                       const target = trumanPicker;
                       setTrumanPickerSaving(true);
                       void (async () => {
                         try {
-                          await setTrumanModel(model);
-                          await refreshConfig();
-                          if (target.pendingPrompt) {
+                          const patchState = trumanModelPatchState(
+                            effectiveRuntime?.truman,
+                            target.pendingPrompt,
+                            model,
+                          );
+                          if (patchState) {
                             await updateSession(target.sessionId, {
-                              truman: { prompt: target.pendingPrompt, model },
+                              truman: patchState,
+                              rememberTrumanModel: true,
                             });
-                            toast.info(`Truman mode on (${model}): ${target.pendingPrompt}`);
+                            if (target.pendingPrompt) {
+                              toast.info(`Truman mode on (${model}): ${target.pendingPrompt}`);
+                            } else {
+                              toast.info(`Truman model set to ${model}`);
+                            }
                           } else {
-                            toast.info(`Truman model set to ${model}`);
+                            await setTrumanModel(model);
+                            toast.info(`Default Truman model set to ${model}`);
                           }
+                          await refreshConfig();
                           setTrumanPicker(null);
                         } catch (err) {
                           toast.error(err instanceof Error ? err.message : String(err));
