@@ -1014,6 +1014,7 @@ fn render_model_select_popup(frame: &mut Frame, area: Rect, app: &App) {
     let label = match app.model_select_purpose {
         crate::app::ModelSelectPurpose::SessionModel => "Select Model",
         crate::app::ModelSelectPurpose::TrumanModel { .. } => "Select Truman Model",
+        crate::app::ModelSelectPurpose::FusionSidekick => "Select Fusion Sidekick Model",
     };
     let title = if app.model_select_query.is_empty() {
         format!("{label} ({})", app.model_select_list.len())
@@ -1051,8 +1052,8 @@ fn render_model_select_popup(frame: &mut Frame, area: Rect, app: &App) {
         0
     };
 
-    let fallback_model = app.config.last_model.as_ref().map(ToString::to_string);
-    let current_model = app.current_model.as_deref().or(fallback_model.as_deref());
+    let current_model = app.model_select_current();
+    let current_model = current_model.as_deref();
     let provider_style = Style::default().fg(Color::DarkGray);
     let mut items: Vec<ListItem> = filtered
         .iter()
