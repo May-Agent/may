@@ -158,8 +158,8 @@ impl SlashCommand {
             ),
             Self::Fusion => (
                 "/fusion",
-                "[provider::model|off]",
-                "Toggle experimental fusion mode (frontier lead + persistent sidekick)",
+                "[provider::model|model|off]",
+                "Toggle experimental fusion mode or pick its sidekick model",
             ),
             Self::Truman => (
                 "/truman",

@@ -262,6 +262,69 @@ impl App {
         self.tier_picker_loading = false;
     }
 
+    /// Seed the shared model-select state with the configured entries, the
+    /// remembered catalog and a live catalog refresh.
+    fn seed_model_select(&mut self, purpose: super::ModelSelectPurpose) {
+        self.model_select_purpose = purpose;
+        self.model_select_list = self.collect_all_models();
+        // Seed with the catalog remembered from the last fetch so a
+        // warm open paints the full list at once; the in-flight
+        // refresh below re-merges whatever changed meanwhile.
+        let catalog = std::mem::take(&mut self.model_catalog);
+        self.merge_model_select_models(catalog);
+        self.model_select_rx = self.fetch_provider_models();
+        self.model_select_query.clear();
+        self.model_select_index = 0;
+    }
+
+    /// The model the current picker purpose treats as its existing selection.
+    #[must_use]
+    pub fn model_select_current(&self) -> Option<String> {
+        match &self.model_select_purpose {
+            super::ModelSelectPurpose::SessionModel => self
+                .current_model
+                .clone()
+                .or_else(|| self.config.last_model.as_ref().map(ToString::to_string)),
+            super::ModelSelectPurpose::TrumanModel { .. } => self
+                .session_runtime
+                .truman
+                .as_ref()
+                .map(|truman| truman.model.to_string())
+                .or_else(|| {
+                    self.config
+                        .experimental
+                        .truman_model
+                        .as_ref()
+                        .map(ToString::to_string)
+                }),
+            super::ModelSelectPurpose::FusionSidekick => self
+                .session_runtime
+                .execution_mode
+                .sidekick_model()
+                .map(ToString::to_string)
+                .or_else(|| {
+                    self.config
+                        .experimental
+                        .fusion_sidekick_model
+                        .as_ref()
+                        .map(ToString::to_string)
+                }),
+        }
+    }
+
+    /// Highlight the purpose's existing selection, inserting it when the
+    /// configured tiers and provider catalog do not carry it.
+    fn highlight_model_select_current(&mut self) {
+        if let Some(current) = self.model_select_current() {
+            self.model_select_index = if let Some(index) = self.model_select_position(&current) {
+                index
+            } else {
+                self.model_select_list.insert(0, current);
+                0
+            };
+        }
+    }
+
     /// Open the model select popup, optionally pre-narrowed by `query`.
     ///
     /// `/model` (an empty `query`) opens the picker with the highlight on
@@ -271,30 +334,15 @@ impl App {
     /// the picker with `query` already in the search line, narrowing
     /// further as the catalog fetch lands.
     pub fn open_model_select(&mut self, query: &str) -> Option<SendAction> {
-        self.model_select_purpose = super::ModelSelectPurpose::SessionModel;
-        self.model_select_list = self.collect_all_models();
-        // Seed with the catalog remembered from the last fetch so a
-        // warm open paints the full list at once; the in-flight
-        // refresh below re-merges whatever changed meanwhile.
-        let catalog = std::mem::take(&mut self.model_catalog);
-        self.merge_model_select_models(catalog);
-        self.model_select_rx = self.fetch_provider_models();
+        self.seed_model_select(super::ModelSelectPurpose::SessionModel);
 
         if let Some(selector) = resolve_model_query(&self.model_select_list, query) {
-            self.model_select_query.clear();
             return Some(SendAction::SwitchModel(selector));
         }
 
         self.model_select_query = query.to_string();
-        self.model_select_index = 0;
         if query.is_empty() {
-            let fallback_model = self.config.last_model.as_ref().map(ToString::to_string);
-            let current = self.current_model.as_deref().or(fallback_model.as_deref());
-            if let Some(current) = current
-                && let Some(idx) = self.model_select_position(current)
-            {
-                self.model_select_index = idx;
-            }
+            self.highlight_model_select_current();
         }
         self.mode = AppMode::ModelSelect;
         None
@@ -335,34 +383,25 @@ impl App {
     /// Open the model select popup to choose the Truman simulator model
     /// (and optionally activate `pending_prompt` right after selection).
     pub fn open_truman_model_select(&mut self, pending_prompt: Option<String>) {
-        self.model_select_purpose = super::ModelSelectPurpose::TrumanModel { pending_prompt };
-        self.model_select_list = self.collect_all_models();
-        let catalog = std::mem::take(&mut self.model_catalog);
-        self.merge_model_select_models(catalog);
-        self.model_select_rx = self.fetch_provider_models();
-        self.model_select_query.clear();
-        self.model_select_index = 0;
-        if let Some(current) = self
-            .session_runtime
-            .truman
-            .as_ref()
-            .map(|truman| truman.model.to_string())
-            .or_else(|| {
-                self.config
-                    .experimental
-                    .truman_model
-                    .as_ref()
-                    .map(ToString::to_string)
-            })
-        {
-            if self.model_select_position(&current).is_none() {
-                self.model_select_list.insert(0, current.clone());
-            }
-            if let Some(idx) = self.model_select_position(&current) {
-                self.model_select_index = idx;
-            }
+        self.seed_model_select(super::ModelSelectPurpose::TrumanModel { pending_prompt });
+        self.highlight_model_select_current();
+        self.mode = AppMode::ModelSelect;
+    }
+
+    /// Open the model select popup to choose Fusion mode's sidekick model,
+    /// optionally pre-narrowed by `query`. A query resolving to one selector
+    /// configures Fusion at once, like pressing Enter in the picker.
+    pub fn open_fusion_model_select(&mut self, query: &str) -> Option<SendAction> {
+        self.seed_model_select(super::ModelSelectPurpose::FusionSidekick);
+        if let Some(selector) = resolve_model_query(&self.model_select_list, query) {
+            return Some(SendAction::ToggleFusion(Some(selector)));
+        }
+        self.model_select_query = query.to_string();
+        if query.is_empty() {
+            self.highlight_model_select_current();
         }
         self.mode = AppMode::ModelSelect;
+        None
     }
 
     /// Handle key in model select popup. Typing narrows the list; `j`/`k`
@@ -405,6 +444,9 @@ impl App {
                                 model,
                                 pending_prompt,
                             })
+                        }
+                        super::ModelSelectPurpose::FusionSidekick => {
+                            Some(SendAction::ToggleFusion(Some(model)))
                         }
                     };
                 }

@@ -4994,7 +4994,7 @@ impl App {
             SlashCommand::Compact => Some(SendAction::Compact(None)),
             SlashCommand::Recap => Some(SendAction::Recap),
             SlashCommand::Orchestrator => Some(SendAction::ToggleOrchestrator),
-            SlashCommand::Fusion => Some(SendAction::ToggleFusion(None)),
+            SlashCommand::Fusion => self.fusion_toggle_or_picker(),
             SlashCommand::Yolo => Some(SendAction::ToggleYolo),
             SlashCommand::MemoryOff => Some(SendAction::MemoryOff),
             SlashCommand::Sleep => Some(SendAction::Sleep),
@@ -5318,6 +5318,19 @@ impl App {
         })
     }
 
+    /// Run Fusion's bare-command behavior: an active session leaves Fusion,
+    /// a configured default enables it directly, and otherwise the sidekick
+    /// model picker supplies the missing choice.
+    fn fusion_toggle_or_picker(&mut self) -> Option<SendAction> {
+        if self.session_runtime.execution_mode.is_fusion()
+            || self.config.experimental.fusion_sidekick_model.is_some()
+        {
+            return Some(SendAction::ToggleFusion(None));
+        }
+        self.open_fusion_model_select("");
+        None
+    }
+
     /// Prepare a message for sending, returning the action.
     fn prepare_message(&mut self, delivery_mode: PendingUserMessageMode) -> Option<SendAction> {
         // Without a configured model a message can never reach an agent —
@@ -5374,8 +5387,22 @@ impl App {
             && (rest.is_empty() || rest.starts_with(char::is_whitespace))
         {
             let arg = rest.trim();
-            let arg = (!arg.is_empty()).then(|| arg.to_string());
-            return Some(SendAction::ToggleFusion(arg));
+            if arg.is_empty() {
+                return self.fusion_toggle_or_picker();
+            }
+            if arg.eq_ignore_ascii_case("model") {
+                return self.open_fusion_model_select("");
+            }
+            if arg.eq_ignore_ascii_case("off") || arg.eq_ignore_ascii_case("standard") {
+                return Some(SendAction::ToggleFusion(Some(arg.to_ascii_lowercase())));
+            }
+            if arg
+                .parse::<may_protocol::model_selector::ModelSelector>()
+                .is_ok()
+            {
+                return Some(SendAction::ToggleFusion(Some(arg.to_string())));
+            }
+            return self.open_fusion_model_select(arg);
         }
         if let Some(rest) = trimmed.strip_prefix(SlashCommand::Truman.name())
             && attachments.is_empty()
@@ -6454,6 +6481,8 @@ pub enum ModelSelectPurpose {
         /// Truman mode premise prompt to activate immediately once the model is chosen.
         pending_prompt: Option<String>,
     },
+    /// Choose the companion sidekick model Fusion mode runs on.
+    FusionSidekick,
 }
 
 /// Actions returned by event handling.
@@ -6483,7 +6512,7 @@ pub enum SendAction {
     Recap,
     /// Flip the session's orchestrator execution mode.
     ToggleOrchestrator,
-    /// Toggle or configure Fusion execution mode (`/fusion [provider::model|off]`).
+    /// Toggle or configure Fusion execution mode (`/fusion [provider::model|model|off]`).
     ToggleFusion(Option<String>),
     /// Enable experimental Truman mode with `prompt` and `model`.
     EnableTruman {
@@ -6815,9 +6844,9 @@ fn open_sandbox_dir(dir: &std::path::Path) -> Result<(), String> {
 mod tests {
     use super::{
         App, AppEvent, Attachment, ClipboardPasteResult, EffortSelectPurpose, KeyCode,
-        KeyModifiers, MayConfig, MessageRole, STATUS_TEXT_ALREADY_ATTACHED, STATUS_TEXT_ATTACHED,
-        STATUS_TEXT_ATTACHED_REPASTE, SendAction, TextManager, TimedEvent, pasted_text,
-        truman_model_patch_state,
+        KeyModifiers, MayConfig, MessageRole, ModelSelectPurpose, STATUS_TEXT_ALREADY_ATTACHED,
+        STATUS_TEXT_ATTACHED, STATUS_TEXT_ATTACHED_REPASTE, SendAction, TextManager, TimedEvent,
+        pasted_text, truman_model_patch_state,
     };
     use super::{AppMode, ConfigEditMode, same_click_spot, utf8_complete_len};
     use crate::ui::chat::ChatElement;
@@ -6834,6 +6863,7 @@ mod tests {
             }
         }
 
+        let _ = executor_core::try_init_global_executor(executor_core::tokio::TokioGlobal);
         let mut sessions = SessionManager::at(dir.to_path_buf())
             .await
             .expect("session manager");
@@ -8792,6 +8822,124 @@ mod tests {
         assert!(matches!(app.mode, crate::AppMode::Chat));
         assert_eq!(app.current_effort.as_deref(), Some("medium"));
         assert_eq!(app.effective_effort(), "medium");
+    }
+
+    #[tokio::test]
+    async fn fusion_without_a_default_opens_the_sidekick_model_picker() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _) = app_with_session(dir.path()).await;
+        app.input = "/fusion".to_string();
+        app.cursor = app.input.len();
+
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        assert!(matches!(app.mode, crate::AppMode::ModelSelect));
+        assert_eq!(app.model_select_purpose, ModelSelectPurpose::FusionSidekick);
+
+        let screen = session_screen(&mut app).join("\n");
+        assert!(screen.contains("Select Fusion Sidekick Model"), "{screen}");
+
+        match press(&mut app, KeyCode::Enter) {
+            Some(SendAction::ToggleFusion(Some(model))) => {
+                assert_eq!(model, "anthropic::claude-test");
+            }
+            other => panic!("Enter must enable Fusion with the highlighted model, got {other:?}"),
+        }
+        assert!(matches!(app.mode, crate::AppMode::Chat));
+    }
+
+    #[tokio::test]
+    async fn fusion_palette_command_without_a_default_opens_the_picker() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _) = app_with_session(dir.path()).await;
+
+        assert!(
+            app.execute_slash_command(crate::slash::SlashCommand::Fusion)
+                .is_none()
+        );
+        assert!(matches!(app.mode, crate::AppMode::ModelSelect));
+        assert_eq!(app.model_select_purpose, ModelSelectPurpose::FusionSidekick);
+    }
+
+    #[tokio::test]
+    async fn fusion_with_a_default_keeps_the_direct_toggle() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _) = app_with_session(dir.path()).await;
+        app.config.experimental.fusion_sidekick_model = Some(
+            "anthropic::claude-test"
+                .parse::<may_protocol::model_selector::ModelSelector>()
+                .expect("selector"),
+        );
+        app.input = "/fusion".to_string();
+        app.cursor = app.input.len();
+
+        match press(&mut app, KeyCode::Enter) {
+            Some(SendAction::ToggleFusion(None)) => {}
+            other => panic!("a configured default must keep the direct toggle, got {other:?}"),
+        }
+        assert!(matches!(app.mode, crate::AppMode::Chat));
+    }
+
+    #[tokio::test]
+    async fn fusion_model_opens_the_picker_even_with_a_default() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _) = app_with_session(dir.path()).await;
+        app.config.experimental.fusion_sidekick_model = Some(
+            "anthropic::claude-test"
+                .parse::<may_protocol::model_selector::ModelSelector>()
+                .expect("selector"),
+        );
+        app.input = "/fusion model".to_string();
+        app.cursor = app.input.len();
+
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        assert!(matches!(app.mode, crate::AppMode::ModelSelect));
+        assert_eq!(app.model_select_purpose, ModelSelectPurpose::FusionSidekick);
+        assert_eq!(
+            app.model_select_current().as_deref(),
+            Some("anthropic::claude-test")
+        );
+    }
+
+    #[tokio::test]
+    async fn active_fusion_bare_command_toggles_off() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _) = app_with_session(dir.path()).await;
+        app.session_runtime.execution_mode = may_protocol::execution_mode::ExecutionMode::Fusion {
+            sidekick_model: "anthropic::claude-test"
+                .parse::<may_protocol::model_selector::ModelSelector>()
+                .expect("selector"),
+        };
+        app.input = "/fusion".to_string();
+        app.cursor = app.input.len();
+
+        match press(&mut app, KeyCode::Enter) {
+            Some(SendAction::ToggleFusion(None)) => {}
+            other => panic!("active Fusion must toggle off, got {other:?}"),
+        }
+        assert!(matches!(app.mode, crate::AppMode::Chat));
+    }
+
+    #[tokio::test]
+    async fn fusion_selector_arguments_stay_direct_and_queries_use_the_picker() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _) = app_with_session(dir.path()).await;
+        app.input = "/fusion anthropic::claude-other".to_string();
+        app.cursor = app.input.len();
+        match press(&mut app, KeyCode::Enter) {
+            Some(SendAction::ToggleFusion(Some(model))) => {
+                assert_eq!(model, "anthropic::claude-other");
+            }
+            other => panic!("an explicit selector must reach the daemon directly, got {other:?}"),
+        }
+
+        app.input = "/fusion claude".to_string();
+        app.cursor = app.input.len();
+        match press(&mut app, KeyCode::Enter) {
+            Some(SendAction::ToggleFusion(Some(model))) => {
+                assert_eq!(model, "anthropic::claude-test");
+            }
+            other => panic!("a lone query hit must select like the model picker, got {other:?}"),
+        }
     }
 
     #[tokio::test]

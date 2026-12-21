@@ -1603,7 +1603,8 @@ pub struct ExperimentalConfig {
     #[serde(default)]
     pub execution_mode: DefaultExecutionMode,
     /// Companion sidekick `provider::model` selector used when `execution_mode = "fusion"`
-    /// and as the default when toggling `/fusion` without an explicit model argument.
+    /// and as the default when toggling `/fusion` or the initial selection in
+    /// the `/fusion model` picker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fusion_sidekick_model: Option<ModelSelector>,
     /// Model `provider::model` selector used by the hidden Truman simulator agent in `/truman` mode.
