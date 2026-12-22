@@ -86,7 +86,7 @@ runs:
         if [ "${{ runner.os }}" = "Linux" ]; then
           strip_line=$'strip = "debuginfo"\n'
         fi
-        for pkg in may-agent may-agent-core may-client may-command-policy may-config may-container-image may-daemon may-db may-git-forge may-harness may-media may-patch may-protocol may-providers may-repo-search may-tasks may-tool-dist may-tui; do
+        for pkg in may-agent may-agent-core may-client may-command-policy may-config may-container-image may-daemon may-db may-git-forge may-harness may-media may-patch may-protocol may-providers may-quotio may-repo-search may-tasks may-tool-dist may-tui; do
           printf '[profile.dev.package.%s]\ndebug = 0\ncodegen-units = 16\n%s[profile.test.package.%s]\ndebug = 0\ncodegen-units = 16\n%s' "$pkg" "$strip_line" "$pkg" "$strip_line" >> "${cargo_home}/config.toml"
         done
     # Drop any leftover scratch directory before test runs.
