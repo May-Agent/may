@@ -16,10 +16,10 @@ path = "src/bin/may/main.rs"
 dist = true
 
 [workspace]
-members = [".", "agent-core", "daemon", "tasks", "patch", "container-image", "protocol", "tool-dist", "config", "command-policy", "media", "harness", "db", "providers", "client", "tui", "repo-search", "git-forge"]
+members = [".", "agent-core", "daemon", "tasks", "patch", "container-image", "protocol", "tool-dist", "config", "command-policy", "media", "harness", "db", "providers", "client", "tui", "repo-search", "git-forge", "quotio"]
 # `cargo build` also builds the `tasks` and `apply_patch` binaries (`may-hashline`
 # lives in its own `hashline/` workspace so main-workspace edits never compile it).
-default-members = [".", "agent-core", "daemon", "tasks", "patch", "container-image", "protocol", "tool-dist", "config", "command-policy", "media", "harness", "db", "providers", "client", "tui", "repo-search", "git-forge"]
+default-members = [".", "agent-core", "daemon", "tasks", "patch", "container-image", "protocol", "tool-dist", "config", "command-policy", "media", "harness", "db", "providers", "client", "tui", "repo-search", "git-forge", "quotio"]
 
 [features]
 default = ["vision-ocr"]
@@ -48,6 +48,8 @@ may-media = { path = "media" }
 may-config = { path = "config" }
 # Feature edge the release build's update channel reads.
 may-harness = { path = "harness" }
+# The Quotio.app helper boundary `/login quotio` drives.
+may-quotio = { path = "quotio" }
 # Aither framework
 aither-core = { version = "0.32.0", default-features = false, features = ["std", "derive", "serde"] }
 aither-agent = { version = "0.32.0", default-features = false }

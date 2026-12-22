@@ -380,6 +380,7 @@ pub async fn local_access(provider_type: ProviderType) -> Result<Option<AccessTo
         | ProviderType::Together
         | ProviderType::Mistral
         | ProviderType::XAI
+        | ProviderType::Quotio
         | ProviderType::Custom => Ok(None),
     }
 }

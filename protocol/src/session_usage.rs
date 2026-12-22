@@ -1,6 +1,7 @@
 //! The per-model usage report a session's `/usage` assembles.
 
 use crate::cache_miss::{CacheMissCauseRow, CacheMissRow};
+use crate::quotio::QuotioUsageReport;
 use crate::wall_clock::WallClockSplit;
 
 /// One model's aggregated usage inside a session.
@@ -93,4 +94,7 @@ pub struct SessionUsageReport {
     pub cache_miss_causes: Vec<CacheMissCauseRow>,
     /// The newest cache misses, newest first.
     pub recent_cache_misses: Vec<CacheMissRow>,
+    /// Quotio account quota, when a Quotio provider is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quotio: Option<QuotioUsageReport>,
 }

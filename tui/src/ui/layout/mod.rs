@@ -31,7 +31,7 @@ use super::super::completion::CompletionMode;
 use super::super::state::{
     AppMode, AskUserState, BtwState, ChatgptAuthStatus, CopilotAuthStatus, GrokAuthStatus,
     JobDetailState, JobDetailTarget, LOGIN_PROVIDERS, OpenrouterAuthStatus, ProgressState,
-    RewindState,
+    QuotioAuthStatus, QuotioAuthStep, RewindState,
 };
 use super::chat::{self, InputContext, QueueContext, StatusContext, UnifiedRenderContext};
 
@@ -81,6 +81,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         }
         AppMode::OpenrouterAuth => {
             render_openrouter_auth_screen(frame, area, app);
+            return;
+        }
+        AppMode::QuotioAuth => {
+            render_quotio_auth_screen(frame, area, app);
             return;
         }
         _ => {}
@@ -440,7 +444,8 @@ fn sheet_height(app: &App, column: Rect) -> Option<u16> {
         | AppMode::Login
         | AppMode::ForgeAuth
         | AppMode::GrokAuth
-        | AppMode::OpenrouterAuth => return None,
+        | AppMode::OpenrouterAuth
+        | AppMode::QuotioAuth => return None,
     };
     Some(fit_sheet(wanted, cap, full))
 }
@@ -2170,6 +2175,177 @@ fn render_login_screen(frame: &mut Frame, area: Rect, app: &App) {
                 app.band_bg,
             )
             .title_alignment(ratatui::layout::Alignment::Center),
+        )
+        .alignment(ratatui::layout::Alignment::Left);
+
+    frame.render_widget(widget, center_chunks[1]);
+}
+
+/// Render the Quotio local connection flow.
+fn render_quotio_auth_screen(frame: &mut Frame, area: Rect, app: &App) {
+    fn step_line(
+        lines: &mut Vec<Line<'static>>,
+        step: QuotioAuthStep,
+        current: QuotioAuthStep,
+        label: &str,
+    ) {
+        let done = step_rank(step) < step_rank(current);
+        let active = step == current;
+        let (marker, color) = if done {
+            (" ✓ ", Color::Green)
+        } else if active {
+            (" … ", Color::Yellow)
+        } else {
+            ("   ", Color::DarkGray)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(marker, Style::default().fg(color)),
+            Span::styled(
+                label.to_string(),
+                Style::default().fg(if active {
+                    Color::White
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+        ]));
+    }
+
+    const fn step_rank(step: QuotioAuthStep) -> u8 {
+        match step {
+            QuotioAuthStep::CheckingApp => 0,
+            QuotioAuthStep::VerifyingHelper => 1,
+            QuotioAuthStep::CheckingSchema => 2,
+            QuotioAuthStep::ImportingKey => 3,
+            QuotioAuthStep::CheckingModels => 4,
+        }
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage(20),
+            Constraint::Min(16),
+            Constraint::Percentage(20),
+        ])
+        .split(area);
+
+    let center_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(12),
+            Constraint::Min(64),
+            Constraint::Percentage(12),
+        ])
+        .split(chunks[1]);
+
+    let mut content = vec![Line::from("")];
+    match &app.quotio_auth_status {
+        Some(QuotioAuthStatus::Working { step }) => {
+            let current = *step;
+            step_line(
+                &mut content,
+                QuotioAuthStep::CheckingApp,
+                current,
+                "Check Quotio.app and its bundled quotio-cli helper",
+            );
+            step_line(
+                &mut content,
+                QuotioAuthStep::VerifyingHelper,
+                current,
+                "Verify the official Quotio helper signature",
+            );
+            step_line(
+                &mut content,
+                QuotioAuthStep::CheckingSchema,
+                current,
+                "Check schema-2 quota support offline",
+            );
+            step_line(
+                &mut content,
+                QuotioAuthStep::ImportingKey,
+                current,
+                "Import a CLIProxyAPI client key",
+            );
+            step_line(
+                &mut content,
+                QuotioAuthStep::CheckingModels,
+                current,
+                "Validate the key and read visible models",
+            );
+            content.push(Line::from(""));
+            content.push(Line::from(Span::styled(
+                "The helper stays inside Quotio.app; it is never added to PATH.",
+                Style::default().fg(Color::DarkGray),
+            )));
+            content.push(Line::from(""));
+            content.push(Line::from(Span::styled(
+                "[Esc: cancel]",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        Some(QuotioAuthStatus::Success {
+            version,
+            app_version,
+            model_count,
+        }) => {
+            content.push(Line::from(Span::styled(
+                "Quotio connected",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            )));
+            content.push(Line::from(""));
+            content.push(Line::from(format!("Helper: {version}")));
+            if let Some(app_version) = app_version {
+                content.push(Line::from(format!("Quotio.app: {app_version}")));
+            }
+            content.push(Line::from(format!(
+                "Models visible through the local proxy: {model_count}"
+            )));
+            content.push(Line::from(""));
+            content.push(Line::from(Span::styled(
+                "The quotio provider is configured for inference; /usage can now include account quota.",
+                Style::default().fg(Color::DarkGray),
+            )));
+            content.push(Line::from(""));
+            content.push(Line::from(Span::styled(
+                "[Press Enter to continue]",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        Some(QuotioAuthStatus::Failed { step, message }) => {
+            let step_name = match step {
+                QuotioAuthStep::CheckingApp => "checking Quotio.app",
+                QuotioAuthStep::VerifyingHelper => "verifying the helper",
+                QuotioAuthStep::CheckingSchema => "checking schema-2 support",
+                QuotioAuthStep::ImportingKey => "importing the proxy key",
+                QuotioAuthStep::CheckingModels => "checking visible models",
+            };
+            content.push(Line::from(Span::styled(
+                format!("Quotio connection failed while {step_name}"),
+                Style::default()
+                    .fg(Color::Red)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            )));
+            content.push(Line::from(""));
+            content.push(Line::from(Span::styled(
+                message.clone(),
+                Style::default().fg(Color::Red),
+            )));
+            content.push(Line::from(""));
+            content.push(Line::from(Span::styled(
+                "[Press Enter to go back]",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        None => {}
+    }
+
+    let widget = Paragraph::new(content)
+        .block(
+            panel(Some(Span::raw(" Quotio ")), Color::Magenta, app.band_bg)
+                .title_alignment(ratatui::layout::Alignment::Center),
         )
         .alignment(ratatui::layout::Alignment::Left);
 

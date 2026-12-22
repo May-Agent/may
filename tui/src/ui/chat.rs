@@ -1,6 +1,7 @@
 //! Chat stream display with inline tools and todos.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2812,6 +2813,292 @@ impl<'a> UsageCacheMisses<'a> {
     }
 }
 
+/// Render one schema timestamp in the user's local zone when it parses;
+/// otherwise keep the helper's original text rather than guessing.
+fn quotio_timestamp(raw: &str) -> String {
+    raw.parse::<jiff::Timestamp>().map_or_else(
+        |_| raw.to_string(),
+        |at| {
+            at.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%b %d %H:%M")
+                .to_string()
+        },
+    )
+}
+
+/// A percentage with fractional noise removed, never turning null into zero.
+fn quotio_percent(value: f64) -> String {
+    if (value.fract()).abs() < f64::EPSILON {
+        format!("{value:.0}%")
+    } else {
+        format!("{value:.1}%")
+    }
+}
+
+fn quotio_number(value: f64) -> String {
+    if (value.fract()).abs() < f64::EPSILON {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+fn quotio_day(raw: &str) -> String {
+    raw.parse::<jiff::Timestamp>().map_or_else(
+        |_| raw.to_string(),
+        |at| {
+            at.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%b %d")
+                .to_string()
+        },
+    )
+}
+
+fn quotio_metric_label(metric: &may_protocol::quotio::QuotioMetric) -> String {
+    metric.group.as_ref().map_or_else(
+        || metric.display_name.clone(),
+        |group| format!("{group} · {}", metric.display_name),
+    )
+}
+
+fn quotio_pad_to_width(text: &str, width: usize) -> String {
+    let padding = width.saturating_sub(drawn_width(text));
+    format!("{text}{}", " ".repeat(padding))
+}
+
+fn quotio_metric_column_width(metrics: &[may_protocol::quotio::QuotioMetric]) -> usize {
+    metrics
+        .iter()
+        .map(|metric| drawn_width(&quotio_metric_label(metric)))
+        .max()
+        .unwrap_or_default()
+}
+
+fn quotio_quota_label(quota: &may_protocol::quotio::QuotioQuota) -> String {
+    use may_protocol::quotio::QuotioQuota;
+    match quota {
+        QuotioQuota::Unknown | QuotioQuota::Other => "unknown".to_string(),
+        QuotioQuota::Available {
+            remaining_percent, ..
+        }
+        | QuotioQuota::Exhausted {
+            remaining_percent, ..
+        } => format!("{} left", quotio_percent(*remaining_percent)),
+        QuotioQuota::Unlimited => "unlimited".to_string(),
+        QuotioQuota::Disabled => "disabled".to_string(),
+        QuotioQuota::Limit { amount, unit } => format!("limit {} {unit}", quotio_number(*amount)),
+    }
+}
+
+fn quotio_amount_label(metric: &may_protocol::quotio::QuotioMetric) -> Option<String> {
+    if let Some(amounts) = &metric.amounts {
+        let remaining = quotio_number(amounts.remaining);
+        let unit = &amounts.unit;
+        return Some(amounts.limit.map_or_else(
+            || format!("{remaining} {unit} left"),
+            |limit| {
+                let used = metric
+                    .consumption
+                    .as_ref()
+                    .map(|consumption| consumption.used)
+                    .or_else(|| (limit >= amounts.remaining).then_some(limit - amounts.remaining));
+                used.map_or_else(
+                    || {
+                        format!(
+                            "{remaining} {unit} left · limit {} {unit}",
+                            quotio_number(limit)
+                        )
+                    },
+                    |used| {
+                        format!(
+                            "{} / {} {unit} used · {remaining} {unit} left",
+                            quotio_number(used),
+                            quotio_number(limit)
+                        )
+                    },
+                )
+            },
+        ));
+    }
+    metric.consumption.as_ref().map(|consumption| {
+        format!(
+            "{} {} used",
+            quotio_number(consumption.used),
+            consumption.unit
+        )
+    })
+}
+
+/// Append the account quota section in the helper's account and metric order.
+fn append_quotio_usage_lines(
+    lines: &mut Vec<Line<'static>>,
+    report: &may_protocol::quotio::QuotioUsageReport,
+    dim: Style,
+    value: Style,
+) {
+    use may_protocol::quotio::{QuotioCollectionStatus, QuotioConfidence, QuotioFreshness};
+
+    lines.push(Line::from(""));
+    let title = report.snapshot.as_ref().map_or_else(
+        || "Quotio account quota".to_string(),
+        |snapshot| {
+            format!(
+                "Quotio account quota · generated {}",
+                quotio_timestamp(&snapshot.generated_at)
+            )
+        },
+    );
+    lines.push(Line::styled(title, dim));
+    match report.status {
+        QuotioCollectionStatus::Unavailable => {
+            lines.push(Line::styled(
+                format!(
+                    "  unavailable{}",
+                    report
+                        .detail
+                        .as_deref()
+                        .map_or_else(String::new, |detail| format!(" — {detail}"))
+                ),
+                dim,
+            ));
+            return;
+        }
+        QuotioCollectionStatus::Partial => {
+            lines.push(Line::styled(
+                format!(
+                    "  partial{}",
+                    report
+                        .detail
+                        .as_deref()
+                        .map_or_else(String::new, |detail| format!(" — {detail}"))
+                ),
+                dim,
+            ));
+        }
+        QuotioCollectionStatus::Available => {}
+    }
+    let Some(snapshot) = &report.snapshot else {
+        return;
+    };
+
+    for account in &snapshot.accounts {
+        let usage = snapshot
+            .usage
+            .iter()
+            .find(|usage| usage.account_id == account.id);
+        let mut header = format!("  {}", account.display_name);
+        if account.active {
+            header.push_str(" · active");
+        }
+        if !account.enabled {
+            header.push_str(" · disabled");
+        }
+        lines.push(Line::from(vec![
+            Span::styled(header, value),
+            Span::styled(format!("  {}", account.provider_id), dim),
+        ]));
+        if let Some(usage) = usage {
+            if let Some(plan) = &usage.plan {
+                lines.push(Line::styled(format!("    plan {plan}"), dim));
+            }
+            let mut freshness = Vec::new();
+            if !matches!(usage.freshness, QuotioFreshness::Fresh) {
+                freshness.push(match usage.freshness {
+                    QuotioFreshness::NotLoaded => "not loaded".to_string(),
+                    QuotioFreshness::Fresh => "fresh".to_string(),
+                    QuotioFreshness::Stale => "stale".to_string(),
+                    QuotioFreshness::Unavailable => "unavailable".to_string(),
+                });
+            }
+            if let Some(fetched_at) = &usage.fetched_at {
+                freshness.push(format!("fetched {}", quotio_timestamp(fetched_at)));
+            }
+            if !freshness.is_empty() {
+                lines.push(Line::styled(format!("    {}", freshness.join(" · ")), dim));
+            }
+            let metric_width = quotio_metric_column_width(&usage.metrics);
+            if usage.metrics.is_empty() {
+                lines.push(Line::styled("    no quota reported", dim));
+            }
+            for metric in &usage.metrics {
+                let label = quotio_pad_to_width(&quotio_metric_label(metric), metric_width);
+                let mut text = format!("    {label}  {}", quotio_quota_label(&metric.quota));
+                if let Some(amounts) = quotio_amount_label(metric) {
+                    let _ = write!(text, "  {amounts}");
+                }
+                if let Some(reset) = metric
+                    .resets_at
+                    .as_deref()
+                    .map(|reset| {
+                        if metric.reset_precision.as_deref() == Some("day") {
+                            format!("resets {}", quotio_day(reset))
+                        } else {
+                            format!("resets {}", quotio_timestamp(reset))
+                        }
+                    })
+                    .or_else(|| {
+                        metric
+                            .reset_description
+                            .as_ref()
+                            .map(|description| format!("resets {description}"))
+                    })
+                {
+                    let _ = write!(text, "  {reset}");
+                }
+                match metric.provenance.confidence {
+                    QuotioConfidence::Exact => {}
+                    QuotioConfidence::Estimated => text.push_str("  estimated"),
+                    QuotioConfidence::Unknown => text.push_str("  confidence unknown"),
+                }
+                lines.push(Line::styled(text, dim));
+                if let Some(note) = &metric.note {
+                    lines.push(Line::styled(format!("      {note}"), dim));
+                }
+            }
+            if let Some(issue) = &usage.issue {
+                lines.push(Line::styled(
+                    format!(
+                        "    issue: {}{}",
+                        issue.code,
+                        if issue.retryable { " (retryable)" } else { "" }
+                    ),
+                    dim,
+                ));
+            }
+            if let Some(summary) = &usage.summary {
+                let lowest = summary
+                    .combined
+                    .lowest_remaining_percent
+                    .map_or_else(|| "unknown".to_string(), quotio_percent);
+                let average = summary
+                    .combined
+                    .average_remaining_percent
+                    .map_or_else(|| "unknown".to_string(), quotio_percent);
+                lines.push(Line::styled(
+                    format!("    summary lowest {lowest} left · average {average} left"),
+                    dim,
+                ));
+            }
+        } else {
+            lines.push(Line::styled("    no usage data", dim));
+        }
+    }
+
+    for (provider, issue) in &snapshot.provider_issues {
+        lines.push(Line::styled(
+            format!(
+                "  {provider}: {}{}",
+                issue.code,
+                if issue.retryable { " (retryable)" } else { "" }
+            ),
+            dim,
+        ));
+    }
+}
+
 /// Styled lines for a `/usage` report block: session totals, then one row
 /// per model with its cache and cost breakdown, then the cache misses.
 fn usage_report_lines(
@@ -2897,6 +3184,9 @@ fn usage_report_lines(
                 dim,
             ));
         }
+    }
+    if let Some(quotio) = &report.quotio {
+        append_quotio_usage_lines(&mut lines, quotio, dim, value);
     }
     if let Some(misses) = UsageCacheMisses::new(report) {
         lines.push(Line::from(""));
@@ -6767,6 +7057,7 @@ mod tests {
             roles: Vec::new(),
             cache_miss_causes: Vec::new(),
             recent_cache_misses: Vec::new(),
+            quotio: None,
         };
         let rendered = super::usage_report_lines(&report)
             .iter()
@@ -6848,6 +7139,7 @@ mod tests {
                     Some(1),
                 ),
             ],
+            quotio: None,
         };
         let rendered = super::usage_report_lines(&report)
             .iter()
@@ -6877,6 +7169,159 @@ mod tests {
              not a timestamp  opus  cache lifetime expired  20.0k tokens  1h 1m after the previous request\n  \
              not a timestamp  opus  compaction  5.0k tokens  changed at message 1 (user)  0m 1s after the previous request"
         );
+    }
+
+    #[test]
+    fn usage_renders_quotio_unknowns_stale_time_and_provenance() {
+        use may_protocol::quotio::{
+            QuotioAccount, QuotioAccountUsage, QuotioAmounts, QuotioCollectionStatus,
+            QuotioConfidence, QuotioConsumption, QuotioFreshness, QuotioMetric, QuotioProvenance,
+            QuotioQuota, QuotioSnapshot, QuotioUsageReport,
+        };
+        let mut report = may_protocol::session_usage::SessionUsageReport {
+            session_id: "s".to_string(),
+            api_ms: 0,
+            wall_ms: 0,
+            split: may_protocol::wall_clock::WallClockSplit {
+                api_ms: 0,
+                tools_ms: 0,
+                user_wait_ms: 0,
+                idle_ms: 0,
+            },
+            total_cost_usd: None,
+            models: Vec::new(),
+            roles: Vec::new(),
+            cache_miss_causes: Vec::new(),
+            recent_cache_misses: Vec::new(),
+            quotio: Some(QuotioUsageReport {
+                status: QuotioCollectionStatus::Available,
+                detail: None,
+                snapshot: Some(QuotioSnapshot {
+                    host_id: "host".to_string(),
+                    host_platform: "macos".to_string(),
+                    revision: 1,
+                    generated_at: "2026-01-02T00:00:00Z".to_string(),
+                    accounts: vec![QuotioAccount {
+                        id: "acct".to_string(),
+                        provider_id: "codex".to_string(),
+                        display_name: "Codex".to_string(),
+                        user_label: None,
+                        enabled: true,
+                        active: true,
+                    }],
+                    usage: vec![QuotioAccountUsage {
+                        account_id: "acct".to_string(),
+                        freshness: QuotioFreshness::Stale,
+                        fetched_at: Some("2026-01-01T23:00:00Z".to_string()),
+                        expires_at: None,
+                        plan: Some("pro".to_string()),
+                        metrics: vec![QuotioMetric {
+                            id: "weekly".to_string(),
+                            group: None,
+                            display_name: "Weekly".to_string(),
+                            quota: QuotioQuota::Unknown,
+                            amounts: Some(QuotioAmounts {
+                                remaining: 75.0,
+                                limit: Some(100.0),
+                                unit: "credits".to_string(),
+                            }),
+                            consumption: Some(QuotioConsumption {
+                                used: 25.0,
+                                unit: "credits".to_string(),
+                            }),
+                            resets_at: Some("2026-01-03T00:00:00Z".to_string()),
+                            window_seconds: None,
+                            reset_precision: None,
+                            reset_description: Some("ignored when timestamp exists".to_string()),
+                            fetched_at: "2026-01-01T23:00:00Z".to_string(),
+                            provenance: QuotioProvenance {
+                                source: "codex_api".to_string(),
+                                confidence: QuotioConfidence::Estimated,
+                            },
+                            note: None,
+                        }],
+                        issue: None,
+                        summary: None,
+                    }],
+                    account_redirects: std::collections::BTreeMap::new(),
+                    provider_issues: std::collections::BTreeMap::default(),
+                }),
+            }),
+        };
+        let rendered = super::usage_report_lines(&report)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Quotio account quota · generated "),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Codex · active"), "{rendered}");
+        assert!(rendered.contains("stale · fetched "), "{rendered}");
+        assert!(rendered.contains("Weekly"), "{rendered}");
+        assert!(rendered.contains("unknown"), "{rendered}");
+        assert!(
+            rendered.contains("25 / 100 credits used · 75 credits left"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("0% left"), "{rendered}");
+        assert!(rendered.contains("resets "), "{rendered}");
+        assert!(
+            !rendered.contains("ignored when timestamp exists"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("estimated"), "{rendered}");
+
+        let snapshot = report
+            .quotio
+            .as_mut()
+            .and_then(|quotio| quotio.snapshot.as_mut())
+            .expect("quotio snapshot");
+        snapshot.accounts.push(QuotioAccount {
+            id: "empty".to_string(),
+            provider_id: "codex".to_string(),
+            display_name: "No observations".to_string(),
+            user_label: None,
+            enabled: true,
+            active: false,
+        });
+        let rendered = super::usage_report_lines(&report)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("No observations"), "{rendered}");
+        assert!(rendered.contains("no usage data"), "{rendered}");
+
+        let snapshot = report
+            .quotio
+            .as_mut()
+            .and_then(|quotio| quotio.snapshot.as_mut())
+            .expect("quotio snapshot");
+        let usage = snapshot.usage.first_mut().expect("first account usage");
+        usage.metrics.clear();
+        let rendered = super::usage_report_lines(&report)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("no quota reported"), "{rendered}");
+    }
+
+    #[test]
+    fn quotio_amount_numbers_trim_zeros_without_rounding_away_precision() {
+        assert_eq!(super::quotio_number(25.0), "25");
+        assert_eq!(super::quotio_number(0.25), "0.25");
+        assert_eq!(super::quotio_number(12.5), "12.5");
+    }
+
+    #[test]
+    fn quotio_metric_padding_uses_terminal_display_width() {
+        assert_eq!(super::quotio_pad_to_width("ab", 4), "ab  ");
+        assert_eq!(super::quotio_pad_to_width("会话", 4), "会话");
+        assert_eq!(super::quotio_pad_to_width("セッ", 4), "セッ");
+        assert_eq!(super::quotio_pad_to_width("세션", 4), "세션");
     }
 
     #[test]

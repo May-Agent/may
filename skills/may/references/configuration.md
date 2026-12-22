@@ -17,6 +17,7 @@ Provider ids that match a type name infer the type (also aliases such as `claude
 | `copilot` | OAuth sign-in | https://api.githubcopilot.com |
 | `chatgpt` | OAuth sign-in (ChatGPT subscription) | https://chatgpt.com/backend-api/codex |
 | `openrouter` | api_key | https://openrouter.ai/api/v1 |
+| `quotio` | api_key imported by `/login quotio` | http://127.0.0.1:8317/v1 |
 | `deepseek` | api_key | https://api.deepseek.com/v1 |
 | `ollama` | none | http://localhost:11434/v1 |
 | `lmstudio` | none | http://127.0.0.1:1234/v1 |
@@ -27,7 +28,7 @@ Provider ids that match a type name infer the type (also aliases such as `claude
 | `grok` | OAuth sign-in (xAI subscription) | https://api.x.ai/v1 |
 | `custom` | `base_url` (api_key optional) | none |
 
-Anthropic and Google use their own wire formats; every other type speaks the OpenAI format. OAuth providers are signed in from the TUI (`/login` for ChatGPT, Grok and OpenRouter; `/config` for Copilot).
+Anthropic and Google use their own wire formats; every other type speaks the OpenAI format. OAuth providers are signed in from the TUI (`/login` for ChatGPT, Grok and OpenRouter; `/config` for Copilot). `quotio` uses the local CLIProxyAPI Quotio.app manages: `/login quotio` verifies the app's bundled helper, explicitly imports a supported client key from its CLIProxyAPI YAML, validates that key against `/models`, then writes `provider.quotio`.
 
 `[provider.<id>]` keys: `type`, `api_key`, `base_url`, `display_name`, `enabled` (default true; a disabled provider is unusable), `cache_lifetime` (the prompt-cache lifetime of the main conversation on that provider, such as `"1h"`, `"5m"` or permanent), `api` (custom providers only: `chat-completions` default, or `responses`), `[provider.<id>.native_tools]` with `web_search` and `web_fetch` booleans (hosted provider tools; a custom provider needs `api = "responses"` to use them; hosted fetch removes the `webfetch` command).
 
@@ -63,6 +64,7 @@ Anthropic and Google use their own wire formats; every other type speaks the Ope
 - `[browser]`: `enabled` (default false), `backend` (`managed` or `remote_cdp`, the latter requires `remote_cdp_endpoint`), `port` (39222), `stealth_enabled` (true), `idle_timeout` (default `"5m"`, `"0s"` disables automatic idle shutdown; stops the managed headless browser once no active turn, WebRTC viewer, or user takeover holds it, applied live without restarting Chrome), screencast tuning (`screencast_jpeg_quality` 80, `screencast_max_width` 1920, `screencast_max_height` 1200, `every_nth_frame` 2, `encoder_initial_bitrate_kbps` 4000) and `system_profile` (`path`, `copy_on_first_use`) to seed the browser from a Chromium profile on first launch.
 - `[stream] codec`: `auto` (default; hardware H.264 else software AV1), `h264` or `av1` for browser and desktop streams.
 - `[computer] signing_identity`: codesign identity for the macOS desktop helper.
+- `[quotio]`: `app_path` (the `.app` bundle to use when the standard stable/beta Applications locations are ambiguous or nonstandard; never a path to a standalone CLI), `cli_proxy_config` (the CLIProxyAPI YAML used for explicit key import and provider-key quota reads; when unset, the standard YAML is passed only if it exists), and `query_timeout` (default `"30s"`, the deadline for one quota collection). May executes only the signed `Contents/Helpers/quotio-cli` inside Quotio.app; it does not copy, install or place that helper on `PATH`.
 - `[debug] container_ptrace` (default `false`): opt in to granting `CAP_SYS_PTRACE` on managed workspace containers so native debug adapters can attach to in-container processes. Applied live (recreates affected containers on next start).
 - `[daemon]`: `port` (default 8787) and `listen` (extra addresses, applied live). `[remote_access]`: see `remote-access.md`.
 - `[appearance]`: `font` (default Inter) and `theme` (default `system`), used by the web UI.

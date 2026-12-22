@@ -70,6 +70,30 @@ pub fn handle_chatgpt_auth_key(app: &mut App, code: KeyCode) -> Option<SendActio
     None
 }
 
+/// Key handling for the local Quotio connection flow.
+pub fn handle_quotio_auth_key(app: &mut App, code: KeyCode) -> Option<SendAction> {
+    match code {
+        KeyCode::Esc => {
+            app.quotio_auth_status = None;
+            app.mode = app.auth_return_mode();
+        }
+        KeyCode::Enter => {
+            if matches!(
+                app.quotio_auth_status,
+                Some(
+                    crate::state::QuotioAuthStatus::Success { .. }
+                        | crate::state::QuotioAuthStatus::Failed { .. }
+                )
+            ) {
+                app.quotio_auth_status = None;
+                app.mode = app.auth_return_mode();
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 /// Key handling for the `/login` provider picker.
 pub fn handle_login_key(app: &mut App, code: KeyCode) -> Option<SendAction> {
     match code {
@@ -90,6 +114,7 @@ pub fn handle_login_key(app: &mut App, code: KeyCode) -> Option<SendAction> {
                 Some("chatgpt") => Some(SendAction::StartChatgptAuth),
                 Some("grok") => Some(SendAction::StartGrokAuth),
                 Some("openrouter") => Some(SendAction::StartOpenrouterAuth),
+                Some("quotio") => Some(SendAction::StartQuotioAuth),
                 Some("github") => {
                     app.mode = AppMode::ForgeAuth;
                     app.forge_auth = Some(crate::state::ForgeAuthStep::PickMode {

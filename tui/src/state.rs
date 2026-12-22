@@ -52,6 +52,8 @@ pub enum AppMode {
     GrokAuth,
     /// `OpenRouter` OAuth authentication
     OpenrouterAuth,
+    /// Quotio local helper and `CLIProxyAPI` connection
+    QuotioAuth,
     /// Permission approval dialog for elevated terminal modes.
     PermissionConfirm(PermissionConfirmState),
     /// Workspace access confirmation dialog
@@ -123,6 +125,7 @@ impl AppMode {
             Self::Connect(_) => "connect",
             Self::GrokAuth => "grok-auth",
             Self::OpenrouterAuth => "openrouter-auth",
+            Self::QuotioAuth => "quotio-auth",
             Self::PermissionConfirm(_) => "permission-confirm",
             Self::WorkspaceConfirm(_) => "workspace-confirm",
             Self::LaunchGrant(_) => "launch-grant",
@@ -720,9 +723,52 @@ pub enum OpenrouterAuthStatus {
     Failed(String),
 }
 
+/// One step of the local Quotio connection flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotioAuthStep {
+    /// Finding Quotio.app and its bundled helper.
+    CheckingApp,
+    /// Verifying the helper's official code signature.
+    VerifyingHelper,
+    /// Running the helper's offline schema-2 probe.
+    CheckingSchema,
+    /// Reading supported `CLIProxyAPI` client-key entries.
+    ImportingKey,
+    /// Validating the imported key against the local model endpoint.
+    CheckingModels,
+}
+
+/// Status of the `/login quotio` connection flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuotioAuthStatus {
+    /// One local verification or import step is running.
+    Working {
+        /// Current step.
+        step: QuotioAuthStep,
+    },
+    /// Quotio is connected and the provider was written.
+    Success {
+        /// Version string printed by the helper.
+        version: String,
+        /// Quotio.app bundle version when known.
+        app_version: Option<String>,
+        /// Models visible through the validated proxy key.
+        model_count: usize,
+    },
+    /// The flow failed at `step`.
+    Failed {
+        /// Step that failed.
+        step: QuotioAuthStep,
+        /// Safe error detail.
+        message: String,
+    },
+}
+
 /// Which screen an OAuth flow returns to when it closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthReturn {
+    /// Back to chat (flow started from a direct slash command).
+    Chat,
     /// Back to the settings screen (flow started from a provider row).
     Config,
     /// Back to the `/login` picker (flow started there).
@@ -756,6 +802,11 @@ pub const LOGIN_PROVIDERS: &[LoginProvider] = &[
         id: "openrouter",
         name: "OpenRouter",
         detail: "one key for every model",
+    },
+    LoginProvider {
+        id: "quotio",
+        name: "Quotio",
+        detail: "local proxy models and unified account quota",
     },
     LoginProvider {
         id: "github",
@@ -1298,6 +1349,7 @@ pub fn detect_api_key_from_env(provider: ProviderType) -> Option<(String, &'stat
         | ProviderType::Grok
         | ProviderType::Ollama
         | ProviderType::LMStudio
+        | ProviderType::Quotio
         | ProviderType::Custom => return None,
     };
 

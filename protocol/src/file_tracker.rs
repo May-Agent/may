@@ -735,6 +735,8 @@ mod tests {
             let status = Command::new("git")
                 .current_dir(&main)
                 .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", temp.path())
                 .status()
                 .expect("git");
             assert!(status.success(), "{args:?}");
