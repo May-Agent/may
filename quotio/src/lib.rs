@@ -14,10 +14,10 @@ mod import;
 mod schema;
 mod signature;
 
-pub use command::{collect_usage, probe_schema2, validate_client_key, version};
+pub use command::{collect_usage, probe_schema2, validate_client_key_candidates, version};
 pub use discovery::{QuotioHelper, default_cli_proxy_config_path, resolve_helper};
 pub use error::QuotioError;
-pub use import::{extract_client_keys, import_client_keys};
+pub use import::import_client_keys;
 pub use signature::verify_helper_signature;
 
 pub(crate) fn safe_display_text(value: &str) -> String {

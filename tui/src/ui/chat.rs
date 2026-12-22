@@ -2940,7 +2940,16 @@ fn append_quotio_usage_lines(
     use may_protocol::quotio::{QuotioCollectionStatus, QuotioConfidence, QuotioFreshness};
 
     lines.push(Line::from(""));
-    lines.push(Line::styled("Quotio account quota", dim));
+    let title = report.snapshot.as_ref().map_or_else(
+        || "Quotio account quota".to_string(),
+        |snapshot| {
+            format!(
+                "Quotio account quota · generated {}",
+                quotio_timestamp(&snapshot.generated_at)
+            )
+        },
+    );
+    lines.push(Line::styled(title, dim));
     match report.status {
         QuotioCollectionStatus::Unavailable => {
             lines.push(Line::styled(
@@ -3009,6 +3018,9 @@ fn append_quotio_usage_lines(
                 lines.push(Line::styled(format!("    {}", freshness.join(" · ")), dim));
             }
             let metric_width = quotio_metric_column_width(&usage.metrics);
+            if usage.metrics.is_empty() {
+                lines.push(Line::styled("    no quota reported", dim));
+            }
             for metric in &usage.metrics {
                 let label = quotio_pad_to_width(&quotio_metric_label(metric), metric_width);
                 let mut text = format!("    {label}  {}", quotio_quota_label(&metric.quota));
@@ -7200,7 +7212,10 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(rendered.contains("Quotio account quota"), "{rendered}");
+        assert!(
+            rendered.contains("Quotio account quota · generated "),
+            "{rendered}"
+        );
         assert!(rendered.contains("Codex · active"), "{rendered}");
         assert!(rendered.contains("stale · fetched "), "{rendered}");
         assert!(rendered.contains("Weekly"), "{rendered}");
@@ -7237,6 +7252,20 @@ mod tests {
             .join("\n");
         assert!(rendered.contains("No observations"), "{rendered}");
         assert!(rendered.contains("no usage data"), "{rendered}");
+
+        let snapshot = report
+            .quotio
+            .as_mut()
+            .and_then(|quotio| quotio.snapshot.as_mut())
+            .expect("quotio snapshot");
+        let usage = snapshot.usage.first_mut().expect("first account usage");
+        usage.metrics.clear();
+        let rendered = super::usage_report_lines(&report)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("no quota reported"), "{rendered}");
     }
 
     #[test]

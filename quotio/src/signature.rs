@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::QuotioError;
 
+#[cfg(target_os = "macos")]
 const QUOTIO_REQUIREMENT: &str = concat!(
     "identifier \"dev.quotio.cli\" ",
     "and anchor apple generic ",

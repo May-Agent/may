@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use futures_util::{StreamExt as _, stream};
 use may_protocol::quotio::{QuotioCollectionStatus, QuotioUsageReport};
 use serde::Deserialize;
 use zenwave::header::AUTHORIZATION;
@@ -12,6 +13,8 @@ use crate::schema::decode_snapshot;
 use crate::{QuotioError, safe_display_text};
 
 const KEY_VALIDATION_TIMEOUT: Duration = Duration::from_secs(15);
+/// Client-key candidates validated against the local proxy at once.
+const KEY_VALIDATION_CONCURRENCY: usize = 8;
 
 /// Return the helper's version string as `--version` prints it.
 ///
@@ -113,7 +116,7 @@ pub async fn collect_usage(
 /// # Errors
 /// Fails when the endpoint cannot be reached, rejects the key, times out, or
 /// returns an invalid model-list shape.
-pub async fn validate_client_key(base_url: &str, api_key: &str) -> Result<usize, QuotioError> {
+async fn validate_client_key(base_url: &str, api_key: &str) -> Result<usize, String> {
     #[derive(Debug, Deserialize)]
     struct ModelList {
         data: Vec<serde_json::Value>,
@@ -124,26 +127,52 @@ pub async fn validate_client_key(base_url: &str, api_key: &str) -> Result<usize,
     let response: ModelList = bounded(KEY_VALIDATION_TIMEOUT, async {
         let request = backend
             .get(&endpoint)
-            .map_err(|error| QuotioError::KeyRejected(error.to_string()))?
+            .map_err(|error| error.to_string())?
             .header(AUTHORIZATION.as_str(), format!("Bearer {api_key}"))
-            .map_err(|_| QuotioError::KeyRejected("invalid authorization header".to_string()))?;
-        let response = request
-            .await
-            .map_err(|error| QuotioError::KeyRejected(error.to_string()))?;
+            .map_err(|_| "invalid authorization header".to_string())?;
+        let response = request.await.map_err(|error| error.to_string())?;
         if !response.status().is_success() {
-            return Err(QuotioError::KeyRejected(format!(
-                "endpoint answered {}",
-                response.status()
-            )));
+            return Err(format!("endpoint answered {}", response.status()));
         }
         response
             .into_json::<ModelList>()
             .await
-            .map_err(|error| QuotioError::KeyRejected(error.to_string()))
+            .map_err(|error| error.to_string())
     })
     .await
-    .map_err(|timeout| QuotioError::Timeout { timeout })??;
+    .map_err(|timeout| {
+        format!(
+            "model endpoint timed out after {}",
+            humantime::format_duration(timeout)
+        )
+    })??;
     Ok(response.data.len())
+}
+
+/// Validate client-key candidates up to eight concurrently and return an
+/// accepted key with the number of models it exposes as soon as one
+/// validation succeeds.
+///
+/// # Errors
+/// Fails when every candidate is rejected, the endpoint cannot be reached, or
+/// validation times out. Candidate keys never appear in the error.
+pub async fn validate_client_key_candidates(
+    base_url: &str,
+    candidates: Vec<String>,
+) -> Result<(String, usize), QuotioError> {
+    let mut validations = stream::iter(candidates.into_iter().map(|api_key| async move {
+        let result = validate_client_key(base_url, &api_key).await;
+        (api_key, result)
+    }))
+    .buffer_unordered(KEY_VALIDATION_CONCURRENCY);
+    let mut last_error = "no candidate keys".to_string();
+    while let Some((api_key, result)) = validations.next().await {
+        match result {
+            Ok(model_count) => return Ok((api_key, model_count)),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(QuotioError::KeyRejected(last_error))
 }
 
 async fn run<I, S>(
@@ -238,11 +267,15 @@ fn sanitized_stderr(stderr: &[u8]) -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
     use std::os::unix::fs::PermissionsExt;
 
     use may_protocol::quotio::QuotioCollectionStatus;
 
     use super::*;
+
+    const MAX_REQUEST_HEAD_BYTES: usize = 8192;
 
     const VALID_SNAPSHOT: &str = r#"{
       "schema_version": 2,
@@ -268,6 +301,87 @@ mod tests {
             "#!/bin/sh\nprintf '%s' '{}' \nexit {exit_code}\n",
             stdout.replace('\\', "\\\\").replace('\'', "'\\''")
         )
+    }
+
+    fn read_request_head(stream: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 1024];
+        while !bytes.ends_with(b"\r\n\r\n") {
+            let count = stream.read(&mut chunk).unwrap();
+            assert!(count > 0, "client closed the validation request");
+            bytes.extend_from_slice(&chunk[..count]);
+            assert!(bytes.len() <= MAX_REQUEST_HEAD_BYTES);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn candidate_validation_probes_in_parallel() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (finished, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut probes = listener
+                .incoming()
+                .take(2)
+                .map(|stream| {
+                    let mut stream = stream.unwrap();
+                    let head = read_request_head(&mut stream).to_ascii_lowercase();
+                    (head, stream)
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                probes
+                    .iter()
+                    .any(|(head, _)| head.contains("authorization: bearer invalid-candidate"))
+            );
+            let (_, accepted) = probes
+                .iter_mut()
+                .find(|(head, _)| head.contains("authorization: bearer valid-candidate"))
+                .unwrap();
+            let body = r#"{"data":[{"id":"model"}]}"#;
+            write!(
+                accepted,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            // Keep the first candidate pending. Ordered validation would never yield the second.
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        let base_url = format!("http://127.0.0.1:{port}/v1");
+        let result = bounded(
+            Duration::from_secs(2),
+            validate_client_key_candidates(
+                &base_url,
+                vec![
+                    "invalid-candidate".to_string(),
+                    "valid-candidate".to_string(),
+                ],
+            ),
+        )
+        .await
+        .expect("candidate validation overlapped within the test deadline")
+        .unwrap();
+        assert_eq!(result, ("valid-candidate".to_string(), 1));
+        finished.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn candidate_errors_do_not_repeat_or_expose_keys() {
+        for (keys, expected) in [
+            (Vec::new(), "no candidate keys"),
+            (
+                vec!["first\nkey".to_owned(), "second\nkey".to_owned()],
+                "invalid authorization header",
+            ),
+        ] {
+            let error = validate_client_key_candidates("http://127.0.0.1:8317/v1", keys)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, QuotioError::KeyRejected(detail) if detail == expected));
+        }
     }
 
     #[tokio::test]
@@ -334,7 +448,7 @@ mod tests {
             pid_path.display()
         );
         let (_script_dir, path) = write_fake(&script);
-        let error = collect_usage(&path, None, Duration::from_millis(250))
+        let error = collect_usage(&path, None, Duration::from_secs(1))
             .await
             .unwrap_err();
         assert!(matches!(error, QuotioError::Timeout { .. }));

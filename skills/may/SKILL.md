@@ -11,7 +11,7 @@ May is a daemon with clients. The daemon runs every agent loop, the task schedul
 
 What the user sees and sets. Read the file for the area a question touches.
 
-- `references/slash-commands.md`: every TUI slash command and what it does.
+- `references/slash-commands.md`: every TUI slash command, including Quotio sign-in and account quota in `/usage`.
 - `references/configuration.md`: `~/.may/config.toml` settings, providers and setting up a model.
 - `references/clients.md`: the `may` command line, the TUI and the web UI.
 - `references/profiles.md`: profiles, pinning, folders and archiving.

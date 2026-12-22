@@ -3522,18 +3522,9 @@ where
         .and_then(|instance| instance.effective_base_url("quotio").map(str::to_string))
         .unwrap_or(default_base_url);
     let imported = step!(Step::CheckingModels, async move {
-        let mut last_error = "no candidate keys".to_string();
-        for api_key in keys {
-            match may_quotio::validate_client_key(&base_url, &api_key).await {
-                Ok(model_count) => {
-                    return Ok((api_key, model_count));
-                }
-                Err(error) => last_error = error.to_string(),
-            }
-        }
-        Err(anyhow::Error::from(may_quotio::QuotioError::KeyRejected(
-            last_error,
-        )))
+        may_quotio::validate_client_key_candidates(&base_url, keys)
+            .await
+            .map_err(anyhow::Error::from)
     });
     let (api_key, model_count) = imported;
 

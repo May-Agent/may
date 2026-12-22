@@ -73,6 +73,14 @@ pub enum QuotioError {
         /// Config path that was read.
         path: PathBuf,
     },
+    /// The `CLIProxyAPI` YAML exceeds the size the integration accepts.
+    #[error("CLIProxyAPI config {} exceeds {} bytes", path.display(), max_bytes)]
+    ConfigTooLarge {
+        /// Config path that was read.
+        path: PathBuf,
+        /// Maximum accepted size in bytes.
+        max_bytes: u64,
+    },
     /// The `CLIProxyAPI` YAML could not be parsed.
     #[error("failed to parse CLIProxyAPI config {}", path.display())]
     ConfigParse {
