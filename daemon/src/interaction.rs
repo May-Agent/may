@@ -89,7 +89,7 @@ async fn resolve_permission(
         .await?
     };
 
-    Ok(Json(runtime.into()))
+    Ok(Json(state.runtime_response(&resolved.session_id, runtime)))
 }
 
 fn ask_user_not_open_error() -> skyzen::Error {
@@ -136,7 +136,7 @@ async fn resolve_ask_user(
                 .get(&resolved.session_id)
                 .await
                 .map_err(internal_error)?;
-            super::chat::spawn_follow_up_runs(state.clone(), resolved.session_id);
+            super::chat::spawn_follow_up_runs(state.clone(), resolved.session_id.clone());
             runtime
         }
         AskUserOutcome::Resume { approved } => {
@@ -151,7 +151,7 @@ async fn resolve_ask_user(
         }
     };
 
-    Ok(Json(runtime.into()))
+    Ok(Json(state.runtime_response(&resolved.session_id, runtime)))
 }
 
 async fn resolve_workspace(
@@ -182,7 +182,7 @@ async fn resolve_workspace(
         .await?
     };
 
-    Ok(Json(runtime.into()))
+    Ok(Json(state.runtime_response(&resolved.session_id, runtime)))
 }
 
 #[cfg(test)]

@@ -54,6 +54,29 @@ pub struct DaemonSidekickExecutor {
     active_runs: Arc<Mutex<HashMap<String, watch::Receiver<Option<RunResult>>>>>,
 }
 
+/// The Fusion pair member actively running for `session_id`, or `None` when
+/// the session is idle or not in Fusion mode. A blocking handoff briefly has
+/// both turns open because the lead waits inside its `sidekick` call; the
+/// sidekick is the member doing new work then, so it takes precedence.
+#[must_use]
+pub fn fusion_active_agent(
+    state: &DaemonState,
+    session_id: &str,
+    execution_mode: &crate::session::ExecutionMode,
+) -> Option<may_protocol::execution_mode::FusionAgent> {
+    if !execution_mode.is_fusion() {
+        return None;
+    }
+    let pair = state.services.fusion()?.pairs().lookup(session_id)?;
+    if pair.is_sidekick_running() {
+        Some(may_protocol::execution_mode::FusionAgent::Sidekick)
+    } else if pair.is_lead_running() {
+        Some(may_protocol::execution_mode::FusionAgent::Lead)
+    } else {
+        None
+    }
+}
+
 impl std::fmt::Debug for DaemonSidekickExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DaemonSidekickExecutor")
@@ -472,6 +495,64 @@ pub fn render_incremental_diff(before: &WorkspaceBaseline, after: &WorkspaceBase
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fusion_activity_prefers_the_sidekick_and_reports_through_runtime() {
+        crate::test_support::install_global_executor();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(
+            DaemonState::for_test(dir.path(), crate::config::MayConfig::default())
+                .await
+                .expect("daemon state"),
+        );
+        let service = DaemonSidekickExecutor::service(state.clone());
+        state.services.set_fusion(service.clone());
+        let mode = crate::session::ExecutionMode::Fusion {
+            sidekick_model: ModelSelector::new("stub", "sidekick"),
+        };
+        let pair = service.pairs().for_parent("parent");
+
+        assert_eq!(fusion_active_agent(&state, "parent", &mode), None);
+
+        let lead = pair.begin_lead_turn();
+        assert_eq!(
+            fusion_active_agent(&state, "parent", &mode),
+            Some(may_protocol::execution_mode::FusionAgent::Lead)
+        );
+        let runtime = state.runtime_response(
+            "parent",
+            may_protocol::session_runtime::SessionRuntimeSummary {
+                execution_mode: mode.clone(),
+                ..may_protocol::session_runtime::SessionRuntimeSummary::default()
+            },
+        );
+        assert_eq!(
+            runtime.fusion_active_agent,
+            Some(may_protocol::execution_mode::FusionAgent::Lead)
+        );
+
+        let sidekick = pair.begin_sidekick_turn();
+        assert_eq!(
+            fusion_active_agent(&state, "parent", &mode),
+            Some(may_protocol::execution_mode::FusionAgent::Sidekick),
+            "a blocking handoff leaves the lead open while the sidekick does the new work"
+        );
+        drop(sidekick);
+        assert_eq!(
+            fusion_active_agent(&state, "parent", &mode),
+            Some(may_protocol::execution_mode::FusionAgent::Lead)
+        );
+        drop(lead);
+        assert_eq!(fusion_active_agent(&state, "parent", &mode), None);
+
+        let lead = pair.begin_lead_turn();
+        assert_eq!(
+            fusion_active_agent(&state, "parent", &crate::session::ExecutionMode::Standard),
+            None,
+            "ordinary sessions also carry pair guards for mode switches; they are not Fusion activity"
+        );
+        drop(lead);
+    }
 
     #[test]
     fn incremental_diff_captures_only_delta_against_dirty_baseline() {

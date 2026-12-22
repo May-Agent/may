@@ -112,6 +112,8 @@ export type ExecutionMode =
   | { mode: 'orchestrator' }
   | { mode: 'fusion'; sidekickModel: string };
 
+export type FusionAgent = 'lead' | 'sidekick';
+
 export type PendingUserMessageMode = 'steer' | 'queue';
 
 export interface BrowserInteractionState {
@@ -293,6 +295,7 @@ export interface SessionRuntimeSummary {
   state?: SessionRuntimeState;
   planState?: SessionPlanState;
   executionMode?: ExecutionMode;
+  fusionActiveAgent?: FusionAgent;
   yolo?: boolean;
   truman?: TrumanModeState | null;
   memoryOff?: boolean;

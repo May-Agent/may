@@ -438,6 +438,9 @@ pub struct SessionRuntimeSnapshot {
     /// Execution mode for the session, orthogonal to `plan_state`.
     #[serde(default)]
     pub execution_mode: may_protocol::execution_mode::ExecutionMode,
+    /// Fusion pair member actively running, when one is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fusion_active_agent: Option<may_protocol::execution_mode::FusionAgent>,
     /// Yolo switch: every approval request is granted at once.
     #[serde(default)]
     pub yolo: bool,
@@ -478,6 +481,7 @@ impl Default for SessionRuntimeSnapshot {
             state: may_protocol::session_runtime::SessionRuntimeState::Idle,
             plan_state: may_protocol::session_plan::SessionPlanState::Disabled,
             execution_mode: may_protocol::execution_mode::ExecutionMode::Standard,
+            fusion_active_agent: None,
             yolo: false,
             truman: None,
             memory_off: false,

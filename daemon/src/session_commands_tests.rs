@@ -10,7 +10,7 @@ use skyzen::StatusCode;
 use super::auth::SocketOwner;
 use super::server::{DaemonMode, build_router};
 use super::state::DaemonState;
-use crate::config::MayConfig;
+use crate::config::{MayConfig, ProviderInstance, ProviderType};
 use crate::session::ChatMessage;
 use crate::ui_event_bus::UiEventTopics;
 
@@ -82,6 +82,115 @@ async fn call(
     let status = response.status();
     let text = response.into_body().into_string().await.expect("body");
     (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn an_ephemeral_sessions_execution_mode_materializes_with_the_session() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut config = MayConfig::default();
+    config.provider.insert(
+        "stub".to_string(),
+        ProviderInstance::new(ProviderType::Custom)
+            .with_api_key("test-key")
+            .with_base_url("http://127.0.0.1:9"),
+    );
+    let state = Arc::new(
+        DaemonState::for_test(dir.path(), config)
+            .await
+            .expect("daemon state"),
+    );
+    state
+        .db()
+        .create_profile(crate::db::CreateProfileParams {
+            id: &state.default_profile_id,
+            name: "Test",
+            environment: crate::db::ProfileEnvironmentKind::Local,
+            slug: None,
+            icon: None,
+            persona: None,
+            preferences: None,
+            location_aware: false,
+        })
+        .await
+        .expect("default profile");
+    let router = Arc::new(build_router(state.clone(), DaemonMode::Rest, SocketOwner));
+    let socket_dir = tempfile::Builder::new()
+        .prefix("may-it-")
+        .tempdir_in("/tmp")
+        .expect("socket dir");
+    let socket = socket_dir.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).expect("bind unix socket");
+    tokio::spawn(crate::serve::serve_unix(listener, router));
+
+    let client_dir = tempfile::tempdir().expect("client dir");
+    let mut manager = may_client::session::SessionManager::at(client_dir.path().join("may"))
+        .await
+        .expect("session manager");
+    manager.attach_daemon(may_client::client::DaemonClient::new(socket));
+    manager.set_execution_mode_override(Some(crate::session::ExecutionMode::Orchestrator));
+    let id = manager.issue_session_name().await.expect("issued name");
+    manager
+        .create_session_in_profile(id.clone(), Some("stub::lead-model".to_string()), None)
+        .expect("ephemeral session");
+    let mode = crate::session::ExecutionMode::Fusion {
+        sidekick_model: crate::model_selector::ModelSelector::new("stub", "sidekick-model"),
+    };
+    manager
+        .current_mut()
+        .expect("current session")
+        .execution_mode = Some(mode.clone());
+
+    manager
+        .ensure_persisted()
+        .await
+        .expect("materialize session");
+
+    assert!(
+        manager.current().is_some_and(|session| session.persisted),
+        "materialization marks the session persisted"
+    );
+    assert_eq!(
+        state
+            .db()
+            .session_execution_mode(id.as_str())
+            .await
+            .expect("persisted execution mode"),
+        mode,
+        "the session's own selection wins over the client-wide mode override"
+    );
+
+    let standard_id = manager.issue_session_name().await.expect("issued name");
+    manager
+        .create_session_in_profile(
+            standard_id.clone(),
+            Some("stub::lead-model".to_string()),
+            None,
+        )
+        .expect("second ephemeral session");
+    assert_eq!(
+        manager
+            .current()
+            .and_then(|session| session.execution_mode.clone()),
+        Some(crate::session::ExecutionMode::Orchestrator),
+        "the client-wide override seeds the next ephemeral session"
+    );
+    manager
+        .current_mut()
+        .expect("current session")
+        .execution_mode = Some(crate::session::ExecutionMode::Standard);
+    manager
+        .ensure_persisted()
+        .await
+        .expect("materialize standard session");
+    assert_eq!(
+        state
+            .db()
+            .session_execution_mode(standard_id.as_str())
+            .await
+            .expect("persisted execution mode"),
+        crate::session::ExecutionMode::Standard,
+        "an explicit Standard selection does not inherit the client-wide override"
+    );
 }
 
 #[tokio::test]

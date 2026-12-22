@@ -311,6 +311,12 @@ impl FusionPairState {
         }
     }
 
+    /// Whether a lead turn is currently in flight.
+    #[must_use]
+    pub fn is_lead_running(&self) -> bool {
+        self.lead_running.load(Ordering::Acquire)
+    }
+
     /// Whether a sidekick turn is currently in flight.
     #[must_use]
     pub fn is_sidekick_running(&self) -> bool {

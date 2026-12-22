@@ -76,6 +76,20 @@ impl fmt::Display for ExecutionMode {
     }
 }
 
+/// Which member of a Fusion pair is actively running a turn.
+///
+/// This is live runtime state, not part of the persisted [`ExecutionMode`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, skyzen::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FusionAgent {
+    /// The user-facing lead session is running.
+    Lead,
+    /// The hidden companion sidekick is running.
+    Sidekick,
+}
+
 /// Error returned when parsing a persisted or CLI execution mode fails.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(

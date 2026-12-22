@@ -2396,8 +2396,10 @@ pub struct StatusContext<'a> {
     pub queue_count: usize,
     /// Questions the agent asked that wait for an answer.
     pub open_questions: usize,
-    /// Session execution mode (`Standard` or `Orchestrator`).
+    /// Session execution mode.
     pub execution_mode: may_protocol::execution_mode::ExecutionMode,
+    /// Fusion pair member actively running, when one is.
+    pub fusion_active_agent: Option<may_protocol::execution_mode::FusionAgent>,
     /// The session grants every approval request without asking.
     pub yolo: bool,
     /// Memory is disabled for the rest of this session.
@@ -4728,9 +4730,40 @@ fn format_turn_tokens(tokens: u64) -> String {
     }
 }
 
+/// Spans of a Fusion pair as `<lead> ◆ <sidekick>`; the active member is
+/// white and the inactive or idle members gray.
+fn fusion_pair_spans<'a>(
+    lead: &'a str,
+    sidekick_model: &may_protocol::model_selector::ModelSelector,
+    active: Option<may_protocol::execution_mode::FusionAgent>,
+) -> Vec<Span<'a>> {
+    let active_style = Style::default().fg(Color::White);
+    let idle_style = Style::default().fg(Color::DarkGray);
+    let style_for = |agent| {
+        if active == Some(agent) {
+            active_style
+        } else {
+            idle_style
+        }
+    };
+    let sidekick =
+        may_providers::models::model_display_label_with_effort(sidekick_model.model_id());
+    vec![
+        Span::styled(
+            lead,
+            style_for(may_protocol::execution_mode::FusionAgent::Lead),
+        ),
+        Span::styled(" ◆ ", idle_style),
+        Span::styled(
+            sidekick,
+            style_for(may_protocol::execution_mode::FusionAgent::Sidekick),
+        ),
+    ]
+}
+
 /// Render the status bar into the lines vector. `width` is the render width;
 /// context usage is pinned to the right edge.
-fn render_status_line(lines: &mut Vec<Line<'_>>, ctx: &StatusContext<'_>, width: usize) {
+fn render_status_line<'a>(lines: &mut Vec<Line<'a>>, ctx: &StatusContext<'a>, width: usize) {
     // Live activity sits on its own line above the bar: what the model is
     // doing plus how much it has produced this turn.
     if let Some(activity) = ctx.activity {
@@ -4759,8 +4792,26 @@ fn render_status_line(lines: &mut Vec<Line<'_>>, ctx: &StatusContext<'_>, width:
         return;
     }
 
-    let mut parts = vec![ctx.cwd.to_string(), ctx.model.to_string()];
+    let status_style = Style::default().fg(Color::Cyan);
+    let mut status_spans = vec![
+        Span::styled(ctx.cwd, status_style),
+        Span::styled(" · ", status_style),
+    ];
+    match &ctx.execution_mode {
+        may_protocol::execution_mode::ExecutionMode::Fusion { sidekick_model } => {
+            status_spans.extend(fusion_pair_spans(
+                ctx.model,
+                sidekick_model,
+                ctx.fusion_active_agent,
+            ));
+        }
+        may_protocol::execution_mode::ExecutionMode::Standard
+        | may_protocol::execution_mode::ExecutionMode::Orchestrator => {
+            status_spans.push(Span::styled(ctx.model, status_style));
+        }
+    }
 
+    let mut parts = Vec::new();
     if let Some(rate) = ctx.decode_rate {
         if rate >= 100.0 {
             parts.push(format!("{rate:.0} tok/s"));
@@ -4773,14 +4824,8 @@ fn render_status_line(lines: &mut Vec<Line<'_>>, ctx: &StatusContext<'_>, width:
         parts.push(format!("Q:{}", ctx.queue_count));
     }
 
-    match &ctx.execution_mode {
-        may_protocol::execution_mode::ExecutionMode::Standard => {}
-        may_protocol::execution_mode::ExecutionMode::Orchestrator => {
-            parts.push("orchestrator · /orchestrator".to_string());
-        }
-        may_protocol::execution_mode::ExecutionMode::Fusion { sidekick_model } => {
-            parts.push(format!("fusion ({sidekick_model}) · /fusion"));
-        }
+    if ctx.execution_mode.is_orchestrator() {
+        parts.push("orchestrator · /orchestrator".to_string());
     }
 
     if ctx.yolo {
@@ -4797,6 +4842,10 @@ fn render_status_line(lines: &mut Vec<Line<'_>>, ctx: &StatusContext<'_>, width:
 
     if let Some(background) = background_summary(ctx.shells, ctx.subagents) {
         parts.push(background);
+    }
+    for part in parts {
+        status_spans.push(Span::styled(" · ", status_style));
+        status_spans.push(Span::styled(part, status_style));
     }
 
     // Context usage pinned to the right edge: `4.8K / 120.0K (4%)`.
@@ -4822,37 +4871,29 @@ fn render_status_line(lines: &mut Vec<Line<'_>>, ctx: &StatusContext<'_>, width:
         ctx.index_loading.then_some(ctx.spinner_frame),
     );
 
-    let status_text = parts.join(" · ");
-    let status_style = Style::default().fg(Color::Cyan);
+    let status_width = status_spans.iter().map(Span::width).sum::<usize>();
     let warn_style = Style::default().fg(Color::Yellow);
 
     let bar_width = index_bar.as_ref().map_or(0, |bar| {
         bar.iter().map(Span::width).sum::<usize>() + " · ".width()
     });
+    let mut spans = status_spans;
+    if let Some(bar) = index_bar {
+        spans.push(Span::styled(" · ", status_style));
+        spans.extend(bar);
+    }
     if let Some(usage) = usage {
         let pad = width
-            .saturating_sub(status_text.width() + bar_width + usage.width())
+            .saturating_sub(status_width + bar_width + usage.width())
             .max(1);
-        let mut spans = vec![Span::styled(status_text, status_style)];
-        if let Some(bar) = index_bar {
-            spans.push(Span::styled(" · ", status_style));
-            spans.extend(bar);
-        }
         spans.push(Span::raw(" ".repeat(pad)));
         spans.push(Span::styled(usage.usage, status_style));
         if let Some(warn) = usage.warn {
             spans.push(Span::styled(" · ", status_style));
             spans.push(Span::styled(warn, warn_style));
         }
-        lines.push(Line::from(spans));
-    } else {
-        let mut spans = vec![Span::styled(status_text, status_style)];
-        if let Some(bar) = index_bar {
-            spans.push(Span::styled(" · ", status_style));
-            spans.extend(bar);
-        }
-        lines.push(Line::from(spans));
     }
+    lines.push(Line::from(spans));
 }
 
 /// Status-bar counts for running shells and subagents: `2 shells, 1 subagent ↓`.
@@ -6700,14 +6741,14 @@ mod tests {
     use super::TurnEnd;
     use super::{Card, RowChangeKind, RowView, SubagentState, card_lines};
     use super::{
-        ChatElement, ChatStream, InputContext, ToolCallImage, ToolDisplay, ToolStatus,
-        background_summary, build_plain_wrapped_lines_unified, format_cost_usd, format_number,
-        format_status_usage, index_bar, render_input_line, render_tool_inline,
+        ChatElement, ChatStream, InputContext, StatusContext, ToolCallImage, ToolDisplay,
+        ToolStatus, background_summary, build_plain_wrapped_lines_unified, format_cost_usd,
+        format_number, format_status_usage, index_bar, render_input_line, render_tool_inline,
         terminal_mode_marker,
     };
     use crate::queue::Attachment;
     use crate::state::CompactionMeter;
-    use ratatui::style::Style;
+    use ratatui::style::{Color, Style};
 
     #[test]
     fn usage_shows_the_wall_clock_split() {
@@ -6849,7 +6890,6 @@ mod tests {
     }
     use crate::ui::streaming_markdown::IMAGE_HEIGHT;
     use aither_sandbox::{Interpreter, SandboxMode};
-    use ratatui::style::Color;
     use ratatui::text::Line;
     use std::path::PathBuf;
 
@@ -7410,6 +7450,7 @@ mod tests {
                             queue_count: 0,
                             open_questions: 0,
                             execution_mode: may_protocol::execution_mode::ExecutionMode::Standard,
+                            fusion_active_agent: None,
                             yolo: false,
                             memory_off: false,
                             shells: 0,
@@ -9745,6 +9786,7 @@ mod tests {
                             queue_count: 0,
                             open_questions: 0,
                             execution_mode: may_protocol::execution_mode::ExecutionMode::Standard,
+                            fusion_active_agent: None,
                             yolo: false,
                             memory_off: false,
                             shells: 0,
@@ -10044,6 +10086,7 @@ mod tests {
             queue_count: 0,
             open_questions: 0,
             execution_mode: may_protocol::execution_mode::ExecutionMode::Standard,
+            fusion_active_agent: None,
             yolo: false,
             memory_off: false,
             shells: 0,
@@ -10091,6 +10134,7 @@ mod tests {
             queue_count: 0,
             open_questions: 0,
             execution_mode: may_protocol::execution_mode::ExecutionMode::Standard,
+            fusion_active_agent: None,
             yolo: false,
             memory_off: false,
             shells: 0,
@@ -10130,6 +10174,76 @@ mod tests {
         );
         let held = CompactionMeter::Compacted { until: now };
         assert!(status_row(held).trim_end().ends_with("Compacted"));
+    }
+
+    fn fusion_status_context(
+        active: Option<may_protocol::execution_mode::FusionAgent>,
+    ) -> StatusContext<'static> {
+        StatusContext {
+            model: "GPT-6.3 Astra",
+            usage: None,
+            compaction: CompactionMeter::Idle,
+            context_policy: aither_agent::ContextPolicy::default(),
+            queue_count: 0,
+            open_questions: 0,
+            execution_mode: may_protocol::execution_mode::ExecutionMode::Fusion {
+                sidekick_model: may_protocol::model_selector::ModelSelector::new(
+                    "devin",
+                    "swe-2-high",
+                ),
+            },
+            fusion_active_agent: active,
+            yolo: false,
+            memory_off: false,
+            shells: 0,
+            subagents: 0,
+            decode_rate: None,
+            status_message: None,
+            cwd: "~",
+            activity: None,
+            spinner_frame: 0,
+            index_coverage: None,
+            index_failed: false,
+            index_loading: false,
+        }
+    }
+
+    fn fusion_status_line(
+        active: Option<may_protocol::execution_mode::FusionAgent>,
+    ) -> ratatui::text::Line<'static> {
+        let status = fusion_status_context(active);
+        let mut lines = Vec::new();
+        super::render_status_line(&mut lines, &status, 100);
+        lines.pop().expect("status line")
+    }
+
+    #[test]
+    fn fusion_status_shows_the_model_pair_without_the_raw_selector() {
+        let line = fusion_status_line(None);
+        let text = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(text.starts_with("~ · GPT-6.3 Astra ◆ SWE-2 High"), "{text}");
+        assert!(!text.contains("devin::"), "{text}");
+        assert!(!text.contains("fusion ("), "{text}");
+        assert!(!text.contains("/fusion"), "{text}");
+        assert_eq!(line.spans[2].style.fg, Some(Color::DarkGray));
+        assert_eq!(line.spans[4].style.fg, Some(Color::DarkGray));
+    }
+
+    #[test]
+    fn fusion_status_highlights_only_the_active_member() {
+        use may_protocol::execution_mode::FusionAgent;
+
+        let lead = fusion_status_line(Some(FusionAgent::Lead));
+        assert_eq!(lead.spans[2].style.fg, Some(Color::White));
+        assert_eq!(lead.spans[4].style.fg, Some(Color::DarkGray));
+
+        let sidekick = fusion_status_line(Some(FusionAgent::Sidekick));
+        assert_eq!(sidekick.spans[2].style.fg, Some(Color::DarkGray));
+        assert_eq!(sidekick.spans[4].style.fg, Some(Color::White));
     }
 
     /// Render a sample screen and write every cell as JSON lines to

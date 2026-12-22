@@ -402,6 +402,124 @@ pub fn model_display_name(model_id: &str) -> Option<&'static str> {
     None
 }
 
+/// Human-readable family label for `model_id`: its official display name
+/// when one is known, otherwise the humanized effort-family base uid.
+#[must_use]
+pub fn model_display_label(model_id: &str) -> String {
+    model_display_name(model_id).map_or_else(
+        || humanize_model_uid(&effort_family_base(model_id)),
+        str::to_string,
+    )
+}
+
+/// Human-readable label for `model_id` that preserves an effort rung encoded
+/// in the uid (`SWE-2 High` for `swe-2-high`).
+///
+/// Official display names win; unknown ids fall back to a humanized uid
+/// rather than the raw selector.
+#[must_use]
+pub fn model_display_label_with_effort(model_id: &str) -> String {
+    if let Some(name) =
+        lookup_model_info(model_id).and_then(aither_models::ModelEntry::display_name)
+    {
+        return name.to_string();
+    }
+    if let Some(rung) = effort_uid_token(model_id) {
+        let family = effort_family_base(model_id);
+        if let Some(base) =
+            lookup_model_info(&family).and_then(aither_models::ModelEntry::display_name)
+        {
+            return format!("{base} {}", humanized_model_word(rung));
+        }
+    }
+    humanize_model_uid(model_id)
+}
+
+/// Capitalize one alphabetic model-uid word, keeping known model acronyms
+/// uppercase.
+fn humanized_model_word(word: &str) -> String {
+    match word.to_ascii_lowercase().as_str() {
+        "gpt" | "swe" => word.to_ascii_uppercase(),
+        "xhigh" => "XHigh".to_string(),
+        _ if word.chars().all(char::is_alphabetic) => {
+            let mut chars = word.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
+            })
+        }
+        _ => word.to_string(),
+    }
+}
+
+/// Whether `token` begins a version number (`5`, `6.3`), unlike an
+/// alphanumeric model suffix such as `4o` or `70b`.
+fn version_number_token(token: &str) -> bool {
+    token
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_digit())
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+}
+
+/// Whether `token` is a decimal component of a model version.
+fn numeric_version_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 2 && token.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Consume dotted numeric version components beginning at `tokens[start]`.
+fn consume_version_tokens(tokens: &[&str], start: usize) -> (String, usize) {
+    let mut version = tokens[start].to_string();
+    let mut consumed = 1;
+    while numeric_version_token(tokens[start])
+        && start + consumed < tokens.len()
+        && numeric_version_token(tokens[start + consumed])
+    {
+        version.push('.');
+        version.push_str(tokens[start + consumed]);
+        consumed += 1;
+    }
+    (version, consumed)
+}
+
+/// Humanize a hyphenated model uid whose official display name is unknown.
+/// Brand-version pairs keep their hyphen (`SWE-2.1`), while descriptive words
+/// and efforts become title case.
+fn humanize_model_uid(model_id: &str) -> String {
+    let tokens = model_id
+        .split('-')
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
+    let mut parts = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        let lower = token.to_ascii_lowercase();
+        let brand_version = matches!(lower.as_str(), "gpt" | "swe")
+            && index + 1 < tokens.len()
+            && version_number_token(tokens[index + 1]);
+        if brand_version {
+            let (version, consumed) = consume_version_tokens(&tokens, index + 1);
+            let brand = lower.to_ascii_uppercase();
+            parts.push(format!("{brand}-{version}"));
+            index += 1 + consumed;
+        } else if version_number_token(token) {
+            let (version, consumed) = consume_version_tokens(&tokens, index);
+            parts.push(version);
+            index += consumed;
+        } else {
+            parts.push(humanized_model_word(token));
+            index += 1;
+        }
+    }
+    if parts.is_empty() {
+        model_id.to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 /// The context window of `model_id` on `provider_id`: what the provider
 /// reports in its model list, else the `aither_models` table (also looked up
 /// by effort family, so `o4-mini-high` resolves like `o4-mini`).
@@ -793,6 +911,38 @@ mod tests {
         assert!(
             !outdated("ministral-3-14b-2512"),
             "parameter size 8b must not outrank version 3"
+        );
+    }
+
+    #[test]
+    fn variant_labels_preserve_effort_and_humanize_unknown_uids() {
+        assert_eq!(
+            super::model_display_label_with_effort("swe-2-high"),
+            "SWE-2 High"
+        );
+        assert_eq!(
+            super::model_display_label_with_effort("swe-2-1-medium"),
+            "SWE-2.1 Medium"
+        );
+        assert_eq!(
+            super::model_display_label_with_effort(
+                "fusion-claude-fable-5-2-high-sidekick-swe-2-1-medium"
+            ),
+            "Fusion Claude Fable 5.2 High Sidekick SWE-2.1 Medium"
+        );
+        assert_eq!(
+            super::model_display_label_with_effort("grok-4.7"),
+            "Grok 4.7"
+        );
+        assert_eq!(
+            super::model_display_label_with_effort("grok-4.7-high"),
+            "Grok 4.7 High"
+        );
+        assert_eq!(super::model_display_label("gpt-6.3-astra"), "GPT-6.3 Astra");
+        assert_eq!(
+            super::model_display_label("gpt-6.3-astra-high"),
+            "GPT-6.3 Astra",
+            "the family label keeps the existing lead-model behavior of folding effort rungs"
         );
     }
 

@@ -1214,7 +1214,7 @@ impl ApiSession {
             profile_id: summary.profile_id,
             model,
             reasoning_effort: summary.reasoning_effort.clone(),
-            runtime: summary.runtime.clone().into(),
+            runtime: summary.runtime.into(),
             repo: summary.repo.clone(),
             cursor: None,
             location: None,
@@ -1798,6 +1798,7 @@ impl From<may_protocol::session_runtime::SessionRuntimeSummary> for SessionRunti
             state: summary.state,
             plan_state: summary.plan_state,
             execution_mode: summary.execution_mode,
+            fusion_active_agent: None,
             yolo: summary.yolo,
             truman: summary.truman,
             memory_off: summary.memory_off,
@@ -1928,6 +1929,9 @@ pub struct SessionRuntimeResponse {
     pub plan_state: SessionPlanState,
     /// The session's execution mode, orthogonal to `plan_state`.
     pub execution_mode: may_protocol::execution_mode::ExecutionMode,
+    /// Fusion pair member actively running, when one is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fusion_active_agent: Option<may_protocol::execution_mode::FusionAgent>,
     /// Whether unattended approvals are on.
     pub yolo: bool,
     /// Experimental Truman mode state, when active for this session.
@@ -1965,6 +1969,7 @@ impl Default for SessionRuntimeResponse {
             state: SessionRuntimeState::Idle,
             plan_state: SessionPlanState::Disabled,
             execution_mode: may_protocol::execution_mode::ExecutionMode::Standard,
+            fusion_active_agent: None,
             yolo: false,
             truman: None,
             memory_off: false,

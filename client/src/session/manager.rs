@@ -71,6 +71,9 @@ pub struct Session {
     pub updated_at: Timestamp,
     /// Whether this session has been persisted to disk.
     pub persisted: bool,
+    /// Execution mode chosen before persistence; `None` inherits the
+    /// manager's override, or the daemon's configured default without one.
+    pub execution_mode: Option<super::ExecutionMode>,
     /// Repository the session is bound to, when one was named at launch.
     pub repo: Option<String>,
     /// The host directory the session works in; `None` for a repo-less chat
@@ -468,7 +471,7 @@ pub struct SessionManager {
     launch: SessionLaunch,
     /// A repository start for the next session only.
     once: Option<SessionLaunch>,
-    /// Execution mode override applied to newly materialized sessions (from CLI `--mode`).
+    /// Execution mode override seeding new ephemeral sessions (from CLI `--mode`).
     execution_mode_override: Option<super::ExecutionMode>,
 }
 
@@ -630,6 +633,7 @@ impl SessionManager {
             created_at: now,
             updated_at: now,
             persisted: false,
+            execution_mode: self.execution_mode_override.clone(),
             repo,
             cwd,
             events_cursor: None,
@@ -674,7 +678,7 @@ impl SessionManager {
     /// # Errors
     /// Returns [`SessionError::NoActiveSession`] when no session is active, or [`SessionError`] on persistence failure.
     pub async fn ensure_persisted(&mut self) -> Result<(), SessionError> {
-        let (session_id, _title, model, profile_id, already_persisted, cwd) = {
+        let (session_id, _title, model, profile_id, already_persisted, cwd, execution_mode) = {
             let session = self.current.as_ref().ok_or(SessionError::NoActiveSession)?;
             (
                 session.id.as_str().to_string(),
@@ -683,6 +687,7 @@ impl SessionManager {
                 session.profile_id.clone(),
                 session.persisted,
                 session.cwd.clone(),
+                session.execution_mode.clone(),
             )
         };
 
@@ -715,7 +720,8 @@ impl SessionManager {
                         cloud: cloud.map(|machine_type| {
                             crate::daemon::types::CloudSessionRequest { machine_type }
                         }),
-                        execution_mode: self.execution_mode_override.clone(),
+                        execution_mode: execution_mode
+                            .or_else(|| self.execution_mode_override.clone()),
                     },
                 )
                 .await?;
@@ -808,6 +814,7 @@ impl SessionManager {
             created_at,
             updated_at,
             persisted: true,
+            execution_mode: None,
             repo: None,
             cwd: None,
             events_cursor: api.cursor,
@@ -833,6 +840,7 @@ impl SessionManager {
             created_at: now,
             updated_at: now,
             persisted: true,
+            execution_mode: None,
             repo: None,
             cwd: None,
             events_cursor: None,
@@ -1087,6 +1095,27 @@ mod launch_tests {
         assert_eq!(
             SessionLaunch::Repo("acme/app".into()).repo(),
             Some("acme/app".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_execution_mode_override_seeds_each_new_ephemeral_session() {
+        let (_tmp, mut manager) = manager().await;
+        manager.set_execution_mode_override(Some(crate::session::ExecutionMode::Orchestrator));
+
+        let first = manager
+            .create_session(SessionId::from_string("amber-river"))
+            .unwrap();
+        assert_eq!(
+            first.execution_mode,
+            Some(crate::session::ExecutionMode::Orchestrator)
+        );
+        let second = manager
+            .create_session(SessionId::from_string("cedar-stone"))
+            .unwrap();
+        assert_eq!(
+            second.execution_mode,
+            Some(crate::session::ExecutionMode::Orchestrator)
         );
     }
 
