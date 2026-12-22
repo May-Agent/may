@@ -185,6 +185,7 @@ async fn fetch_models_for_provider(
             | ProviderType::XAI
             | ProviderType::Ollama
             | ProviderType::LMStudio
+            | ProviderType::Quotio
             | ProviderType::Custom
     ) {
         return fetch_openai_compatible_models(id, api_key, base_url).await;
@@ -240,6 +241,7 @@ async fn fetch_models_for_provider(
         | ProviderType::Grok
         | ProviderType::Ollama
         | ProviderType::LMStudio
+        | ProviderType::Quotio
         | ProviderType::Custom => unreachable!("handled above"),
     };
 

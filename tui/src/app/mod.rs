@@ -85,8 +85,8 @@ use aither_agent::{OutputKind, RunOutcome, ToolOrigin};
 use super::state::{
     ActiveTextInput, AppMode, AskUserState, AuthReturn, ChatgptAuthStatus, ConfigEditMode,
     ConfigState, CopilotAuthStatus, GrokAuthStatus, ImageViewState, McpAddMode,
-    OpenrouterAuthStatus, PasteFilter, QuitConfirmState, ResumePickerState, SelectionPoint,
-    SkillAddMode, SshAddMode, StatusNotice, TextSelection, detect_api_key_from_env,
+    OpenrouterAuthStatus, PasteFilter, QuitConfirmState, QuotioAuthStatus, ResumePickerState,
+    SelectionPoint, SkillAddMode, SshAddMode, StatusNotice, TextSelection, detect_api_key_from_env,
 };
 
 /// Screen rect an inline image was painted into last frame — hit-tested on
@@ -235,6 +235,8 @@ pub struct App {
     pub grok_auth_status: Option<GrokAuthStatus>,
     /// `OpenRouter` OAuth authentication status
     pub openrouter_auth_status: Option<OpenrouterAuthStatus>,
+    /// Quotio local connection status
+    pub quotio_auth_status: Option<QuotioAuthStatus>,
     /// Selected row in the `/login` provider picker
     pub login_selected: usize,
     /// A forge login's current step, while `AppMode::ForgeAuth` runs.
@@ -899,6 +901,7 @@ impl App {
             chatgpt_auth_status: None,
             grok_auth_status: None,
             openrouter_auth_status: None,
+            quotio_auth_status: None,
             login_selected: 0,
             forge_auth: None,
             auth_return: AuthReturn::Config,
@@ -3747,6 +3750,7 @@ impl App {
                 Ok(None)
             }
             AppMode::GrokAuth => Ok(super::reducer::manage::handle_grok_auth_key(self, code)),
+            AppMode::QuotioAuth => Ok(super::reducer::manage::handle_quotio_auth_key(self, code)),
             AppMode::OpenrouterAuth => Ok(super::reducer::manage::handle_openrouter_auth_key(
                 self, code,
             )),
@@ -4105,6 +4109,7 @@ impl App {
     #[must_use]
     pub const fn auth_return_mode(&self) -> AppMode {
         match self.auth_return {
+            AuthReturn::Chat => AppMode::Chat,
             AuthReturn::Config => AppMode::Config,
             AuthReturn::Login => AppMode::Login,
         }
@@ -4163,6 +4168,41 @@ impl App {
         self.openrouter_auth_status = Some(OpenrouterAuthStatus::Failed(error));
     }
 
+    /// Start the Quotio local connection flow.
+    pub fn start_quotio_auth(&mut self) {
+        self.mode = AppMode::QuotioAuth;
+        self.quotio_auth_status = Some(QuotioAuthStatus::Working {
+            step: crate::state::QuotioAuthStep::CheckingApp,
+        });
+    }
+
+    /// Move the Quotio flow to `step`.
+    pub fn quotio_auth_step(&mut self, step: crate::state::QuotioAuthStep) {
+        self.quotio_auth_status = Some(QuotioAuthStatus::Working { step });
+    }
+
+    /// Mark Quotio connected.
+    pub fn quotio_auth_success(
+        &mut self,
+        version: String,
+        app_version: Option<String>,
+        model_count: usize,
+    ) {
+        self.quotio_auth_status = Some(QuotioAuthStatus::Success {
+            version,
+            app_version,
+            model_count,
+        });
+    }
+
+    /// Mark the Quotio flow failed at `step`.
+    pub fn quotio_auth_failed(&mut self, step: crate::state::QuotioAuthStep, error: String) {
+        self.quotio_auth_status = Some(QuotioAuthStatus::Failed {
+            step,
+            message: error,
+        });
+    }
+
     /// Whether the `/login` provider `id` already has working credentials.
     #[must_use]
     pub fn login_signed_in(&self, id: &str) -> bool {
@@ -4173,6 +4213,11 @@ impl App {
                 .config
                 .provider
                 .get("openrouter")
+                .is_some_and(|instance| instance.api_key.is_some()),
+            "quotio" => self
+                .config
+                .provider
+                .get("quotio")
                 .is_some_and(|instance| instance.api_key.is_some()),
             _ => false,
         }
@@ -5532,6 +5577,25 @@ impl App {
                 ));
             return Some(SendAction::NewSession);
         }
+        // `/login` opens the picker; `/login quotio` starts that local
+        // connection flow directly. Either way the line is a command, never
+        // a message to the agent.
+        if attachments.is_empty()
+            && let Some(rest) = trimmed.strip_prefix(SlashCommand::Login.name())
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let provider = rest.trim();
+            if provider.is_empty() {
+                self.login_selected = 0;
+                self.mode = AppMode::Login;
+            } else if provider.eq_ignore_ascii_case("quotio") {
+                self.auth_return = AuthReturn::Chat;
+                return Some(SendAction::StartQuotioAuth);
+            } else {
+                self.chat.push_error("Usage: /login [quotio]");
+            }
+            return None;
+        }
         // `/progress` is a side request too: never a message to the agent.
         if attachments.is_empty()
             && let Some(rest) = trimmed.strip_prefix(SlashCommand::Progress.name())
@@ -6588,6 +6652,8 @@ pub enum SendAction {
     },
     /// Start `OpenRouter` OAuth authentication.
     StartOpenrouterAuth,
+    /// Start the local Quotio helper connection flow.
+    StartQuotioAuth,
     /// Open the `OpenRouter` authorization URL in a browser.
     OpenOpenrouterAuthUrl {
         /// Authorization URL to open in the browser.
@@ -7397,6 +7463,47 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) -> Option<SendAction> {
         app.handle_key(code, KeyModifiers::NONE).expect("key")
+    }
+
+    /// Typed `/login quotio` starts its connection flow instead of reaching
+    /// the model as chat text.
+    #[tokio::test]
+    async fn typed_login_quotio_starts_the_connection_flow() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _id) = app_with_session(dir.path()).await;
+        app.input = "/login quotio".to_string();
+        app.cursor = app.input.len();
+        let action = app.prepare_message(super::PendingUserMessageMode::Queue);
+        assert!(matches!(action, Some(SendAction::StartQuotioAuth)));
+        assert!(matches!(app.auth_return, super::AuthReturn::Chat));
+    }
+
+    /// Esc leaves a running Quotio connection flow without writing config.
+    #[tokio::test]
+    async fn esc_cancels_the_quotio_connection_flow() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _id) = app_with_session(dir.path()).await;
+        app.auth_return = super::AuthReturn::Login;
+        app.start_quotio_auth();
+        assert!(press(&mut app, KeyCode::Esc).is_none());
+        assert!(matches!(app.mode, AppMode::Login));
+        assert!(app.quotio_auth_status.is_none());
+        assert!(!app.config.provider.contains_key("quotio"));
+    }
+
+    /// An unknown `/login` argument is a command usage error, not a prompt.
+    #[tokio::test]
+    async fn typed_login_unknown_provider_is_not_sent_to_the_model() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _id) = app_with_session(dir.path()).await;
+        app.input = "/login unknown".to_string();
+        app.cursor = app.input.len();
+        let action = app.prepare_message(super::PendingUserMessageMode::Queue);
+        assert!(action.is_none());
+        assert!(app.chat.elements().iter().any(|element| matches!(
+            element,
+            ChatElement::Error { message } if message == "Usage: /login [quotio]"
+        )));
     }
 
     /// Sending without a configured model must not reach the send path —

@@ -456,6 +456,58 @@ pub async fn context_report(
     json_ok_response(&report)
 }
 
+/// Collect the optional Quotio account-quota section without letting helper
+/// failure alter the session's own usage aggregation.
+async fn collect_quotio_usage(
+    config: &may_config::config::MayConfig,
+) -> Option<may_protocol::quotio::QuotioUsageReport> {
+    let enabled = config.provider.get("quotio").is_some_and(|instance| {
+        instance.enabled
+            && instance.resolve_type("quotio") == may_config::config::ProviderType::Quotio
+    });
+    if !enabled {
+        return None;
+    }
+
+    let unavailable = |detail: String| {
+        Some(may_protocol::quotio::QuotioUsageReport {
+            status: may_protocol::quotio::QuotioCollectionStatus::Unavailable,
+            detail: Some(detail),
+            snapshot: None,
+        })
+    };
+    let cli_proxy_config = match config.quotio.cli_proxy_config.clone() {
+        explicit @ Some(_) => explicit,
+        None => match may_quotio::default_cli_proxy_config_path() {
+            Some(path)
+                if async_fs::metadata(&path)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file()) =>
+            {
+                Some(path)
+            }
+            _ => None,
+        },
+    };
+    let collection = async {
+        let helper = may_quotio::resolve_helper(&config.quotio).await?;
+        may_quotio::verify_helper_signature(&helper.helper_path).await?;
+        may_quotio::collect_usage(
+            &helper.helper_path,
+            cli_proxy_config.as_deref(),
+            config.quotio.query_timeout,
+        )
+        .await
+    };
+    match collection.await {
+        Ok(report) => Some(report),
+        Err(error) => {
+            tracing::debug!(%error, "Quotio quota collection failed");
+            unavailable(error.to_string())
+        }
+    }
+}
+
 /// Answer of `GET /api/sessions/{id}/usage`: the session's provider usage
 /// aggregated out of its request log, no agent needed.
 pub async fn usage_report(
@@ -464,29 +516,25 @@ pub async fn usage_report(
 ) -> SkyResult<skyzen::Response> {
     let session_id = session_id_param(&params)?;
     let db = state.runtime_service.db();
-    let rows = db
-        .request_logs_for_session(&session_id)
-        .await
-        .map_err(internal_error)?;
-    let intervals = db
-        .session_intervals(&session_id)
-        .await
-        .map_err(internal_error)?;
-    let misses = db
-        .cache_misses_for_session(&session_id)
-        .await
-        .map_err(internal_error)?;
-    let created_at_ms = db
-        .get_session(&session_id)
-        .await
-        .map_err(internal_error)?
-        .and_then(|session| {
-            session
-                .created_at
-                .parse::<jiff::Timestamp>()
-                .ok()
-                .map(jiff::Timestamp::as_millisecond)
-        });
+    let config = state.config.load_full();
+    let quotio = collect_quotio_usage(&config);
+    let (rows, intervals, misses, session, quotio) = futures_util::join!(
+        db.request_logs_for_session(&session_id),
+        db.session_intervals(&session_id),
+        db.cache_misses_for_session(&session_id),
+        db.get_session(&session_id),
+        quotio,
+    );
+    let rows = rows.map_err(internal_error)?;
+    let intervals = intervals.map_err(internal_error)?;
+    let misses = misses.map_err(internal_error)?;
+    let created_at_ms = session.map_err(internal_error)?.and_then(|session| {
+        session
+            .created_at
+            .parse::<jiff::Timestamp>()
+            .ok()
+            .map(jiff::Timestamp::as_millisecond)
+    });
     let now_ms = jiff::Timestamp::now().as_millisecond();
     if let Some(sidekick_id) = db
         .companion_session_for(&session_id, crate::fusion::SIDEKICK_ROLE)
@@ -498,7 +546,7 @@ pub async fn usage_report(
             db.cache_misses_for_session(&sidekick_id),
         )
         .map_err(internal_error)?;
-        return json_ok_response(&crate::agent::assemble_fusion_usage_report(
+        let mut report = crate::agent::assemble_fusion_usage_report(
             &session_id,
             &rows,
             &misses,
@@ -508,16 +556,20 @@ pub async fn usage_report(
             &intervals,
             created_at_ms,
             now_ms,
-        ));
+        );
+        report.quotio = quotio;
+        return json_ok_response(&report);
     }
-    json_ok_response(&crate::agent::assemble_usage_report(
+    let mut report = crate::agent::assemble_usage_report(
         &session_id,
         &rows,
         &misses,
         &intervals,
         created_at_ms,
         now_ms,
-    ))
+    );
+    report.quotio = quotio;
+    json_ok_response(&report)
 }
 
 /// `POST /api/sessions/{id}/context-dump`: writes the assembled context to

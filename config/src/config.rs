@@ -107,6 +107,9 @@ pub enum ConfigError {
     /// Invalid `[experimental]` config.
     #[error("invalid experimental config: {0}")]
     InvalidExperimentalConfig(String),
+    /// Invalid `[quotio]` config.
+    #[error("invalid quotio config: {0}")]
+    InvalidQuotioConfig(String),
     /// A provider instance already exists under the ID with a different type.
     #[error(
         "provider `{id}` is configured as {actual:?}, not {expected:?}; refusing to overwrite it"
@@ -207,6 +210,8 @@ pub enum ProviderType {
     XAI,
     /// xAI Grok subscription (OAuth, `api.x.ai`)
     Grok,
+    /// Quotio-managed local `CLIProxyAPI` (`OpenAI` chat-completions format)
+    Quotio,
     /// Custom provider (user specifies `base_url`)
     Custom,
 }
@@ -225,6 +230,7 @@ impl ProviderType {
             Self::OpenRouter
             | Self::Ollama
             | Self::LMStudio
+            | Self::Quotio
             | Self::Custom
             | Self::Copilot
             | Self::Chatgpt => None,
@@ -253,6 +259,7 @@ impl ProviderType {
             | Self::Mistral
             | Self::XAI
             | Self::Grok
+            | Self::Quotio
             | Self::Custom => None,
         }
     }
@@ -301,6 +308,7 @@ impl ProviderType {
         Self::Mistral,
         Self::XAI,
         Self::Grok,
+        Self::Quotio,
         Self::Custom,
     ];
 
@@ -322,6 +330,7 @@ impl ProviderType {
             Self::Mistral => "Mistral AI",
             Self::XAI => "xAI (Grok)",
             Self::Grok => "xAI Grok (subscription)",
+            Self::Quotio => "Quotio",
             Self::Custom => "Custom Provider",
         }
     }
@@ -344,6 +353,7 @@ impl ProviderType {
             Self::Mistral => "mistral",
             Self::XAI => "xai",
             Self::Grok => "grok",
+            Self::Quotio => "quotio",
             Self::Custom => "custom",
         }
     }
@@ -375,6 +385,7 @@ impl ProviderType {
             Self::Together => Some("https://api.together.xyz/v1"),
             Self::Mistral => Some("https://api.mistral.ai/v1"),
             Self::XAI | Self::Grok => Some("https://api.x.ai/v1"),
+            Self::Quotio => Some("http://127.0.0.1:8317/v1"),
             Self::Custom => None,
         }
     }
@@ -393,7 +404,9 @@ impl ProviderType {
             Self::XAI | Self::Grok => "xai",
             Self::Groq => "groq",
             Self::Together => "together",
-            Self::OpenRouter | Self::Ollama | Self::LMStudio | Self::Custom => "unknown",
+            Self::OpenRouter | Self::Ollama | Self::LMStudio | Self::Quotio | Self::Custom => {
+                "unknown"
+            }
         }
     }
 
@@ -443,6 +456,7 @@ impl ProviderType {
             "mistral" => Self::Mistral,
             "xai" => Self::XAI,
             "grok" | "xai-oauth" => Self::Grok,
+            "quotio" => Self::Quotio,
             _ => Self::Custom,
         }
     }
@@ -457,7 +471,12 @@ impl ProviderType {
     pub fn can_serve_model(self, model_id: &str) -> bool {
         if matches!(
             self,
-            Self::OpenRouter | Self::Ollama | Self::LMStudio | Self::Custom | Self::Chatgpt
+            Self::OpenRouter
+                | Self::Ollama
+                | Self::LMStudio
+                | Self::Quotio
+                | Self::Custom
+                | Self::Chatgpt
         ) {
             return true;
         }
@@ -687,6 +706,7 @@ impl ProviderInstance {
             ProviderType::OpenRouter
                 | ProviderType::Ollama
                 | ProviderType::LMStudio
+                | ProviderType::Quotio
                 | ProviderType::Custom
         ) {
             return true;
@@ -1395,6 +1415,69 @@ pub struct ComputerConfig {
     pub signing_identity: Option<String>,
 }
 
+/// `[quotio]` section: how May reaches the helper Quotio.app owns and the
+/// `CLIProxyAPI` configuration it reads for explicit key import and quota.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct QuotioConfig {
+    /// Quotio `.app` bundle to use when the standard Applications locations
+    /// are ambiguous or nonstandard. The helper inside it stays owned by
+    /// Quotio; this is never a path to a standalone CLI executable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_path: Option<PathBuf>,
+    /// `CLIProxyAPI` YAML used for explicit client-key import and passed to
+    /// `quotio usage` for provider-key quota sources.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_proxy_config: Option<PathBuf>,
+    /// Deadline for one quota collection.
+    #[serde(
+        default = "default_quotio_query_timeout",
+        with = "duration_text",
+        skip_serializing_if = "is_default_quotio_query_timeout"
+    )]
+    pub query_timeout: Duration,
+}
+
+const fn default_quotio_query_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn is_default_quotio_query_timeout(value: &Duration) -> bool {
+    *value == default_quotio_query_timeout()
+}
+
+impl Default for QuotioConfig {
+    fn default() -> Self {
+        Self {
+            app_path: None,
+            cli_proxy_config: None,
+            query_timeout: default_quotio_query_timeout(),
+        }
+    }
+}
+
+impl QuotioConfig {
+    /// Check path shape; existence is a runtime fact, not config validity.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InvalidQuotioConfig`] when a configured path is relative.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (field, path) in [
+            ("app_path", self.app_path.as_ref()),
+            ("cli_proxy_config", self.cli_proxy_config.as_ref()),
+        ] {
+            if let Some(path) = path
+                && !path.is_absolute()
+            {
+                return Err(ConfigError::InvalidQuotioConfig(format!(
+                    "{field} must be absolute"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Local and container command sandboxing settings.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct SandboxConfig {
@@ -1435,6 +1518,9 @@ pub struct MayConfig {
     /// Model preferences per tier.
     #[serde(default)]
     pub models: ModelsConfig,
+    /// Quotio.app helper and `CLIProxyAPI` integration settings.
+    #[serde(default)]
+    pub quotio: QuotioConfig,
     /// Global preferences.
     #[serde(default)]
     pub preferences: Preferences,
@@ -2367,6 +2453,7 @@ impl Default for MayConfig {
             sandbox: SandboxConfig::default(),
             provider: HashMap::new(),
             models: ModelsConfig::default(),
+            quotio: QuotioConfig::default(),
             preferences: Preferences::default(),
             appearance: Appearance::default(),
             browser: BrowserConfig::default(),
@@ -2500,6 +2587,7 @@ impl MayConfig {
         self.ci.validate()?;
         self.update.validate()?;
         self.experimental.validate()?;
+        self.quotio.validate()?;
         for (id, instance) in &self.provider {
             instance.validate(id)?;
         }
@@ -3268,6 +3356,7 @@ mod tests {
             ProviderType::from_id("openrouter"),
             ProviderType::OpenRouter
         );
+        assert_eq!(ProviderType::from_id("quotio"), ProviderType::Quotio);
         assert_eq!(
             ProviderType::from_id("my-custom-thing"),
             ProviderType::Custom
@@ -3291,6 +3380,11 @@ mod tests {
         // LM Studio doesn't need API key
         let lmstudio = ProviderInstance::new(ProviderType::LMStudio);
         assert!(lmstudio.is_valid("lmstudio"));
+
+        // Quotio's local proxy still authenticates client requests.
+        let quotio = ProviderInstance::new(ProviderType::Quotio).with_api_key("proxy-key");
+        assert!(quotio.is_valid("quotio"));
+        assert!(!ProviderInstance::new(ProviderType::Quotio).is_valid("quotio"));
 
         // Custom needs base_url (but not API key - might be local server)
         let custom_invalid = ProviderInstance::default();
@@ -3318,6 +3412,9 @@ mod tests {
 
         // LM Studio can serve arbitrary local model ids
         assert!(ProviderType::LMStudio.can_serve_model("qwen3-embedding-0.6b-dwq"));
+
+        // CLIProxyAPI can route any model its upstream accounts expose.
+        assert!(ProviderType::Quotio.can_serve_model("gemini-3-flash-preview"));
 
         // Copilot can serve OpenAI and Anthropic models, but not Google models
         assert!(ProviderType::Copilot.can_serve_model("gpt-4o"));
@@ -3410,6 +3507,70 @@ mod tests {
             config.get_provider("chatgpt").map(|p| p.provider_type),
             Some(Some(ProviderType::OpenAI))
         );
+    }
+
+    #[test]
+    fn quotio_provider_and_operator_settings_roundtrip() {
+        let config: MayConfig = toml::from_str(
+            r#"
+[provider.quotio]
+type = "quotio"
+api_key = "proxy-key"
+
+[quotio]
+app_path = "/Applications/Quotio Beta.app"
+cli_proxy_config = "/Users/test/Library/Application Support/Quotio/config.yaml"
+query_timeout = "12s"
+"#,
+        )
+        .expect("quotio config parses");
+        let provider = config.provider.get("quotio").expect("provider");
+        assert_eq!(provider.resolve_type("quotio"), ProviderType::Quotio);
+        assert_eq!(
+            provider.effective_base_url("quotio"),
+            Some("http://127.0.0.1:8317/v1")
+        );
+        assert!(provider.is_generic_model_proxy("quotio"));
+        assert_eq!(config.quotio.query_timeout, Duration::from_secs(12));
+        config.validate().expect("absolute paths validate");
+        let rendered = toml::to_string_pretty(&config).expect("serialize");
+        let round_tripped: MayConfig = toml::from_str(&rendered).expect("re-parse");
+        assert_eq!(
+            round_tripped
+                .provider
+                .get("quotio")
+                .expect("provider")
+                .resolve_type("quotio"),
+            ProviderType::Quotio
+        );
+        assert_eq!(round_tripped.quotio, config.quotio);
+    }
+
+    #[test]
+    fn quotio_timeout_defaults_when_only_other_operator_settings_exist() {
+        let config: MayConfig = toml::from_str(
+            r#"
+[quotio]
+app_path = "/Applications/Quotio Beta.app"
+"#,
+        )
+        .expect("partial quotio section parses");
+        assert_eq!(config.quotio.query_timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn quotio_operator_paths_must_be_absolute() {
+        let config: MayConfig = toml::from_str(
+            r#"
+[quotio]
+app_path = "Applications/Quotio.app"
+"#,
+        )
+        .expect("relative path parses before validation");
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::InvalidQuotioConfig(_))
+        ));
     }
 
     #[test]

@@ -7,6 +7,7 @@ export type ProviderType =
   | 'copilot'
   | 'chatgpt'
   | 'openrouter'
+  | 'quotio'
   | 'deepseek'
   | 'ollama'
   | 'lmstudio'

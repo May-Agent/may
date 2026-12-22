@@ -234,8 +234,8 @@ impl SlashCommand {
             Self::Config => ("/config", "", "Open configuration"),
             Self::Login => (
                 "/login",
-                "",
-                "Sign in to a provider account (OpenAI, Grok, OpenRouter)",
+                "[quotio]",
+                "Sign in to a provider account (OpenAI, Grok, OpenRouter, Quotio)",
             ),
             Self::Bug => (
                 "/bug",

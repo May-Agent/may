@@ -164,6 +164,7 @@ pub fn assemble_usage_report(
         roles: Vec::new(),
         cache_miss_causes,
         recent_cache_misses,
+        quotio: None,
     }
 }
 

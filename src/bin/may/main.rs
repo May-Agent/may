@@ -20,6 +20,7 @@ mod exec;
 mod oneshot;
 mod update;
 
+use std::future::Future;
 use std::io;
 use std::io::Write as _;
 use std::mem;
@@ -1886,6 +1887,9 @@ where
                     Some(SendAction::StartOpenrouterAuth) => {
                         run_openrouter_auth(app, events, terminal).await?;
                     }
+                    Some(SendAction::StartQuotioAuth) => {
+                        run_quotio_auth(app, events, terminal).await?;
+                    }
                     Some(SendAction::ForgeToken { host, token }) => {
                         run_forge_configure(
                             app,
@@ -3362,6 +3366,194 @@ where
     app.chatgpt_auth_success();
     wait_for_auth_dismiss(app, events, terminal, may_agent::tui::AppMode::ChatgptAuth).await?;
     Ok(())
+}
+
+/// Run one cancellable step of `/login quotio`.
+///
+/// The operation stays a future racing terminal input: Esc changes the mode,
+/// which drops the operation. Helper children use `kill_on_drop`, so a
+/// cancelled schema/quota process does not survive the flow.
+async fn run_quotio_operation<T, F, B>(
+    app: &mut App,
+    events: &mut EventHandler,
+    terminal: &mut Terminal<B>,
+    step: may_agent::tui::state::QuotioAuthStep,
+    operation: F,
+) -> anyhow::Result<Option<T>>
+where
+    F: Future<Output = anyhow::Result<T>>,
+    B: Backend + io::Write,
+    B::Error: Send + Sync + 'static,
+{
+    app.quotio_auth_step(step);
+    draw_frame(terminal, app)?;
+    tokio::pin!(operation);
+    loop {
+        tokio::select! {
+            result = &mut operation => {
+                return match result {
+                    Ok(value) => Ok(Some(value)),
+                    Err(error) => {
+                        app.quotio_auth_failed(step, format!("{error:#}"));
+                        wait_for_auth_dismiss(app, events, terminal, may_agent::tui::AppMode::QuotioAuth).await?;
+                        Ok(None)
+                    }
+                };
+            }
+            event = events.next() => {
+                match event {
+                    Some(event) => {
+                        if let Some(action) = app.handle_event(event)?
+                            && matches!(action, SendAction::Quit)
+                        {
+                            return Ok(None);
+                        }
+                        if !matches!(app.mode, may_agent::tui::AppMode::QuotioAuth) {
+                            return Ok(None);
+                        }
+                        draw_frame(terminal, app)?;
+                    }
+                    None => return Ok(None),
+                }
+            }
+        }
+    }
+}
+
+/// Put a non-operation failure on the Quotio result screen.
+async fn fail_quotio_auth<B: Backend + io::Write>(
+    app: &mut App,
+    events: &mut EventHandler,
+    terminal: &mut Terminal<B>,
+    step: may_agent::tui::state::QuotioAuthStep,
+    error: impl std::fmt::Display,
+) -> anyhow::Result<()>
+where
+    B::Error: Send + Sync + 'static,
+{
+    app.quotio_auth_failed(step, error.to_string());
+    wait_for_auth_dismiss(app, events, terminal, may_agent::tui::AppMode::QuotioAuth).await
+}
+
+/// Connect Quotio without installing or copying its helper.
+///
+/// The helper remains inside Quotio.app. This flow verifies it in place,
+/// probes schema-2 offline, explicitly imports a `CLIProxyAPI` client key,
+/// validates that key through `/models`, then writes the `quotio` provider.
+async fn run_quotio_auth<B: Backend + io::Write>(
+    app: &mut App,
+    events: &mut EventHandler,
+    terminal: &mut Terminal<B>,
+) -> anyhow::Result<()>
+where
+    B::Error: Send + Sync + 'static,
+{
+    use may_agent::tui::state::QuotioAuthStep as Step;
+
+    app.start_quotio_auth();
+    draw_frame(terminal, app)?;
+
+    macro_rules! step {
+        ($step:expr, $operation:expr) => {
+            match run_quotio_operation(app, events, terminal, $step, $operation).await? {
+                Some(value) => value,
+                None => return Ok(()),
+            }
+        };
+    }
+
+    let timeout = app.config.quotio.query_timeout;
+    let quotio_config = app.config.quotio.clone();
+    let helper = step!(Step::CheckingApp, async move {
+        may_quotio::resolve_helper(&quotio_config)
+            .await
+            .map_err(anyhow::Error::from)
+    });
+
+    let version_path = helper.helper_path.clone();
+    let version = step!(Step::VerifyingHelper, async move {
+        may_quotio::verify_helper_signature(&version_path).await?;
+        may_quotio::version(&version_path, timeout)
+            .await
+            .map_err(anyhow::Error::from)
+    });
+    let probe_path = helper.helper_path.clone();
+    step!(Step::CheckingSchema, async move {
+        may_quotio::verify_helper_signature(&probe_path).await?;
+        may_quotio::probe_schema2(&probe_path, timeout)
+            .await
+            .map_err(anyhow::Error::from)
+    });
+
+    let Some(config_path) = app
+        .config
+        .quotio
+        .cli_proxy_config
+        .clone()
+        .or_else(may_quotio::default_cli_proxy_config_path)
+    else {
+        return fail_quotio_auth(
+            app,
+            events,
+            terminal,
+            Step::ImportingKey,
+            "home directory not found",
+        )
+        .await;
+    };
+    let import_path = config_path.clone();
+    let keys = step!(Step::ImportingKey, async move {
+        may_quotio::import_client_keys(&import_path)
+            .await
+            .map_err(anyhow::Error::from)
+    });
+
+    let default_base_url = may_agent::config::ProviderType::Quotio
+        .base_url()
+        .unwrap_or("http://127.0.0.1:8317/v1")
+        .to_string();
+    let base_url = app
+        .config
+        .provider
+        .get("quotio")
+        .filter(|instance| {
+            instance.resolve_type("quotio") == may_agent::config::ProviderType::Quotio
+        })
+        .and_then(|instance| instance.effective_base_url("quotio").map(str::to_string))
+        .unwrap_or(default_base_url);
+    let imported = step!(Step::CheckingModels, async move {
+        let mut last_error = "no candidate keys".to_string();
+        for api_key in keys {
+            match may_quotio::validate_client_key(&base_url, &api_key).await {
+                Ok(model_count) => {
+                    return Ok((api_key, model_count));
+                }
+                Err(error) => last_error = error.to_string(),
+            }
+        }
+        Err(anyhow::Error::from(may_quotio::QuotioError::KeyRejected(
+            last_error,
+        )))
+    });
+    let (api_key, model_count) = imported;
+
+    let mut updated_config = app.config.clone();
+    if let Err(error) = updated_config
+        .ensure_authenticated_provider("quotio", may_agent::config::ProviderType::Quotio)
+    {
+        return fail_quotio_auth(app, events, terminal, Step::CheckingModels, error).await;
+    }
+    if let Some(instance) = updated_config.provider.get_mut("quotio") {
+        instance.api_key = Some(api_key);
+        instance.enabled = true;
+    }
+    if let Err(error) = updated_config.save().await {
+        return fail_quotio_auth(app, events, terminal, Step::CheckingModels, error).await;
+    }
+    app.config = updated_config;
+    app.config_state.load_providers(&app.config);
+    app.quotio_auth_success(version, helper.app_version.clone(), model_count);
+    wait_for_auth_dismiss(app, events, terminal, may_agent::tui::AppMode::QuotioAuth).await
 }
 
 /// Wait for the user to dismiss the auth result screen.

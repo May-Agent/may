@@ -150,7 +150,7 @@ May is a terminal-based AI assistant built as an application layer on the **aith
 - `clipboard.rs`: Image/text paste handling
 
 **`src/config.rs`** - Configuration
-- `ProviderType` enum with 15 backends (Anthropic, OpenAI, Google, Copilot, Chatgpt, OpenRouter, DeepSeek, Ollama, LMStudio, Groq, Together, Mistral, XAI, Grok, Custom)
+- `ProviderType` enum with 16 backends (Anthropic, OpenAI, Google, Copilot, Chatgpt, OpenRouter, Quotio, DeepSeek, Ollama, LMStudio, Groq, Together, Mistral, XAI, Grok, Custom)
 - Tier-based model selection: Advanced, Balanced, Fast
 - Stored at `~/.may/config.toml`
 

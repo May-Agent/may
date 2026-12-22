@@ -79,6 +79,8 @@ pub mod profile;
 pub mod progress;
 /// Provider quota and rate-limit decoding.
 pub mod quota;
+/// The Quotio account-quota section of a session usage report.
+pub mod quotio;
 /// The recap a turn writes for a later one to open with.
 pub mod recap;
 /// The `/import-claude` / `/import-codex` request and response.

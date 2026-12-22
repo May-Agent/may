@@ -1097,6 +1097,15 @@ async fn build_cloud_provider_from_instance_inner(
                 .with_chat_completions_api()
                 .into()
         }
+        ProviderType::Quotio => {
+            let url = base_url.unwrap_or("http://127.0.0.1:8317/v1");
+            OpenAI::new(api_key)
+                .with_base_url(url)
+                .with_model(model)
+                .with_idle_timeout(HIGH_REASONING_STREAM_IDLE_TIMEOUT)
+                .with_chat_completions_api()
+                .into()
+        }
         ProviderType::Custom => {
             let url = base_url.ok_or_else(|| {
                 MayAgentError::MissingApiKey(format!(

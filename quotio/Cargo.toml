@@ -1,0 +1,40 @@
+[package]
+name = "may-quotio"
+version = "0.1.0"
+edition = "2024"
+description = "May's boundary to the Quotio.app helper: discovery, signature validation, schema-2 quota collection and explicit CLIProxyAPI key import"
+license = "MIT"
+repository = "https://github.com/May-Agent/may"
+publish = false
+
+[dependencies]
+# The configuration layer's `[quotio]` operator settings.
+may-config = { path = "../config" }
+# The display-facing quota wire types collection returns.
+may-protocol = { path = "../protocol" }
+async-fs = { version = "2.1", default-features = false }
+async-io = { version = "2.6", default-features = false }
+async-process = { version = "2.5", default-features = false }
+blocking = { version = "1", default-features = false }
+futures-lite = { version = "2.6", default-features = false, features = ["race", "std"] }
+dirs = { version = "7.0.0", default-features = false }
+humantime = { version = "2.4", default-features = false }
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo", "tzdb-concatenated", "perf-inline", "serde"] }
+plist = { version = "1.10.4", default-features = false, features = ["serde"] }
+regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode"] }
+serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+serde_yml = { version = "0.0.13", default-features = false }
+thiserror = { version = "2", default-features = false, features = ["std"] }
+zenwave = { version = "0.12", git = "https://github.com/zen-rs/zenwave", branch = "main", default-features = false, features = ["hyper-backend", "rustls-ring", "http2", "http3"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10.1", default-features = false, features = ["link"] }
+security-framework = { version = "3.7.0", default-features = false }
+
+[dev-dependencies]
+tempfile = { version = "3.24.0", default-features = false, features = ["getrandom"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
