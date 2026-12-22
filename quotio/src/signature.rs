@@ -45,7 +45,7 @@ fn verify_helper_signature_sync(path: &Path) -> Result<(), QuotioError> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn verify_helper_signature_sync(_path: &Path) -> Result<(), QuotioError> {
+const fn verify_helper_signature_sync(_path: &Path) -> Result<(), QuotioError> {
     Err(QuotioError::UnsupportedPlatform)
 }
 
