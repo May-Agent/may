@@ -638,7 +638,11 @@ async fn emit_session_runtimes_if_changed(
                     .cloud_sessions
                     .mirrored_runtime(&session_id)
                     .map_or_else(
-                        || SnapshotRuntime::Local(Box::new(runtime.into())),
+                        || {
+                            SnapshotRuntime::Local(Box::new(
+                                state.runtime_response(&session_id, runtime),
+                            ))
+                        },
                         SnapshotRuntime::Codespace,
                     ),
                 session_id,

@@ -43,6 +43,16 @@ fn resolve_session_model(
     })
 }
 
+fn api_session(
+    state: &DaemonState,
+    summary: crate::session::SessionSummary,
+    model: String,
+) -> ApiSession {
+    let mut session = ApiSession::from_summary(summary, model);
+    session.runtime = state.runtime_response(&session.id, session.runtime);
+    session
+}
+
 pub async fn list_sessions(
     State(state): State<Arc<DaemonState>>,
 ) -> SkyResult<Json<Vec<ApiSession>>> {
@@ -59,7 +69,7 @@ pub async fn list_api_sessions(state: &DaemonState) -> Result<Vec<ApiSession>, s
         let model = resolve_default_model(&config, s.model.clone()).ok_or_else(|| {
             internal_error_message(format!("no model resolved for session {}", s.id.as_str()))
         })?;
-        sessions.push(ApiSession::from_summary(s, model));
+        sessions.push(api_session(state, s, model));
     }
 
     Ok(sessions)
@@ -309,7 +319,7 @@ pub async fn get_session(
         .unwrap_or_default();
     let model = resolve_session_model(&state, &id, summary.model.clone())?;
 
-    let mut session = ApiSession::from_summary(summary, model);
+    let mut session = api_session(&state, summary, model);
     session.cursor = Some(cursor);
     Ok(Json(session))
 }
@@ -1029,7 +1039,7 @@ pub async fn remove_queue_entry(
             }
             error => internal_error(error),
         })?;
-    Ok(Json(super::types::SessionRuntimeResponse::from(runtime)))
+    Ok(Json(state.runtime_response(&id, runtime)))
 }
 
 /// `PATCH /api/sessions/{id}`: apply any subset of session fields. Every
@@ -1351,7 +1361,7 @@ pub async fn patch_session(
         .map_err(internal_error)?
         .unwrap_or_default();
     let model = resolve_session_model(&state, &id, summary.model.clone())?;
-    let mut patched = ApiSession::from_summary(summary, model);
+    let mut patched = api_session(&state, summary, model);
     patched.cursor = Some(cursor);
     Ok(Json(patched))
 }

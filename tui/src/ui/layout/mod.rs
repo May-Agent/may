@@ -230,6 +230,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 queue_count: app.queue.len(),
                 open_questions: app.open_question_count,
                 execution_mode: app.session_runtime.execution_mode.clone(),
+                fusion_active_agent: app.session_runtime.fusion_active_agent,
                 yolo: app.session_runtime.yolo,
                 memory_off: app.session_runtime.memory_off,
                 shells: running_shells,

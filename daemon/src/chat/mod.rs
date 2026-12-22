@@ -1764,7 +1764,7 @@ async fn enqueue_pending(
     if runtime.can_dispatch_follow_up() {
         spawn_follow_up_runs(state.clone(), req.session_id.clone());
     }
-    Ok(runtime.into())
+    Ok(state.runtime_response(&req.session_id, runtime))
 }
 
 /// Delivers a message from the user the way a client does: a turn for an
@@ -1840,7 +1840,7 @@ pub async fn stop_session(
         .settle_stopped(&session_id)
         .await
         .map_err(internal_error)?;
-    Ok(runtime.into())
+    Ok(state.runtime_response(&session_id, runtime))
 }
 
 /// `POST /api/sessions/{id}/turns`: one user message, delivered the way
@@ -1948,7 +1948,7 @@ pub async fn start_prompt_turn(
         .get(&session_id)
         .await
         .map_err(internal_error)?;
-    Ok(runtime.into())
+    Ok(state.runtime_response(&session_id, runtime))
 }
 
 fn parse_action_body<T: serde::de::DeserializeOwned>(body: &serde_json::Value) -> SkyResult<T> {
@@ -2420,6 +2420,48 @@ async fn compact_at_boundary(
     compacted
 }
 
+/// Publishes the user-facing parent session's runtime after a Fusion pair
+/// activity transition.
+fn publish_fusion_pair_activity(state: &DaemonState, parent_session_id: &str) {
+    state.publish_session_change(
+        parent_session_id,
+        crate::session_events::SessionChange::Runtime,
+    );
+    state.notify_ui_events(UiEventTopics::SESSION_RUNTIMES);
+}
+
+/// A Fusion pair turn guard that republishes the parent runtime whenever the
+/// guard ends, including cancellation of the turn future.
+struct FusionActivityGuard {
+    state: Arc<DaemonState>,
+    parent_session_id: String,
+    guard: Option<crate::fusion::ActiveTurnGuard>,
+}
+
+impl FusionActivityGuard {
+    fn new(
+        state: &Arc<DaemonState>,
+        parent_session_id: String,
+        guard: crate::fusion::ActiveTurnGuard,
+    ) -> Self {
+        publish_fusion_pair_activity(state, &parent_session_id);
+        Self {
+            state: state.clone(),
+            parent_session_id,
+            guard: Some(guard),
+        }
+    }
+}
+
+impl Drop for FusionActivityGuard {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            drop(guard);
+            publish_fusion_pair_activity(&self.state, &self.parent_session_id);
+        }
+    }
+}
+
 /// The turn runner: [`run_agent_loop_attempts`] behind the turn's panic
 /// boundary.
 ///
@@ -2437,13 +2479,22 @@ fn run_agent_loop<'a>(
     Box::pin(async move {
         let _fusion_turn_guard = if let Some(fusion) = state.services.fusion() {
             match state.db().parent_session_of(&req.session_id).await {
-                Ok(Some(link)) if link.role == crate::fusion::SIDEKICK_ROLE => Some(
-                    fusion
+                Ok(Some(link)) if link.role == crate::fusion::SIDEKICK_ROLE => {
+                    let parent_session_id = link.parent_session_id.clone();
+                    let guard = fusion
                         .pairs()
                         .link_companion(&link.parent_session_id, &req.session_id)
-                        .begin_sidekick_turn(),
-                ),
-                _ => Some(fusion.pairs().for_parent(&req.session_id).begin_lead_turn()),
+                        .begin_sidekick_turn();
+                    Some(FusionActivityGuard::new(state, parent_session_id, guard))
+                }
+                _ => {
+                    let guard = fusion.pairs().for_parent(&req.session_id).begin_lead_turn();
+                    Some(FusionActivityGuard::new(
+                        state,
+                        req.session_id.clone(),
+                        guard,
+                    ))
+                }
             }
         } else {
             None
@@ -6726,6 +6777,76 @@ mod tests {
         assert!(broker.request(0).await.is_err());
         assert_eq!(broker.request(4).await.expect("answered"), 5);
         worker.abort();
+    }
+
+    /// A Fusion lead turn marks the lead active in the runtime snapshot while
+    /// its model call is in flight, and clears the marker when the turn future
+    /// is dropped.
+    #[tokio::test]
+    async fn a_fusion_lead_turn_marks_the_lead_active_in_runtime() {
+        let first_chunk = serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": "working"}}]
+        });
+        let provider_a = stub_provider(vec![format!(
+            "stall:{}",
+            sse_chunk(&first_chunk.to_string())
+        )])
+        .await;
+        let provider_b = stub_provider(Vec::new()).await;
+        let may_dir = tempfile::tempdir().expect("may dir");
+        let state = failover_state(may_dir.path(), &provider_a, &provider_b).await;
+        state
+            .services
+            .set_fusion(crate::daemon_fusion::DaemonSidekickExecutor::service(
+                state.clone(),
+            ));
+        state
+            .db()
+            .set_session_execution_mode(
+                "session",
+                &crate::session::ExecutionMode::Fusion {
+                    sidekick_model: crate::model_selector::ModelSelector::new("a", "gpt-4o"),
+                },
+            )
+            .await
+            .expect("fusion mode");
+
+        let active = {
+            let mut sink = TestSink::default();
+            let turn = run_prompt_turn(&state, &mut sink);
+            tokio::pin!(turn);
+            tokio::select! {
+                body = provider_a.bodies.recv() => {
+                    assert!(body.is_ok(), "the lead turn reaches the provider");
+                }
+                result = &mut turn => panic!("the stalled lead turn ended early: {result:?}"),
+            }
+            let runtime = state
+                .runtime_service
+                .get("session")
+                .await
+                .expect("runtime summary");
+            state
+                .runtime_response("session", runtime)
+                .fusion_active_agent
+        };
+
+        assert_eq!(
+            active,
+            Some(may_protocol::execution_mode::FusionAgent::Lead)
+        );
+        let runtime = state
+            .runtime_service
+            .get("session")
+            .await
+            .expect("runtime summary");
+        assert_eq!(
+            state
+                .runtime_response("session", runtime)
+                .fusion_active_agent,
+            None,
+            "dropping the unfinished turn drops its Fusion activity guard"
+        );
     }
 
     /// A panic in the turn runner fails the turn with an error event

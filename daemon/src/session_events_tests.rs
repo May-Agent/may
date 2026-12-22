@@ -176,6 +176,49 @@ async fn a_change_between_the_cursor_read_and_subscribing_arrives_exactly_once()
 }
 
 #[tokio::test]
+async fn fusion_activity_rides_the_session_runtime_change_stream() {
+    let state = state().await;
+    session(&state, SESSION).await;
+    let service = crate::daemon_fusion::DaemonSidekickExecutor::service(state.clone());
+    state.services.set_fusion(service.clone());
+    state
+        .db()
+        .set_session_execution_mode(
+            SESSION,
+            &crate::session::ExecutionMode::Fusion {
+                sidekick_model: crate::model_selector::ModelSelector::new("stub", "sidekick"),
+            },
+        )
+        .await
+        .expect("fusion mode");
+    let router = build_router(state.clone(), DaemonMode::Rest, SocketOwner);
+
+    let cursor = cursor_of(&router, SESSION).await;
+    let lead = service.pairs().for_parent(SESSION).begin_lead_turn();
+    state.publish_session_change(SESSION, SessionChange::Runtime);
+
+    let mut stream = Stream::open(
+        &router,
+        &format!("/api/sessions/{SESSION}/events?after={cursor}"),
+    )
+    .await;
+    let event = stream.next().await;
+    assert_eq!(event.kind, "runtime.changed");
+    let data: serde_json::Value = serde_json::from_str(&event.data).expect("payload json");
+    assert_eq!(data["runtime"]["fusionActiveAgent"], "lead");
+
+    drop(lead);
+    state.publish_session_change(SESSION, SessionChange::Runtime);
+    let event = stream.next().await;
+    assert_eq!(event.kind, "runtime.changed");
+    let data: serde_json::Value = serde_json::from_str(&event.data).expect("payload json");
+    assert!(
+        data["runtime"].get("fusionActiveAgent").is_none(),
+        "an idle Fusion pair omits the live activity marker: {data}"
+    );
+}
+
+#[tokio::test]
 async fn a_stream_without_after_replays_nothing_of_the_turn_in_progress() {
     let state = state().await;
     session(&state, SESSION).await;

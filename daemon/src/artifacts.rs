@@ -77,7 +77,7 @@ pub async fn get_session_runtime(
         .await
         .map_err(internal_error)?;
 
-    Ok(Json(runtime.into()))
+    Ok(Json(state.runtime_response(&session_id, runtime)))
 }
 
 pub async fn collect_session_artifacts(

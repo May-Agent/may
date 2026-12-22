@@ -269,7 +269,7 @@ async fn publish_piece(
                     return;
                 }
             };
-            let runtime = SessionRuntimeResponse::from(runtime);
+            let runtime = state.runtime_response(session_id, runtime);
             let json = serde_json::to_string(&runtime).expect("runtime serializes");
             if published.runtime.as_deref() == Some(json.as_str()) {
                 return;

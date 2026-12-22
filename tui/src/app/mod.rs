@@ -2893,7 +2893,20 @@ impl App {
         self.chat_layout = super::ui::chat_layout::ChatLayout::default();
         self.jobs.clear();
         self.jobs_selected = 0;
-        self.session_runtime = may_client::client::SessionRuntimeSnapshot::default();
+        let execution_mode = self
+            .session_manager
+            .current()
+            .filter(|session| !session.persisted)
+            .map_or_default(|session| {
+                session
+                    .execution_mode
+                    .clone()
+                    .unwrap_or_else(|| self.config.experimental.default_execution_mode())
+            });
+        self.session_runtime = may_client::client::SessionRuntimeSnapshot {
+            execution_mode,
+            ..may_client::client::SessionRuntimeSnapshot::default()
+        };
         self.image_cache.clear();
         self.image_fetching.clear();
         self.image_failed.clear();
@@ -6386,20 +6399,29 @@ impl App {
                     .parse::<may_protocol::model_selector::ModelSelector>()
                     .map_or_else(
                         |_| model.clone(),
-                        |selector| {
-                            may_providers::models::model_display_name(selector.model_id())
-                                .map_or_else(
-                                    || {
-                                        may_providers::models::effort_family_base(
-                                            selector.model_id(),
-                                        )
-                                    },
-                                    str::to_string,
-                                )
-                        },
+                        |selector| may_providers::models::model_display_label(selector.model_id()),
                     )
             },
         )
+    }
+
+    /// Set the execution mode of a session that has not materialized yet,
+    /// mirroring it locally because there is no daemon session to patch.
+    /// Returns whether the current session is still ephemeral.
+    pub fn set_ephemeral_execution_mode(
+        &mut self,
+        execution_mode: may_protocol::execution_mode::ExecutionMode,
+    ) -> bool {
+        let Some(session) = self
+            .session_manager
+            .current_mut()
+            .filter(|session| !session.persisted)
+        else {
+            return false;
+        };
+        session.execution_mode = Some(execution_mode.clone());
+        self.session_runtime.execution_mode = execution_mode;
+        true
     }
 
     /// Set the current model being used.
@@ -8822,6 +8844,41 @@ mod tests {
         assert!(matches!(app.mode, crate::AppMode::Chat));
         assert_eq!(app.current_effort.as_deref(), Some("medium"));
         assert_eq!(app.effective_effort(), "medium");
+    }
+
+    #[tokio::test]
+    async fn an_ephemeral_session_keeps_an_execution_mode_for_materialization() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut app, _) = app_with_session(dir.path()).await;
+        let fusion = may_protocol::execution_mode::ExecutionMode::Fusion {
+            sidekick_model: "anthropic::claude-test"
+                .parse::<may_protocol::model_selector::ModelSelector>()
+                .expect("selector"),
+        };
+
+        assert!(app.set_ephemeral_execution_mode(fusion.clone()));
+        assert_eq!(app.session_runtime.execution_mode, fusion);
+        assert_eq!(
+            app.session_manager
+                .current()
+                .and_then(|session| session.execution_mode.clone()),
+            Some(fusion.clone())
+        );
+
+        if let Some(session) = app.session_manager.current_mut() {
+            session.persisted = true;
+        }
+        assert!(
+            !app.set_ephemeral_execution_mode(
+                may_protocol::execution_mode::ExecutionMode::Standard
+            )
+        );
+        assert_eq!(
+            app.session_manager
+                .current()
+                .and_then(|session| session.execution_mode.clone()),
+            Some(fusion)
+        );
     }
 
     #[tokio::test]

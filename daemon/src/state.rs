@@ -603,6 +603,20 @@ impl std::fmt::Debug for DaemonState {
 }
 
 impl DaemonState {
+    /// A runtime summary as the API reports it: persisted state plus live
+    /// in-memory Fusion pair activity.
+    #[must_use]
+    pub fn runtime_response(
+        &self,
+        session_id: &str,
+        runtime: impl Into<crate::types::SessionRuntimeResponse>,
+    ) -> crate::types::SessionRuntimeResponse {
+        let mut response = runtime.into();
+        response.fusion_active_agent =
+            super::daemon_fusion::fusion_active_agent(self, session_id, &response.execution_mode);
+        response
+    }
+
     pub fn mcp(&self) -> McpService {
         self.mcp_service.clone()
     }

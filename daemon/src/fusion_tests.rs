@@ -868,6 +868,19 @@ async fn fusion_sidekick_blocking_restart_recovery_async_steer_lease_and_usage_r
         .await
         .expect("async sidekick entered model call");
 
+    let running_summary = state
+        .db()
+        .load_session_runtime_summary(parent_id)
+        .await
+        .expect("runtime summary");
+    assert_eq!(
+        state
+            .runtime_response(parent_id, running_summary)
+            .fusion_active_agent,
+        Some(may_protocol::execution_mode::FusionAgent::Sidekick),
+        "the parent runtime exposes the actively running sidekick"
+    );
+
     let pair = fusion.pairs().for_parent(parent_id);
     let tasks_path = SessionPaths::new(parent_sandbox.clone()).tasks_path();
     let lease = pair.write_lease(&parent_sandbox, &tasks_path);
@@ -939,6 +952,18 @@ async fn fusion_sidekick_blocking_restart_recovery_async_steer_lease_and_usage_r
         async || !lease.is_held(),
     )
     .await;
+    let idle_summary = state
+        .db()
+        .load_session_runtime_summary(parent_id)
+        .await
+        .expect("runtime summary");
+    assert_eq!(
+        state
+            .runtime_response(parent_id, idle_summary)
+            .fusion_active_agent,
+        None,
+        "the activity marker clears when the sidekick turn ends"
+    );
 
     // Hidden completion delivery landed on parent session's pending queue with report + diff.
     eventually(

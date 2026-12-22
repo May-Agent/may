@@ -780,6 +780,51 @@ fn report_startup_failure(app: &mut may_agent::tui::App, error: &impl std::fmt::
     ));
 }
 
+/// Apply an execution-mode selection to the current session. An ephemeral
+/// session has no daemon row to patch, so its choice rides along on the
+/// materializing `POST /api/sessions`; a persisted session is patched at once.
+/// Returns whether the selection was accepted.
+async fn apply_session_execution_mode(
+    app: &mut App,
+    daemon: Option<&may_agent::client::DaemonClient>,
+    next: &may_agent::session::ExecutionMode,
+) -> bool {
+    if app.set_ephemeral_execution_mode(next.clone()) {
+        return true;
+    }
+    let Some(session_id) = app
+        .session_manager
+        .current()
+        .map(|session| session.id.clone())
+    else {
+        app.chat.push_notice("No session is attached");
+        return false;
+    };
+    let Some(client) = daemon else {
+        app.chat.push_notice("Daemon is not connected");
+        return false;
+    };
+    match client
+        .patch::<_, may_agent::client::WireSession>(
+            &may_agent::client::session_path(session_id.as_str(), ""),
+            &may_agent::client::UpdateSessionRequest {
+                execution_mode: Some(next.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(_) => {
+            app.session_runtime.execution_mode = next.clone();
+            true
+        }
+        Err(error) => {
+            app.chat.push_error(&error.to_string());
+            false
+        }
+    }
+}
+
 /// Applies a finished worker build to the app.
 async fn finish_worker_build(
     app: &mut may_agent::tui::App,
@@ -2064,102 +2109,68 @@ where
                         spawn_bug_snapshot(app, log_ring.clone(), events.sender());
                     }
                     Some(SendAction::ToggleOrchestrator) => {
-                        let session_id = app
-                            .session_manager
-                            .current()
-                            .map(|session| session.id.clone());
-                        match (runtime_deps.daemon(), session_id) {
-                            (Some(client), Some(session_id)) => {
-                                let next = if app.session_runtime.execution_mode.is_orchestrator() {
-                                    may_agent::session::ExecutionMode::Standard
-                                } else {
-                                    may_agent::session::ExecutionMode::Orchestrator
-                                };
-                                let put = client
-                                    .patch::<_, serde_json::Value>(
-                                        &format!("/api/sessions/{session_id}"),
-                                        &serde_json::json!({ "executionMode": next }),
-                                    )
-                                    .await;
-                                match put {
-                                    Ok(_) => app.chat.push_notice(if next.is_orchestrator() {
-                                        "Orchestrator mode on: hands-on work delegates to subagents"
-                                    } else {
-                                        "Orchestrator mode off: back to standard execution"
-                                    }),
-                                    Err(error) => app.chat.push_error(&error.to_string()),
-                                }
-                            }
-                            _ => app.chat.push_notice("No session is attached"),
+                        let next = if app.session_runtime.execution_mode.is_orchestrator() {
+                            may_agent::session::ExecutionMode::Standard
+                        } else {
+                            may_agent::session::ExecutionMode::Orchestrator
+                        };
+                        if apply_session_execution_mode(app, runtime_deps.daemon(), &next).await {
+                            app.chat.push_notice(if next.is_orchestrator() {
+                                "Orchestrator mode on: hands-on work delegates to subagents"
+                            } else {
+                                "Orchestrator mode off: back to standard execution"
+                            });
                         }
                     }
                     Some(SendAction::ToggleFusion(arg)) => {
-                        let session_id = app
-                            .session_manager
-                            .current()
-                            .map(|session| session.id.clone());
-                        match (runtime_deps.daemon(), session_id) {
-                            (Some(client), Some(session_id)) => {
-                                let next_result: Result<may_agent::session::ExecutionMode, String> =
-                                    match arg.as_deref().map(str::trim) {
-                                        Some("off" | "standard") => {
-                                            Ok(may_agent::session::ExecutionMode::Standard)
-                                        }
-                                        Some(raw) => raw
-                                            .parse::<may_agent::model_selector::ModelSelector>()
-                                            .map(|sidekick_model| {
-                                                may_agent::session::ExecutionMode::Fusion {
-                                                    sidekick_model,
-                                                }
-                                            })
-                                            .map_err(|error| {
-                                                format!(
-                                                    "Invalid sidekick model '{raw}': {error} (expected provider::model)"
-                                                )
-                                            }),
-                                        None if app.session_runtime.execution_mode.is_fusion() => {
-                                            Ok(may_agent::session::ExecutionMode::Standard)
-                                        }
-                                        None => app
-                                            .config
-                                            .experimental
-                                            .fusion_sidekick_model
-                                            .clone()
-                                            .map(|sidekick_model| {
-                                                may_agent::session::ExecutionMode::Fusion {
-                                                    sidekick_model,
-                                                }
-                                            })
-                                            .ok_or_else(|| {
-                                                "Pass /fusion <provider::model> or set [experimental] fusion_sidekick_model in config.toml".to_string()
-                                            }),
-                                    };
-                                match next_result {
-                                    Ok(next) => {
-                                        let put = client
-                                            .patch::<_, serde_json::Value>(
-                                                &format!("/api/sessions/{session_id}"),
-                                                &serde_json::json!({ "executionMode": next }),
-                                            )
-                                            .await;
-                                        match put {
-                                            Ok(_) => match &next {
-                                                may_agent::session::ExecutionMode::Fusion {
-                                                    sidekick_model,
-                                                } => app.chat.push_notice(&format!(
-                                                    "Fusion mode on: persistent sidekick on {sidekick_model}"
-                                                )),
-                                                _ => app.chat.push_notice(
-                                                    "Fusion mode off: back to standard execution",
-                                                ),
-                                            },
-                                            Err(error) => app.chat.push_error(&error.to_string()),
-                                        }
+                        let next_result: Result<may_agent::session::ExecutionMode, String> =
+                            match arg.as_deref().map(str::trim) {
+                                Some("off" | "standard") => {
+                                    Ok(may_agent::session::ExecutionMode::Standard)
+                                }
+                                Some(raw) => raw
+                                    .parse::<may_agent::model_selector::ModelSelector>()
+                                    .map(|sidekick_model| {
+                                        may_agent::session::ExecutionMode::Fusion { sidekick_model }
+                                    })
+                                    .map_err(|error| {
+                                        format!(
+                                            "Invalid sidekick model '{raw}': {error} (expected provider::model)"
+                                        )
+                                    }),
+                                None if app.session_runtime.execution_mode.is_fusion() => {
+                                    Ok(may_agent::session::ExecutionMode::Standard)
+                                }
+                                None => app
+                                    .config
+                                    .experimental
+                                    .fusion_sidekick_model
+                                    .clone()
+                                    .map(|sidekick_model| {
+                                        may_agent::session::ExecutionMode::Fusion { sidekick_model }
+                                    })
+                                    .ok_or_else(|| {
+                                        "Pass /fusion <provider::model> or set [experimental] fusion_sidekick_model in config.toml".to_string()
+                                    }),
+                            };
+                        match next_result {
+                            Ok(next) => {
+                                if apply_session_execution_mode(app, runtime_deps.daemon(), &next)
+                                    .await
+                                {
+                                    match &next {
+                                        may_agent::session::ExecutionMode::Fusion {
+                                            sidekick_model,
+                                        } => app.chat.push_notice(&format!(
+                                            "Fusion mode on: persistent sidekick on {sidekick_model}"
+                                        )),
+                                        _ => app.chat.push_notice(
+                                            "Fusion mode off: back to standard execution",
+                                        ),
                                     }
-                                    Err(message) => app.chat.push_error(&message),
                                 }
                             }
-                            _ => app.chat.push_notice("No session is attached"),
+                            Err(message) => app.chat.push_error(&message),
                         }
                     }
                     Some(SendAction::ConfigureTrumanModel {
