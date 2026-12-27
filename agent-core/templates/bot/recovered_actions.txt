@@ -1,0 +1,7 @@
+<recovered-batch-actions>
+My earlier run was interrupted after it recorded the actions below. Their recorded results follow verbatim — do NOT perform any of these actions again; continue from their results instead.
+
+{% for op in ops %}- `{{ op.name }}` (call `{{ op.call_id }}`), started at {{ op.started_at }}:
+<untrusted-tool-result>{{ op.result_text|escape("html") }}</untrusted-tool-result>
+{% endfor %}
+</recovered-batch-actions>

@@ -6,6 +6,7 @@
 
 pub mod approvals;
 pub mod delegates;
+mod journal;
 pub mod memory;
 pub mod runner;
 pub mod tools;

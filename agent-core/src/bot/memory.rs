@@ -1490,22 +1490,53 @@ impl std::fmt::Debug for BotMemoryCuratorQueue {
     }
 }
 
+/// Inputs to [`BotMemoryCuratorQueue::spawn`].
+///
+/// `coordination` is a per-bot lock shared across queue replacements: a
+/// queue spawned after a loop restart can never start a curation while a
+/// predecessor's run is still in flight.
+pub struct CuratorSpawn<OnCommit> {
+    /// Database handle.
+    pub db: ChatDb,
+    /// Owning bot id.
+    pub bot_id: String,
+    /// Bot's agent id used for curation prompts.
+    pub bot_agent_id: String,
+    /// Bot paths (memory dir lives inside).
+    pub paths: BotPaths,
+    /// Curator session factory.
+    pub curator_factory: Arc<dyn CuratorFactory>,
+    /// Commit hook: `(bot_id, Option<sha>)`.
+    pub on_commit: OnCommit,
+    /// Per-bot lock serializing curation runs across queue replacements.
+    pub coordination: Arc<async_lock::Mutex<()>>,
+}
+
+impl<OnCommit> std::fmt::Debug for CuratorSpawn<OnCommit> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CuratorSpawn")
+            .field("bot_id", &self.bot_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl BotMemoryCuratorQueue {
     /// Spawns a serial FIFO background task for `bot_id` that drains
     /// `bot_store_fact_queue` one item at a time (`1 store_fact = 1 curator run = 1 git commit`).
-    pub fn spawn<B, OnCommit>(
-        db: ChatDb,
-        bot_id: String,
-        bot_agent_id: String,
-        paths: BotPaths,
-        curator_factory: Arc<dyn CuratorFactory>,
-        rag: BotMemoryRag<B>,
-        on_commit: OnCommit,
-    ) -> Self
+    pub fn spawn<B, OnCommit>(spawn: CuratorSpawn<OnCommit>, rag: BotMemoryRag<B>) -> Self
     where
         B: CollectionBackend + 'static,
         OnCommit: Fn(String, Option<String>) + Send + Sync + 'static,
     {
+        let CuratorSpawn {
+            db,
+            bot_id,
+            bot_agent_id,
+            paths,
+            curator_factory,
+            on_commit,
+            coordination,
+        } = spawn;
         let (wake_tx, wake_rx) = async_channel::unbounded();
         let on_commit = Arc::new(on_commit);
         tokio::spawn(async move {
@@ -1520,6 +1551,13 @@ impl BotMemoryCuratorQueue {
             };
             loop {
                 loop {
+                    if wake_rx.is_closed() {
+                        return;
+                    }
+                    // Serialize BEFORE reading the queue: a replacement queue
+                    // must not observe a pending item the predecessor is
+                    // about to consume.
+                    let _serialized = coordination.lock().await;
                     let next = match db.next_pending_bot_store_fact(&bot_id).await {
                         Ok(Some(item)) => item,
                         Ok(None) => break,
