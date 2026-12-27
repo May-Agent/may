@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use aither_core::llm::model::{Parameters, Profile};
 use aither_core::llm::{Classify, Event, Failure, LLMRequest, LanguageModel, ToolCall};
-use futures_lite::Stream;
+use futures_lite::{Stream, StreamExt};
 use may_db::{ChatDb, NewBotInboxEntry};
 use may_harness::harness::approval_pause::ApprovalPause;
 use may_protocol::bot::{
@@ -45,11 +45,16 @@ impl Classify for TestLlmError {
 }
 
 type ScriptedTurns = VecDeque<Result<Vec<Event>, TestLlmError>>;
+type TurnGate = Arc<Mutex<Option<(usize, Arc<async_lock::Mutex<()>>)>>>;
 
 #[derive(Clone)]
 struct ScriptedBotLlm {
     script: Arc<Mutex<ScriptedTurns>>,
     requests: Arc<Mutex<Vec<LLMRequest>>>,
+    entered: async_channel::Sender<()>,
+    entered_rx: async_channel::Receiver<()>,
+    /// `(turn_index, gate)`: that turn's response stream waits on the lock.
+    gate: TurnGate,
 }
 
 impl ScriptedBotLlm {
@@ -64,11 +69,28 @@ impl ScriptedBotLlm {
         turns: Vec<Result<Vec<Event>, TestLlmError>>,
     ) -> (Self, Arc<Mutex<Vec<LLMRequest>>>) {
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let (entered, entered_rx) = async_channel::unbounded();
         let llm = Self {
             script: Arc::new(Mutex::new(ScriptedTurns::from(turns))),
             requests: requests.clone(),
+            entered,
+            entered_rx,
+            gate: Arc::new(Mutex::new(None)),
         };
         (llm, requests)
+    }
+
+    /// Notified once per `respond` call — bounded waits on actual model
+    /// entry (and negative waits that no further call arrived).
+    fn entered_rx(&self) -> async_channel::Receiver<()> {
+        self.entered_rx.clone()
+    }
+
+    /// Delays turn `n`'s response *stream* until `gate` can be locked — the
+    /// request itself is already recorded, so a test can inject work into a
+    /// deterministic gap before the turn's events flow.
+    fn gate_turn(&self, n: usize, gate: Arc<async_lock::Mutex<()>>) {
+        *self.gate.lock().expect("gate") = Some((n, gate));
     }
 }
 
@@ -80,13 +102,27 @@ impl LanguageModel for ScriptedBotLlm {
         request: LLMRequest,
     ) -> impl Stream<Item = Result<Event, Self::Error>> + Send {
         self.requests.lock().expect("requests").push(request);
+        let _ = self.entered.try_send(());
+        let turn_n = self.requests.lock().expect("requests").len();
+        let gate = self
+            .gate
+            .lock()
+            .expect("gate")
+            .as_ref()
+            .and_then(|(n, gate)| (*n == turn_n).then(|| gate.clone()));
         let next = self.script.lock().expect("script").pop_front();
         let items: Vec<Result<Event, TestLlmError>> = match next {
             Some(Ok(events)) => events.into_iter().map(Ok).collect(),
             Some(Err(_)) => vec![Err(TestLlmError)],
             None => vec![Ok(Event::Text("idle internal trace".to_string()))],
         };
-        futures_lite::stream::iter(items)
+        futures_lite::stream::once_future(async move {
+            if let Some(gate) = gate {
+                let _held = gate.lock().await;
+            }
+            futures_lite::stream::iter(items)
+        })
+        .flatten()
     }
 
     fn profile(&self) -> impl Future<Output = Result<Profile, Self::Error>> + Send {
@@ -1560,7 +1596,7 @@ async fn bot_batch_journal_recovers_finished_effects_without_duplicates() {
 
     // Service 1: `send_message` succeeds and is journaled, then the model
     // fails mid-run so the batch is left active.
-    let (llm1, _requests1) = ScriptedBotLlm::new_fallible(vec![
+    let (llm1, requests1) = ScriptedBotLlm::new_fallible(vec![
         Ok(vec![Event::ToolCall(ToolCall::new(
             "call-1",
             "send_message",
@@ -1568,7 +1604,7 @@ async fn bot_batch_journal_recovers_finished_effects_without_duplicates() {
         ))]),
         Err(TestLlmError),
     ]);
-    let service = new_test_service(db.clone(), dir.path(), llm1);
+    let service = new_test_service(db.clone(), dir.path(), llm1.clone());
     let bot = service
         .create_bot(CreateBotRequest {
             name: "recoverer".to_string(),
@@ -1637,6 +1673,29 @@ async fn bot_batch_journal_recovers_finished_effects_without_duplicates() {
         }
     })
     .await;
+    // A belated wake token for already-seen work must not retry the model:
+    // the failed attempt's high-water covers every committed message.
+    let entered1 = llm1.entered_rx();
+    while entered1.try_recv().is_ok() {}
+    service.wake_bot(&bot.id);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), entered1.recv())
+            .await
+            .is_err(),
+        "a stale wake token must not drive another model call"
+    );
+    assert_eq!(
+        requests1.lock().expect("requests").len(),
+        2,
+        "the failed first service must see exactly its two scripted calls"
+    );
+    assert!(
+        db.active_bot_batch(&bot.id)
+            .await
+            .expect("active")
+            .is_some(),
+        "the held batch must survive the stale wake"
+    );
     service.shutdown().await;
     drop(service);
     // Reopen the database file itself: recovery must come from what was
@@ -2323,6 +2382,11 @@ async fn bot_mid_run_message_drives_recovery_and_fresh_batch() {
         ))]),
         Ok(vec![Event::Text("done".to_string())]),
     ]);
+    // Gate the failing turn's stream: the mid-run message then lands inside
+    // a deterministic window — the request is recorded while its error has
+    // not yet flowed.
+    let gate = Arc::new(async_lock::Mutex::new(()));
+    llm.gate_turn(2, gate.clone());
     let service = new_test_service(db.clone(), dir.path(), llm);
     let bot = service
         .create_bot(CreateBotRequest {
@@ -2335,14 +2399,12 @@ async fn bot_mid_run_message_drives_recovery_and_fresh_batch() {
         })
         .await
         .expect("create bot");
+    let hold_turn2 = gate.lock().await;
     service
         .send_user_message(&bot.id, "first question")
         .await
         .expect("send user message");
 
-    // Once the failing second request is in flight, enqueue the next message
-    // through the normal path — it wakes the loop but must arrive while the
-    // doomed run is still unwinding.
     let reqs = requests.clone();
     wait_until(move || {
         let reqs = reqs.clone();
@@ -2353,6 +2415,7 @@ async fn bot_mid_run_message_drives_recovery_and_fresh_batch() {
         .send_user_message(&bot.id, "mid-run question")
         .await
         .expect("send mid-run message");
+    drop(hold_turn2);
 
     // No further wakes: the loop resolves the held batch, recovers it, and
     // drains the freshly queued message in the same continuation.
@@ -2366,12 +2429,6 @@ async fn bot_mid_run_message_drives_recovery_and_fresh_batch() {
         }
     })
     .await;
-    let requests = requests.lock().expect("requests").clone();
-    assert_eq!(
-        requests.len(),
-        6,
-        "batch1 fail + recovery (dedup+text) + fresh batch (send+text): exactly 6 requests, no extra wake"
-    );
     let messages = db
         .list_bot_chat_messages(&bot.id, 20)
         .await

@@ -1141,6 +1141,23 @@ impl ChatDb {
         Ok(usize::try_from(row.value).unwrap_or(0))
     }
 
+    /// Highest `bot_inbox` id ever enqueued for `bot_id` (0 when none) — the
+    /// high-water a drive attempt uses to tell genuinely newer input apart
+    /// from a belated wake token for already-seen work.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure.
+    pub async fn latest_bot_inbox_id(&self, bot_id: &str) -> Result<i64, ChatDbError> {
+        let row = query!(
+            self.db,
+            "SELECT COALESCE(MAX(id), 0) AS value FROM bot_inbox WHERE bot_id = ?",
+            bot_id
+        )
+        .fetch_one::<I64ValueRow>()
+        .await?;
+        Ok(row.value)
+    }
+
     /// Lists recent `bot_inbox` entries for inspection.
     ///
     /// # Errors

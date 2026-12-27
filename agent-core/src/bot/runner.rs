@@ -1448,6 +1448,8 @@ where
         let mut prev_needs_reply = false;
 
         let mut agent: Option<Agent<LLM, BotHooks, LLM>> = None;
+        // A delayed wake for a message the failed attempt already saw is not new work.
+        let mut retry_after: Option<i64> = None;
 
         loop {
             if stop_rx.is_closed() || stop_rx.try_recv().is_ok() {
@@ -1532,6 +1534,7 @@ where
                                 (self.publish_event)(BotSseEvent::BotChat { message });
                                 self.ui_event_bus.publish(UiEventTopics::BOTS);
                                 prev_needs_reply = false;
+                                retry_after = None;
                                 if let Ok(mut ctx_s) = run_ctx_state.lock() {
                                     ctx_s.consumed_user_message = false;
                                     ctx_s.pending_memory_recall = None;
@@ -1625,9 +1628,34 @@ where
                 }
             };
 
-            // Rebuild agent on first turn or live config change (preserving persisted checkpoint!).
+            // High-water of everything present at attempt start: tokens for
+            // these messages are already-consumed signals, not new work.
+            let attempt_high_water = match &work {
+                PendingWork::Fresh(entries) => entries.last().map_or(0, |entry| entry.id),
+                PendingWork::Recover { .. } => match self.db.latest_bot_inbox_id(&bot_id).await {
+                    Ok(latest) => latest,
+                    Err(error) => {
+                        tracing::error!(%bot_id, %error, "failed to read inbox high-water");
+                        self.record_trace(
+                            &bot_id,
+                            "error",
+                            &format!("inbox high-water lookup failed: {error}"),
+                        )
+                        .await;
+                        wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
+                        continue;
+                    }
+                },
+            };
+
+            let rebuild = rebuild_needed.swap(false, Ordering::AcqRel);
+            if !rebuild && retry_after.is_some_and(|water| attempt_high_water <= water) {
+                wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
+                continue;
+            }
+            retry_after = None;
             let recovering = matches!(work, PendingWork::Recover { .. });
-            if agent.is_none() || rebuild_needed.swap(false, Ordering::AcqRel) {
+            if agent.is_none() || rebuild {
                 match self
                     .build_bot_agent(
                         &bot_row,
@@ -1941,19 +1969,8 @@ where
                     *s = BotRunState::Error;
                 }
                 self.emit_state().await;
-                // A batch whose journaled calls finished keeps its results
-                // for the next wake; one holding unknown effects must surface
-                // its uncertainty notice immediately, without a fresh wake.
-                let has_unfinished = self
-                    .db
-                    .bot_operations(&bot_id, batch_id)
-                    .await
-                    .is_ok_and(|ops| ops.iter().any(|op| op.result_json.is_none()));
-                if !has_unfinished {
-                    // Park until real new work arrives — a failed run with no
-                    // fresh requests must never busy-retry.
-                    wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
-                }
+                // Unknown effects are resolved before the retry gate.
+                retry_after = Some(attempt_high_water);
                 continue;
             }
 
