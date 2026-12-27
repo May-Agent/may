@@ -16,6 +16,7 @@ use aither_core::LanguageModel;
 use aither_core::llm::Message;
 use aither_sandbox::{Grants, Interpreter, NetworkPolicyConfig};
 use askama::Template;
+use futures_lite::StreamExt as _;
 use may_db::{BotStoreFactRow, ChatDb};
 use may_protocol::bot::{BotMemoryCommit, BotMemoryNode, SeenMemory, SeenMemoryLedger};
 use may_protocol::session_layout::BotPaths;
@@ -1177,6 +1178,19 @@ impl<B: CollectionBackend> BotMemoryRag<B> {
         if trimmed.is_empty() {
             return Ok(None);
         }
+        // A tree holding only its root `MEMORY.md` can have no leaves, so an
+        // uninitialized memory never warms the search backend.
+        let mut entries = async_fs::read_dir(memory_root).await?;
+        let mut has_children = false;
+        while let Some(entry) = entries.next().await {
+            if entry?.file_name() != "MEMORY.md" {
+                has_children = true;
+                break;
+            }
+        }
+        if !has_children {
+            return Ok(None);
+        }
         let collection = bot_memory_collection(bot_id);
         let hits = self.backend.search(&collection, trimmed).await?;
         let mut selected = Vec::new();
@@ -1899,6 +1913,43 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tempfile::tempdir;
 
+    /// A fresh bot's memory tree holds only its root `MEMORY.md`: an
+    /// inbound event recalls nothing and never even warms the search backend.
+    /// The same tree once populated must query it — a down backend then
+    /// fails the recall rather than silently skipping it.
+    #[tokio::test]
+    async fn recall_skips_the_search_backend_on_an_empty_memory_tree() {
+        let dir = tempdir().expect("tempdir");
+        let paths = BotPaths::new(dir.path().join("bots/bot-1"));
+        ensure_bot_memory_initialized(&paths).await.expect("init");
+        let backend = FlakyCollections::default();
+        backend.down.store(true, Ordering::SeqCst);
+        let rag = BotMemoryRag::new(backend.clone());
+        let mut ledger = SeenMemoryLedger::default();
+
+        assert_eq!(
+            rag.recall_for_event("bot-1", "sushi", &paths.memory_dir(), &mut ledger, 5)
+                .await
+                .expect("empty tree recalls nothing"),
+            None,
+            "the down backend is never touched for a fresh tree"
+        );
+
+        let leaf = paths.memory_dir().join("preference/food.md");
+        async_fs::create_dir_all(leaf.parent().expect("dir"))
+            .await
+            .expect("leaf dir");
+        async_fs::write(&leaf, "I love 寿司 / すし / 초밥.")
+            .await
+            .expect("leaf");
+        assert!(
+            rag.recall_for_event("bot-1", "sushi", &paths.memory_dir(), &mut ledger, 5)
+                .await
+                .is_err(),
+            "a populated tree queries the backend — down means Err, not silence"
+        );
+    }
+
     #[test]
     fn leaf_path_normalization_enforces_leaf_only_invariants() {
         assert_eq!(
@@ -2257,6 +2308,9 @@ mod tests {
             collection: &str,
             query: &str,
         ) -> Result<Vec<may_repo_search::CollectionHit>, RepoSearchError> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(RepoSearchError::Launch("backend down".to_string()));
+            }
             self.inner.search(collection, query).await
         }
     }

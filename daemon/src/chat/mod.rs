@@ -7467,18 +7467,32 @@ mod tests {
             .await
             .expect("turn completes");
 
-        // The session's request, then the woken bot's own model call.
-        last_body(&provider_a, 1).await;
-        let body = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            body_containing(&provider_a, "session session completed"),
-        )
-        .await
-        .expect("the woken bot reaches the model with the notice");
-        assert!(
-            body.contains("session session completed: turn answer"),
-            "body: {body}"
-        );
+        // The session's request streams first; the committed notice wakes
+        // the bot, whose resident loop drains its inbox into a model call.
+        let noticed = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while let Ok(body) = provider_a.bodies.recv().await {
+                if body
+                    .to_lowercase()
+                    .contains("session session completed: turn answer")
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        if !matches!(noticed, Ok(true)) {
+            let db = state.db();
+            let (inbox, active, trace) = tokio::join!(
+                db.pending_bot_inbox(&bot.id),
+                db.active_bot_batch(&bot.id),
+                db.list_bot_trace_entries(&bot.id, 8)
+            );
+            panic!(
+                "no session result in bot request: {noticed:?},                  pending={inbox:?}, active={active:?}, trace={trace:?}"
+            );
+        }
+        state.bot_service.shutdown().await;
     }
 
     /// A turn of an unsupervised session produces no `session_event`.
