@@ -106,6 +106,53 @@ pub struct StoredBotContextSnapshot {
     pub updated_at: String,
 }
 
+/// A bot's in-flight inbox batch: at most one row lives in
+/// `bot_active_batches`, written by [`ChatDb::begin_bot_batch`] and cleared by
+/// [`ChatDb::complete_bot_batch`] or [`ChatDb::terminalize_bot_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotActiveBatch {
+    /// Last `bot_inbox` id the batch covers (rows `id <= batch_id`).
+    pub batch_id: i64,
+    /// Whether the batch carried a user message the bot has not answered.
+    pub needs_reply: bool,
+    /// Memory-recall context assembled for the batch, restored on recovery.
+    pub recall: Option<String>,
+    /// Watermark: how many `bot_operations` rows the persisted context
+    /// checkpoint already reflects. Only calls beyond this watermark are
+    /// replayed into recovery context.
+    pub checkpointed_ops: i64,
+}
+
+/// One mutating tool call journaled inside a batch (`bot_operations`). A row
+/// with `result_json = NULL` means the call's outcome is unknown after a
+/// restart and must never be replayed silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotOperation {
+    /// Batch the call belongs to (`bot_active_batches.batch_id`).
+    pub batch_id: i64,
+    /// Journal call id (`may_{batch}_{seq}`).
+    pub call_id: String,
+    /// Tool name (e.g. `send_message`).
+    pub name: String,
+    /// Serialized call arguments.
+    pub args_json: String,
+    /// Serialized `ToolResult` once finished; `NULL` while unknown.
+    pub result_json: Option<String>,
+    /// UTC timestamp the call was registered.
+    pub started_at: String,
+}
+
+/// The user-visible chat notice written when a batch terminalizes.
+#[derive(Debug, Clone, Copy)]
+pub struct BotBatchNotice<'a> {
+    /// Notice body (role `bot`, no inbox link).
+    pub content: &'a str,
+    /// Monotonic UTC millisecond key.
+    pub ts_ms: i64,
+    /// Formatted UTC timestamp.
+    pub ts_utc: &'a str,
+}
+
 /// One timestamped message recorded for a delegated worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotDelegateMessageRow {
@@ -496,6 +543,24 @@ struct RawStoreFactRow {
     finished_at: Option<String>,
 }
 
+#[derive(Debug, serde::Deserialize, skyzen::FromRow)]
+struct RawBotActiveBatchRow {
+    batch_id: i64,
+    needs_reply: bool,
+    recall: Option<String>,
+    checkpointed_ops: i64,
+}
+
+#[derive(Debug, serde::Deserialize, skyzen::FromRow)]
+struct RawBotOperationRow {
+    batch_id: i64,
+    call_id: String,
+    name: String,
+    args_json: String,
+    result_json: Option<String>,
+    started_at: String,
+}
+
 impl From<RawStoreFactRow> for BotStoreFactRow {
     fn from(row: RawStoreFactRow) -> Self {
         Self {
@@ -662,6 +727,8 @@ impl ChatDb {
             "DELETE FROM bot_approvals WHERE bot_id = ?",
             "DELETE FROM bot_schedules WHERE bot_id = ?",
             "DELETE FROM bot_store_fact_queue WHERE bot_id = ?",
+            "DELETE FROM bot_active_batches WHERE bot_id = ?",
+            "DELETE FROM bot_operations WHERE bot_id = ?",
             "DELETE FROM bots WHERE id = ?",
         ] {
             query!(tx, sql, bot_id).execute().await?;
@@ -741,35 +808,322 @@ impl ChatDb {
             .await
     }
 
-    /// Atomically drains and marks consumed all unconsumed `bot_inbox` rows
-    /// for `bot_id` in strictly monotonic `ts_ms` order.
+    /// Lists all unconsumed `bot_inbox` rows for `bot_id` in strictly
+    /// monotonic `ts_ms` order WITHOUT marking them consumed; consumption
+    /// happens inside [`ChatDb::begin_bot_batch`].
     ///
     /// # Errors
     /// Returns [`ChatDbError`] on storage failure.
-    pub async fn drain_bot_inbox(&self, bot_id: &str) -> Result<Vec<BotInboxEntry>, ChatDbError> {
-        let mut tx = self.db.begin().await?;
+    pub async fn pending_bot_inbox(&self, bot_id: &str) -> Result<Vec<BotInboxEntry>, ChatDbError> {
         let rows = query!(
-            tx,
+            self.db,
             "SELECT id, bot_id, ts_ms, ts_utc, kind, sender_id, sender_name, body, meta_json, consumed_at FROM bot_inbox WHERE bot_id = ? AND consumed_at IS NULL ORDER BY ts_ms ASC",
             bot_id
         )
         .fetch_all::<RawBotInboxRow>()
         .await?;
-        if !rows.is_empty() {
-            let now = jiff::Timestamp::now().to_string();
-            for row in &rows {
-                query!(
-                    tx,
-                    "UPDATE bot_inbox SET consumed_at = ? WHERE id = ?",
-                    now.as_str(),
-                    row.id
-                )
-                .execute()
-                .await?;
-            }
+        rows.into_iter().map(BotInboxEntry::try_from).collect()
+    }
+
+    /// Encodes the agent checkpoint + seen-memory ledger and upserts
+    /// `bot_context_snapshots` inside an open transaction.
+    async fn save_bot_snapshot_tx(
+        tx: &mut skyzen_services::DbTransaction,
+        bot_id: &str,
+        checkpoint: &aither_agent::AgentCheckpoint,
+        seen_memory: &SeenMemoryLedger,
+    ) -> Result<(), ChatDbError> {
+        let blob = rmp_serde::to_vec_named(checkpoint)
+            .map_err(|error| storage_error(format!("failed to encode bot checkpoint: {error}")))?;
+        let seen_json = serde_json::to_string(seen_memory).map_err(|error| {
+            storage_error(format!("failed to encode seen memory ledger: {error}"))
+        })?;
+        query!(
+        tx,
+        "INSERT INTO bot_context_snapshots (bot_id, format_version, checkpoint_blob, seen_memory_json, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(bot_id) DO UPDATE SET format_version = excluded.format_version, checkpoint_blob = excluded.checkpoint_blob, seen_memory_json = excluded.seen_memory_json, updated_at = excluded.updated_at",
+        bot_id,
+        CONTEXT_SNAPSHOT_FORMAT,
+        blob.as_slice(),
+        seen_json.as_str(),
+        jiff::Timestamp::now().to_string().as_str()
+    )
+    .execute()
+    .await?;
+        Ok(())
+    }
+
+    /// Atomically begins an inbox batch in one transaction: persists the
+    /// context snapshot (which already carries the pushed batch message) and
+    /// the seen-memory ledger, registers `batch` as the bot's active batch,
+    /// and marks consumed only rows `id <= batch.batch_id`. Entries arriving
+    /// later keep waiting for the next batch.
+    ///
+    /// `expected` is the number of unconsumed rows the caller read with
+    /// [`ChatDb::pending_bot_inbox`]; the transaction rolls back when a
+    /// different count is affected, so a stale caller never silently
+    /// re-consumes.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on encoding or storage failure, or when the
+    /// consumed-row count differs from `expected`.
+    pub async fn begin_bot_batch(
+        &self,
+        bot_id: &str,
+        batch: &BotActiveBatch,
+        checkpoint: &aither_agent::AgentCheckpoint,
+        seen_memory: &SeenMemoryLedger,
+        expected: usize,
+    ) -> Result<(), ChatDbError> {
+        let mut tx = self.db.begin().await?;
+        Self::save_bot_snapshot_tx(&mut tx, bot_id, checkpoint, seen_memory).await?;
+        query!(
+            tx,
+            "INSERT INTO bot_active_batches (bot_id, batch_id, needs_reply, recall) VALUES (?, ?, ?, ?)",
+            bot_id,
+            batch.batch_id,
+            batch.needs_reply,
+            batch.recall.as_deref()
+        )
+        .execute()
+        .await?;
+        let affected = query!(
+            tx,
+            "UPDATE bot_inbox SET consumed_at = ? WHERE bot_id = ? AND consumed_at IS NULL AND id <= ?",
+            jiff::Timestamp::now().to_string().as_str(),
+            bot_id,
+            batch.batch_id
+        )
+        .execute()
+        .await?
+        .rows_written;
+        if usize::try_from(affected).unwrap_or(0) != expected {
+            return Err(storage_error(format!(
+                "begin batch for bot {bot_id} consumed {affected} inbox rows, expected {expected}"
+            )));
         }
         tx.commit().await?;
-        rows.into_iter().map(BotInboxEntry::try_from).collect()
+        Ok(())
+    }
+
+    /// Atomically finishes an active batch in one transaction: persists the
+    /// final context snapshot and seen-memory ledger, then removes the active
+    /// row only when `batch_id` still matches — a stale or missing row rolls
+    /// everything back.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on encoding or storage failure, or when no
+    /// matching active row exists.
+    pub async fn complete_bot_batch(
+        &self,
+        bot_id: &str,
+        batch_id: i64,
+        checkpoint: &aither_agent::AgentCheckpoint,
+        seen_memory: &SeenMemoryLedger,
+    ) -> Result<(), ChatDbError> {
+        let mut tx = self.db.begin().await?;
+        Self::save_bot_snapshot_tx(&mut tx, bot_id, checkpoint, seen_memory).await?;
+        let affected = query!(
+            tx,
+            "DELETE FROM bot_active_batches WHERE bot_id = ? AND batch_id = ?",
+            bot_id,
+            batch_id
+        )
+        .execute()
+        .await?
+        .rows_written;
+        if affected != 1 {
+            return Err(storage_error(format!(
+                "completing batch {batch_id} for bot {bot_id} matched {affected} active rows"
+            )));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Atomically terminalizes an active batch after an interrupted run with
+    /// unknown tool effects in one transaction: persists the context snapshot
+    /// extended with the recovery notice (so a later background wake never
+    /// re-prompts the interrupted work), appends the user's uncertainty
+    /// notice as a chat message and removes the active row only when
+    /// `batch_id` matches. The unfinished `bot_operations` rows stay (result
+    /// `NULL` = uncertain), so a restart never emits the notice twice.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on encoding or storage failure, or when no
+    /// matching active row exists.
+    pub async fn terminalize_bot_batch(
+        &self,
+        bot_id: &str,
+        batch_id: i64,
+        checkpoint: &aither_agent::AgentCheckpoint,
+        seen_memory: &SeenMemoryLedger,
+        notice: BotBatchNotice<'_>,
+    ) -> Result<BotChatMessage, ChatDbError> {
+        let mut tx = self.db.begin().await?;
+        Self::save_bot_snapshot_tx(&mut tx, bot_id, checkpoint, seen_memory).await?;
+        query!(
+            tx,
+            "INSERT INTO bot_chat_messages (bot_id, role, content, ts_ms, ts_utc, inbox_id) VALUES (?, ?, ?, ?, ?, ?)",
+            bot_id,
+            "bot",
+            notice.content,
+            notice.ts_ms,
+            notice.ts_utc,
+            Option::<i64>::None
+        )
+        .execute()
+        .await?;
+        let affected = query!(
+            tx,
+            "DELETE FROM bot_active_batches WHERE bot_id = ? AND batch_id = ?",
+            bot_id,
+            batch_id
+        )
+        .execute()
+        .await?
+        .rows_written;
+        if affected != 1 {
+            return Err(storage_error(format!(
+                "terminalizing batch {batch_id} for bot {bot_id} matched {affected} active rows"
+            )));
+        }
+        let row = query!(
+            tx,
+            "SELECT id, bot_id, role, content, ts_ms, ts_utc FROM bot_chat_messages WHERE bot_id = ? ORDER BY id DESC LIMIT 1",
+            bot_id
+        )
+        .fetch_one::<RawBotChatRow>()
+        .await?;
+        tx.commit().await?;
+        Ok(BotChatMessage::from(row))
+    }
+
+    /// Loads the bot's in-flight batch, if any.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure.
+    pub async fn active_bot_batch(
+        &self,
+        bot_id: &str,
+    ) -> Result<Option<BotActiveBatch>, ChatDbError> {
+        let row = query!(
+            self.db,
+            "SELECT batch_id, needs_reply, recall, checkpointed_ops FROM bot_active_batches WHERE bot_id = ?",
+            bot_id
+        )
+        .fetch_optional::<RawBotActiveBatchRow>()
+        .await?;
+        Ok(row.map(|row| BotActiveBatch {
+            batch_id: row.batch_id,
+            needs_reply: row.needs_reply,
+            recall: row.recall,
+            checkpointed_ops: row.checkpointed_ops,
+        }))
+    }
+
+    /// Lists the journaled operations of a batch in dispatch order.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure.
+    pub async fn bot_operations(
+        &self,
+        bot_id: &str,
+        batch_id: i64,
+    ) -> Result<Vec<BotOperation>, ChatDbError> {
+        let rows = query!(
+            self.db,
+            "SELECT batch_id, call_id, name, args_json, result_json, started_at FROM bot_operations WHERE bot_id = ? AND batch_id = ? ORDER BY rowid",
+            bot_id,
+            batch_id
+        )
+        .fetch_all::<RawBotOperationRow>()
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| BotOperation {
+                batch_id: row.batch_id,
+                call_id: row.call_id,
+                name: row.name,
+                args_json: row.args_json,
+                result_json: row.result_json,
+                started_at: row.started_at,
+            })
+            .collect())
+    }
+
+    /// Journals the start of a mutating tool call inside the active batch.
+    /// The insert only lands when `bot_active_batches` still holds
+    /// `(bot_id, batch_id)`, so a call can never be journaled into a batch
+    /// that already completed or terminalized.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure, or when the active batch
+    /// no longer matches.
+    pub async fn begin_bot_operation(
+        &self,
+        bot_id: &str,
+        batch_id: i64,
+        call_id: &str,
+        name: &str,
+        args_json: &str,
+    ) -> Result<(), ChatDbError> {
+        let affected = query!(
+            self.db,
+            "INSERT INTO bot_operations (bot_id, batch_id, call_id, name, args_json, started_at) SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM bot_active_batches WHERE bot_id = ? AND batch_id = ?)",
+            bot_id,
+            batch_id,
+            call_id,
+            name,
+            args_json,
+            jiff::Timestamp::now().to_string().as_str(),
+            bot_id,
+            batch_id
+        )
+        .execute()
+        .await?
+        .rows_written;
+        if affected != 1 {
+            return Err(storage_error(format!(
+                "operation {call_id} ({name}) for bot {bot_id} is not inside active batch {batch_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Journals the outcome of a mutating tool call once: the update only
+    /// lands on the row still carrying `result_json IS NULL` while the batch
+    /// remains active, so a denied or replayed call can never overwrite a
+    /// recorded result.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure, or when no such open
+    /// operation exists in the active batch.
+    pub async fn finish_bot_operation(
+        &self,
+        bot_id: &str,
+        batch_id: i64,
+        call_id: &str,
+        result_json: &str,
+    ) -> Result<(), ChatDbError> {
+        let affected = query!(
+            self.db,
+            "UPDATE bot_operations SET result_json = ? WHERE bot_id = ? AND batch_id = ? AND call_id = ? AND result_json IS NULL AND EXISTS (SELECT 1 FROM bot_active_batches WHERE bot_id = ? AND batch_id = ?)",
+            result_json,
+            bot_id,
+            batch_id,
+            call_id,
+            bot_id,
+            batch_id
+        )
+        .execute()
+        .await?
+        .rows_written;
+        if affected != 1 {
+            return Err(storage_error(format!(
+                "no open operation {call_id} in active batch {batch_id} for bot {bot_id}"
+            )));
+        }
+        Ok(())
     }
 
     /// Counts unconsumed `bot_inbox` entries for `bot_id`.
@@ -785,6 +1139,23 @@ impl ChatDb {
         .fetch_one::<I64ValueRow>()
         .await?;
         Ok(usize::try_from(row.value).unwrap_or(0))
+    }
+
+    /// Highest `bot_inbox` id ever enqueued for `bot_id` (0 when none) — the
+    /// high-water a drive attempt uses to tell genuinely newer input apart
+    /// from a belated wake token for already-seen work.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure.
+    pub async fn latest_bot_inbox_id(&self, bot_id: &str) -> Result<i64, ChatDbError> {
+        let row = query!(
+            self.db,
+            "SELECT COALESCE(MAX(id), 0) AS value FROM bot_inbox WHERE bot_id = ?",
+            bot_id
+        )
+        .fetch_one::<I64ValueRow>()
+        .await?;
+        Ok(row.value)
     }
 
     /// Lists recent `bot_inbox` entries for inspection.
@@ -962,33 +1333,40 @@ impl ChatDb {
 
     // ── Bot Context Snapshot & SeenMemoryLedger ─────────────────
 
-    /// Persists a bot's `AgentCheckpoint` and `SeenMemoryLedger` together.
+    /// Persists a turn-boundary context checkpoint for `bot_id`'s active
+    /// batch: writes the snapshot and stamps the `checkpointed_ops` watermark
+    /// (counting that batch's journaled rows) plus clears `recall`, which the
+    /// checkpoint already folded into context — all in one transaction.
     ///
     /// # Errors
-    /// Returns [`ChatDbError`] on encoding or storage failure.
-    pub async fn upsert_bot_context_snapshot(
+    /// Returns [`ChatDbError`] on storage failure or when no matching active
+    /// batch exists; the previously stored snapshot then stays untouched.
+    pub async fn checkpoint_bot_batch(
         &self,
         bot_id: &str,
+        batch_id: i64,
         checkpoint: &aither_agent::AgentCheckpoint,
         seen_memory: &SeenMemoryLedger,
     ) -> Result<(), ChatDbError> {
-        let blob = rmp_serde::to_vec_named(checkpoint)
-            .map_err(|error| storage_error(format!("failed to encode bot checkpoint: {error}")))?;
-        let seen_json = serde_json::to_string(seen_memory).map_err(|error| {
-            storage_error(format!("failed to encode seen memory ledger: {error}"))
-        })?;
-        let updated_at = jiff::Timestamp::now().to_string();
-        query!(
-            self.db,
-            "INSERT INTO bot_context_snapshots (bot_id, format_version, checkpoint_blob, seen_memory_json, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(bot_id) DO UPDATE SET format_version = excluded.format_version, checkpoint_blob = excluded.checkpoint_blob, seen_memory_json = excluded.seen_memory_json, updated_at = excluded.updated_at",
+        let mut tx = self.db.begin().await?;
+        Self::save_bot_snapshot_tx(&mut tx, bot_id, checkpoint, seen_memory).await?;
+        let affected = query!(
+            tx,
+            "UPDATE bot_active_batches SET checkpointed_ops = (SELECT count(*) FROM bot_operations WHERE bot_id = ? AND batch_id = ?), recall = NULL WHERE bot_id = ? AND batch_id = ?",
             bot_id,
-            CONTEXT_SNAPSHOT_FORMAT,
-            blob.as_slice(),
-            seen_json.as_str(),
-            updated_at.as_str()
+            batch_id,
+            bot_id,
+            batch_id
         )
         .execute()
-        .await?;
+        .await?
+        .rows_written;
+        if affected != 1 {
+            return Err(ChatDbError::Storage(format!(
+                "batch {batch_id} for bot {bot_id} matched {affected} active rows while checkpointing"
+            )));
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1812,8 +2190,207 @@ mod tests {
             .expect("present");
         assert_eq!(found.body, "你好 / こんにちは / 안녕하세요");
 
-        let drained = db.drain_bot_inbox("b1").await.expect("drain");
-        assert_eq!(drained.len(), 4);
+        let pending = db.pending_bot_inbox("b1").await.expect("pending");
+        assert_eq!(pending.len(), 4);
+        assert_eq!(db.count_unconsumed_bot_inbox("b1").await.expect("count"), 4);
+    }
+
+    /// `begin_bot_batch` consumes only through the batch's last inbox id and
+    /// rolls everything back when a mid-transaction failure fires; a later
+    /// arrival beyond the high-water id stays unconsumed.
+    #[tokio::test]
+    async fn bot_batch_begin_commits_and_rolls_back_atomically() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("history.db");
+        let db = ChatDb::open(&path).await.expect("db");
+        let policy = BotApprovalPolicy::default();
+        db.create_bot(NewBotRow {
+            id: "b1",
+            agent_id: "swift-amber-fox",
+            name: "Personal Bridge",
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: &policy,
+        })
+        .await
+        .expect("create bot");
+
+        db.enqueue_bot_inbox(NewBotInboxEntry {
+            bot_id: "b1",
+            kind: BotInboxKind::UserMessage,
+            sender_id: Some("user"),
+            sender_name: Some("User"),
+            body: "first",
+            meta_json: None,
+        })
+        .await
+        .expect("e1");
+        let two = db
+            .enqueue_bot_inbox(NewBotInboxEntry {
+                bot_id: "b1",
+                kind: BotInboxKind::UserMessage,
+                sender_id: Some("user"),
+                sender_name: Some("User"),
+                body: "second",
+                meta_json: None,
+            })
+            .await
+            .expect("e2");
+
+        // A checkpoint of one user message: the batch id is the LAST id read.
+        let pending = db.pending_bot_inbox("b1").await.expect("pending");
+        assert_eq!(pending.len(), 2);
+        let checkpoint = aither_agent::AgentCheckpoint {
+            context: aither_agent::ContextCheckpoint::new(None, Vec::new()),
+            tool_surface_hash: "test".to_string(),
+            context_window: aither_agent::ContextWindowSnapshot {
+                phase: aither_agent::ContextWindowPhase::Stable,
+                metrics: aither_agent::ContextWindowMetrics {
+                    usage_fraction: 0.0,
+                    context_window: 0,
+                    estimated_tokens: 0,
+                    chars_per_token: 0.0,
+                    system_block_count: 0,
+                    recent_message_count: 0,
+                    recent_system_message_count: 0,
+                    has_handoff: false,
+                    has_staged_system_updates: false,
+                    prompt_cache_epoch: 0,
+                },
+                messages: Vec::new(),
+            },
+        };
+        let seen = SeenMemoryLedger::default();
+        db.begin_bot_batch(
+            "b1",
+            &BotActiveBatch {
+                batch_id: two.id,
+                needs_reply: true,
+                recall: Some("memories".to_string()),
+                checkpointed_ops: 0,
+            },
+            &checkpoint,
+            &seen,
+            pending.len(),
+        )
+        .await
+        .expect("begin batch");
         assert_eq!(db.count_unconsumed_bot_inbox("b1").await.expect("count"), 0);
+        assert_eq!(
+            db.active_bot_batch("b1").await.expect("active"),
+            Some(BotActiveBatch {
+                batch_id: two.id,
+                needs_reply: true,
+                recall: Some("memories".to_string()),
+                checkpointed_ops: 0,
+            })
+        );
+
+        // A journaled call finishes exactly once; a second finish is refused.
+        db.begin_bot_operation("b1", two.id, "may_1_1", "send_message", "{}")
+            .await
+            .expect("begin op");
+        db.finish_bot_operation("b1", two.id, "may_1_1", "{\"text\":\"ok\"}")
+            .await
+            .expect("finish op");
+        assert!(
+            db.finish_bot_operation("b1", two.id, "may_1_1", "{\"text\":\"again\"}")
+                .await
+                .is_err(),
+            "a finished operation must not be overwritten"
+        );
+        assert_eq!(db.bot_operations("b1", two.id).await.expect("ops").len(), 1);
+
+        // Completing with a stale batch id rolls back too, then the first
+        // batch completes — so no active row conflicts with the next begin:
+        // the trigger below is that transaction's only failure cause.
+        assert!(
+            db.complete_bot_batch("b1", 9_999, &checkpoint, &seen)
+                .await
+                .is_err(),
+            "a stale batch id must not clear the active row"
+        );
+        db.complete_bot_batch("b1", two.id, &checkpoint, &seen)
+            .await
+            .expect("complete");
+        assert!(db.active_bot_batch("b1").await.expect("active").is_none());
+
+        // A schema-level trigger on this temp db (not connection-local TEMP)
+        // trips inside `begin_bot_batch`'s transaction no matter which pooled
+        // connection executes it.
+        db.execute_for_test(
+            "CREATE TRIGGER fail_active_insert BEFORE INSERT ON bot_active_batches BEGIN SELECT RAISE(ABORT, 'forced failure'); END",
+        )
+        .await
+        .expect("install trigger");
+        db.enqueue_bot_inbox(NewBotInboxEntry {
+            bot_id: "b1",
+            kind: BotInboxKind::UserMessage,
+            sender_id: Some("user"),
+            sender_name: Some("User"),
+            body: "next batch member",
+            meta_json: None,
+        })
+        .await
+        .expect("e3");
+        let pending = db.pending_bot_inbox("b1").await.expect("pending");
+        assert_eq!(pending.len(), 1);
+        // The late message lands between the pending read and the begin: its
+        // id is beyond the batch's high-water mark and must stay unconsumed.
+        db.enqueue_bot_inbox(NewBotInboxEntry {
+            bot_id: "b1",
+            kind: BotInboxKind::UserMessage,
+            sender_id: Some("user"),
+            sender_name: Some("User"),
+            body: "beyond the high-water mark",
+            meta_json: None,
+        })
+        .await
+        .expect("e4");
+        let checkpoint_v2 = aither_agent::AgentCheckpoint {
+            tool_surface_hash: "distinct-second-attempt".to_string(),
+            ..checkpoint
+        };
+        assert!(
+            db.begin_bot_batch(
+                "b1",
+                &BotActiveBatch {
+                    batch_id: pending[0].id,
+                    needs_reply: false,
+                    recall: None,
+                    checkpointed_ops: 0,
+                },
+                &checkpoint_v2,
+                &seen,
+                pending.len(),
+            )
+            .await
+            .is_err(),
+            "the forced failure must abort the transaction"
+        );
+        db.execute_for_test("DROP TRIGGER fail_active_insert")
+            .await
+            .expect("drop trigger");
+        assert!(
+            db.active_bot_batch("b1").await.expect("active").is_none(),
+            "the aborted begin must leave no active batch"
+        );
+        assert_eq!(
+            db.count_unconsumed_bot_inbox("b1").await.expect("count"),
+            2,
+            "the late arrival beyond the previous high-water mark stays unconsumed"
+        );
+        assert_eq!(
+            db.get_bot_context_snapshot("b1")
+                .await
+                .expect("snapshot")
+                .expect("snapshot")
+                .checkpoint
+                .tool_surface_hash,
+            "test",
+            "the aborted begin must not have replaced the stored checkpoint"
+        );
     }
 }

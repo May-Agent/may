@@ -1,0 +1,14 @@
+<interrupted-batch-notice>
+A batch I was processing was interrupted. The following recorded actions have unknown results and must NOT be re-executed until the user verifies their effects:
+
+{% for op in uncertain %}- `{{ op.name }}` (call `{{ op.call_id }}`), started at {{ op.started_at }}
+{% endfor %}
+{% if !finished.is_empty() %}
+These actions were recorded as finished before the interruption; their recorded results follow verbatim — do not perform them again:
+
+{% for op in finished %}- `{{ op.name }}` (call `{{ op.call_id }}`), started at {{ op.started_at }}:
+<untrusted-tool-result>{{ op.result_text|escape("html") }}</untrusted-tool-result>
+{% endfor %}
+{% endif %}
+The user has been notified (recovered at {{ interrupted_at }}). Continue only with genuinely new work.
+</interrupted-batch-notice>

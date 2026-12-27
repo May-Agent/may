@@ -52,8 +52,9 @@ use may_protocol::permission::PermissionHistoryMode;
 use sql as db_sql;
 
 pub use bot::{
-    BotDelegateMessageRow, BotRow, BotStoreFactRow, NewBotApproval, NewBotDelegate,
-    NewBotInboxEntry, NewBotRow, NewBotSchedule, StoredBotContextSnapshot, UpdateBotRow,
+    BotActiveBatch, BotBatchNotice, BotDelegateMessageRow, BotOperation, BotRow, BotStoreFactRow,
+    NewBotApproval, NewBotDelegate, NewBotInboxEntry, NewBotRow, NewBotSchedule,
+    StoredBotContextSnapshot, UpdateBotRow,
 };
 pub use cache_misses::PromptCacheRequest;
 pub use ci::{CiBaselineRow, CiFindingRow, CiJobRow, CiPrRunRow, CiStepRow, CiTestRow, NewCiJob};

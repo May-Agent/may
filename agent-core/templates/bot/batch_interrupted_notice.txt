@@ -1,0 +1,5 @@
+I was interrupted while handling your recent message — the actions below were recorded, but their results are unknown:
+
+{% for op in ops %}- `{{ op.name }}` (call `{{ op.call_id }}`), started at {{ op.started_at }}
+{% endfor %}
+Please verify any effect they had before asking me to try again; they will not be retried automatically. (Uncovered at {{ interrupted_at }}.)

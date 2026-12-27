@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use aither_core::llm::model::{Parameters, Profile};
 use aither_core::llm::{Classify, Event, Failure, LLMRequest, LanguageModel, ToolCall};
-use futures_lite::Stream;
+use futures_lite::{Stream, StreamExt};
 use may_db::{ChatDb, NewBotInboxEntry};
 use may_harness::harness::approval_pause::ApprovalPause;
 use may_protocol::bot::{
@@ -19,6 +19,7 @@ use may_protocol::bot::{
 use may_repo_search::backend::testing::MemoryCollections;
 
 use crate::agent_link::{AgentDirectory, AgentMessaging, CacheLifetimes, ForkHosts};
+use crate::bot::runner::BotModelFuture;
 use crate::bot::{
     ApprovalOutcome, BotMemoryError, BotModelFactory, BotService, BotServiceDeps, CuratorFactory,
     CuratorSession, DelegateRunResult, DelegateRunner, NoopDelegateRunner, NoopSessionBridge,
@@ -43,20 +44,53 @@ impl Classify for TestLlmError {
     }
 }
 
+type ScriptedTurns = VecDeque<Result<Vec<Event>, TestLlmError>>;
+type TurnGate = Arc<Mutex<Option<(usize, Arc<async_lock::Mutex<()>>)>>>;
+
 #[derive(Clone)]
 struct ScriptedBotLlm {
-    script: Arc<Mutex<VecDeque<Vec<Event>>>>,
+    script: Arc<Mutex<ScriptedTurns>>,
     requests: Arc<Mutex<Vec<LLMRequest>>>,
+    entered: async_channel::Sender<()>,
+    entered_rx: async_channel::Receiver<()>,
+    /// `(turn_index, gate)`: that turn's response stream waits on the lock.
+    gate: TurnGate,
 }
 
 impl ScriptedBotLlm {
     fn new(turns: Vec<Vec<Event>>) -> (Self, Arc<Mutex<Vec<LLMRequest>>>) {
+        Self::new_fallible(turns.into_iter().map(Ok).collect())
+    }
+
+    /// Script whose entries may fail: an `Err` turn aborts the run mid-batch,
+    /// leaving the journaled batch active — the interruption a recovery test
+    /// needs without touching the model pipeline.
+    fn new_fallible(
+        turns: Vec<Result<Vec<Event>, TestLlmError>>,
+    ) -> (Self, Arc<Mutex<Vec<LLMRequest>>>) {
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let (entered, entered_rx) = async_channel::unbounded();
         let llm = Self {
-            script: Arc::new(Mutex::new(VecDeque::from(turns))),
+            script: Arc::new(Mutex::new(ScriptedTurns::from(turns))),
             requests: requests.clone(),
+            entered,
+            entered_rx,
+            gate: Arc::new(Mutex::new(None)),
         };
         (llm, requests)
+    }
+
+    /// Notified once per `respond` call — bounded waits on actual model
+    /// entry (and negative waits that no further call arrived).
+    fn entered_rx(&self) -> async_channel::Receiver<()> {
+        self.entered_rx.clone()
+    }
+
+    /// Delays turn `n`'s response *stream* until `gate` can be locked — the
+    /// request itself is already recorded, so a test can inject work into a
+    /// deterministic gap before the turn's events flow.
+    fn gate_turn(&self, n: usize, gate: Arc<async_lock::Mutex<()>>) {
+        *self.gate.lock().expect("gate") = Some((n, gate));
     }
 }
 
@@ -68,13 +102,27 @@ impl LanguageModel for ScriptedBotLlm {
         request: LLMRequest,
     ) -> impl Stream<Item = Result<Event, Self::Error>> + Send {
         self.requests.lock().expect("requests").push(request);
-        let events = self
-            .script
+        let _ = self.entered.try_send(());
+        let turn_n = self.requests.lock().expect("requests").len();
+        let gate = self
+            .gate
             .lock()
-            .expect("script")
-            .pop_front()
-            .unwrap_or_else(|| vec![Event::Text("idle internal trace".to_string())]);
-        futures_lite::stream::iter(events.into_iter().map(Ok))
+            .expect("gate")
+            .as_ref()
+            .and_then(|(n, gate)| (*n == turn_n).then(|| gate.clone()));
+        let next = self.script.lock().expect("script").pop_front();
+        let items: Vec<Result<Event, TestLlmError>> = match next {
+            Some(Ok(events)) => events.into_iter().map(Ok).collect(),
+            Some(Err(_)) => vec![Err(TestLlmError)],
+            None => vec![Ok(Event::Text("idle internal trace".to_string()))],
+        };
+        futures_lite::stream::once_future(async move {
+            if let Some(gate) = gate {
+                let _held = gate.lock().await;
+            }
+            futures_lite::stream::iter(items)
+        })
+        .flatten()
     }
 
     fn profile(&self) -> impl Future<Output = Result<Profile, Self::Error>> + Send {
@@ -86,6 +134,95 @@ impl LanguageModel for ScriptedBotLlm {
             128_000,
         )))
     }
+}
+
+/// Model that never answers: the request is recorded (and signalled), then
+/// the stream pends forever — a run stuck mid-drive for lifecycle-race tests.
+#[derive(Clone)]
+struct BlockingBotLlm {
+    requests: Arc<Mutex<Vec<LLMRequest>>>,
+    entered: async_channel::Sender<()>,
+}
+
+impl BlockingBotLlm {
+    /// The receiver yields once per `respond` call, so callers wait on actual
+    /// model entry instead of time-based guessing.
+    fn new() -> (Self, async_channel::Receiver<()>) {
+        let (entered, rx) = async_channel::unbounded();
+        (
+            Self {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                entered,
+            },
+            rx,
+        )
+    }
+}
+
+impl LanguageModel for BlockingBotLlm {
+    type Error = TestLlmError;
+
+    fn respond(
+        &self,
+        request: LLMRequest,
+    ) -> impl Stream<Item = Result<Event, Self::Error>> + Send {
+        self.requests.lock().expect("requests").push(request);
+        let _ = self.entered.try_send(());
+        futures_lite::stream::pending()
+    }
+
+    fn profile(&self) -> impl Future<Output = Result<Profile, Self::Error>> + Send {
+        std::future::ready(Ok(Profile::new(
+            "blocked",
+            "test",
+            "blocked-bot",
+            "blocked test model",
+            128_000,
+        )))
+    }
+}
+
+/// Model factory always serving the same scripted/blocked model.
+struct FixedBotModelFactory<LLM: LanguageModel + Clone + Sync + 'static> {
+    llm: LLM,
+}
+
+impl<LLM> BotModelFactory<LLM> for FixedBotModelFactory<LLM>
+where
+    LLM: LanguageModel + Clone + Sync + 'static,
+{
+    fn build_model(&self, _bot: &may_db::BotRow) -> BotModelFuture<'_, LLM> {
+        let llm = self.llm.clone();
+        Box::pin(async move { Ok((llm, Parameters::default())) })
+    }
+}
+
+/// Minimal `BotService` over a temp `may_dir`, scripted model and no live
+/// external bridges.
+fn new_test_service<LLM>(
+    db: ChatDb,
+    may_dir: &std::path::Path,
+    llm: LLM,
+) -> Arc<BotService<LLM, MemoryCollections>>
+where
+    LLM: LanguageModel + Clone + Sync + 'static,
+{
+    BotService::new(BotServiceDeps {
+        db,
+        may_dir: may_dir.to_path_buf(),
+        model_factory: Arc::new(FixedBotModelFactory { llm }),
+        curator_factory: Arc::new(ScriptedCuratorFactory {
+            fail_first_invariant: false,
+        }),
+        delegate_runner: Arc::new(NoopDelegateRunner),
+        search_backend: MemoryCollections::default(),
+        sessions: Arc::new(NoopSessionBridge),
+        runtime_service: None,
+        notifications: None,
+        sleep: None,
+        ui_event_bus: UiEventBus::new(),
+        publish_event: Arc::new(|_| {}),
+    })
 }
 
 struct PerBotModelFactory {
@@ -379,13 +516,20 @@ async fn bot_non_bash_surface_explicit_reply_guard_and_silent_background_wake() 
     assert_eq!(msgs[1].role, "bot");
     assert_eq!(msgs[1].content, "收到！了解しました！알겠습니다!");
 
-    let trace = service.list_trace(&bot.id, 50).await.expect("list trace");
-    assert!(
-        trace
-            .iter()
-            .any(|t| t.content.contains("internal thought before calling tool")),
-        "plain assistant text must be captured in internal trace"
-    );
+    let svc = service.clone();
+    let trace_id = bot.id.clone();
+    wait_until(move || {
+        let svc = svc.clone();
+        let id = trace_id.clone();
+        async move {
+            svc.list_trace(&id, 50)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|t| t.content.contains("internal thought before calling tool"))
+        }
+    })
+    .await;
 
     // Enqueue a background schedule wake and confirm bot finishes silently without user chat or FinalTurn loop!
     let _ = db
@@ -1439,4 +1583,871 @@ async fn bot_delegate_worktrees_gate_through_workspace_approval_at_launch() {
         !service.approvals().is_parked(&stopped_req.request_id),
         "no parked request may be left after a stop"
     );
+}
+
+/// A journaled `send_message` whose run then fails must recover from the
+/// durable batch — never re-dispatching the recorded effect — even when the
+/// provider assigns the repeated call a fresh id.
+#[tokio::test]
+async fn bot_batch_journal_recovers_finished_effects_without_duplicates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("history.db");
+    let db = ChatDb::open(&db_path).await.expect("db");
+
+    // Service 1: `send_message` succeeds and is journaled, then the model
+    // fails mid-run so the batch is left active.
+    let (llm1, requests1) = ScriptedBotLlm::new_fallible(vec![
+        Ok(vec![Event::ToolCall(ToolCall::new(
+            "call-1",
+            "send_message",
+            serde_json::json!({"to": "user", "message": "first reply"}),
+        ))]),
+        Err(TestLlmError),
+    ]);
+    let service = new_test_service(db.clone(), dir.path(), llm1.clone());
+    let bot = service
+        .create_bot(CreateBotRequest {
+            name: "recoverer".to_string(),
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("create bot");
+    service
+        .send_user_message(&bot.id, "你好 / こんにちは / 안녕하세요")
+        .await
+        .expect("send user message");
+
+    // The failed run left the batch active with exactly one finished op.
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move {
+            let Some(batch) = db.active_bot_batch(&id).await.ok().flatten() else {
+                return false;
+            };
+            db.bot_operations(&id, batch.batch_id)
+                .await
+                .is_ok_and(|ops| ops.len() == 1 && ops[0].result_json.is_some())
+        }
+    })
+    .await;
+    let active = db
+        .active_bot_batch(&bot.id)
+        .await
+        .expect("active")
+        .expect("batch");
+    let ops = db
+        .bot_operations(&bot.id, active.batch_id)
+        .await
+        .expect("ops");
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].name, "send_message");
+    assert!(ops[0].result_json.is_some(), "result must be journaled");
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move {
+            db.list_bot_chat_messages(&id, 20)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|m| m.content == "first reply")
+        }
+    })
+    .await;
+    // And the run settled on the failure path (parked, agent discarded).
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move {
+            db.list_bot_trace_entries(&id, 50)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|t| t.content.contains("batch") && t.content.contains("held"))
+        }
+    })
+    .await;
+    // A belated wake token for already-seen work must not retry the model:
+    // the failed attempt's high-water covers every committed message.
+    let entered1 = llm1.entered_rx();
+    while entered1.try_recv().is_ok() {}
+    service.wake_bot(&bot.id);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), entered1.recv())
+            .await
+            .is_err(),
+        "a stale wake token must not drive another model call"
+    );
+    assert_eq!(
+        requests1.lock().expect("requests").len(),
+        2,
+        "the failed first service must see exactly its two scripted calls"
+    );
+    assert!(
+        db.active_bot_batch(&bot.id)
+            .await
+            .expect("active")
+            .is_some(),
+        "the held batch must survive the stale wake"
+    );
+    service.shutdown().await;
+    drop(service);
+    // Reopen the database file itself: recovery must come from what was
+    // durably committed, not from any in-memory handle.
+    drop(db);
+    let db = ChatDb::open(&db_path).await.expect("reopen db");
+
+    // Fresh service over the same db+home: the recorded batch is recovered,
+    // the model's identical call (fresh provider call id) is collapsed onto
+    // the recorded result instead of dispatching a second message.
+    let (llm2, requests2) = ScriptedBotLlm::new(vec![
+        vec![Event::ToolCall(ToolCall::new(
+            "call-fresh-9",
+            "send_message",
+            serde_json::json!({"to": "user", "message": "first reply"}),
+        ))],
+        vec![Event::Text("recovery finished".to_string())],
+        vec![Event::ToolCall(ToolCall::new(
+            "call-second-1",
+            "send_message",
+            serde_json::json!({"to": "user", "message": "first reply"}),
+        ))],
+        vec![Event::Text("second batch finished".to_string())],
+    ]);
+    let restarted = new_test_service(db.clone(), dir.path(), llm2);
+    restarted.start_all().await.expect("start_all");
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move { db.active_bot_batch(&id).await.ok().flatten().is_none() }
+    })
+    .await;
+
+    let ops = db
+        .bot_operations(&bot.id, active.batch_id)
+        .await
+        .expect("ops");
+    assert_eq!(
+        ops.len(),
+        1,
+        "a replayed call must never re-journal into the batch"
+    );
+    let replies = db
+        .list_bot_chat_messages(&bot.id, 20)
+        .await
+        .expect("messages")
+        .into_iter()
+        .filter(|m| m.content == "first reply")
+        .count();
+    assert_eq!(
+        replies, 1,
+        "the journaled send_message must not dispatch twice"
+    );
+
+    // The recovered request carries the journaled calls and their results as
+    // typed assistant/tool pairs — and the batch's user message exactly once.
+    let requests = requests2.lock().expect("requests").clone();
+    assert!(!requests.is_empty(), "the model must see recovered context");
+    let first = &requests[0];
+    let user_batches = first
+        .messages()
+        .iter()
+        .filter(|m| matches!(m, aither_core::llm::Message::User { content, .. } if content.contains("こんにちは")))
+        .count();
+    assert_eq!(
+        user_batches, 1,
+        "the batch message must not be pushed twice"
+    );
+    let assistant_calls = first
+        .messages()
+        .iter()
+        .flat_map(|m| m.tool_calls().iter())
+        .count();
+    assert_eq!(
+        assistant_calls, 1,
+        "recovered op must appear as a tool call"
+    );
+    let tool_results = first
+        .messages()
+        .iter()
+        .filter(|m| m.tool_call_id().is_some())
+        .count();
+    assert_eq!(tool_results, 1, "recovered op must include its result");
+    // The turn-boundary checkpoint already carried the real tool result:
+    // no synthetic recovered-actions block may be injected on top of it.
+    let synthetic_blocks = first
+        .messages()
+        .iter()
+        .filter(|m| m.content().contains("<recovered-batch-actions>"))
+        .count();
+    assert_eq!(
+        synthetic_blocks, 0,
+        "checkpointed operations must not be re-described by a synthetic block"
+    );
+
+    // The same action again inside a FRESH batch is a real new request:
+    // it journals and dispatches normally.
+    let (_chat, _inbox) = restarted
+        .send_user_message(&bot.id, "again")
+        .await
+        .expect("send second message");
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move {
+            db.list_bot_chat_messages(&id, 20)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|m| m.content == "first reply")
+                .count()
+                == 2
+        }
+    })
+    .await;
+    restarted.shutdown().await;
+}
+
+/// A batch interrupted mid-dispatch (operation row without a result) must
+/// never be replayed through the model: it terminalizes with one visible
+/// uncertainty notice, exactly once across wakes and restarts.
+#[tokio::test]
+async fn bot_interrupted_batch_terminalizes_once_with_notice() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = ChatDb::open(&dir.path().join("history.db"))
+        .await
+        .expect("db");
+
+    // Fail a batch so it stays active, then journal an unfinished call into
+    // it — the state a mid-dispatch crash leaves behind.
+    let (llm1, _requests1) = ScriptedBotLlm::new_fallible(vec![Err(TestLlmError)]);
+    let service = new_test_service(db.clone(), dir.path(), llm1);
+    let bot = service
+        .create_bot(CreateBotRequest {
+            name: "interrupted".to_string(),
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("create bot");
+    service
+        .send_user_message(&bot.id, "please restart that session")
+        .await
+        .expect("send user message");
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move { db.active_bot_batch(&id).await.ok().flatten().is_some() }
+    })
+    .await;
+    let active = db
+        .active_bot_batch(&bot.id)
+        .await
+        .expect("active")
+        .expect("batch");
+    db.begin_bot_operation(&bot.id, active.batch_id, "may_1_9", "create_session", "{}")
+        .await
+        .expect("journal unfinished op");
+    service.shutdown().await;
+    drop(service);
+
+    // Fresh service with a recording session bridge and an empty script:
+    // recovery must terminalize without ever calling the model.
+    let sessions = Arc::new(RecordingSessionBridge {
+        db: db.clone(),
+        created: Arc::new(Mutex::new(Vec::new())),
+        stopped: Arc::new(Mutex::new(Vec::new())),
+    });
+    let created = sessions.created.clone();
+    let (llm2, requests2) = ScriptedBotLlm::new(vec![]);
+    let restarted = BotService::new(BotServiceDeps {
+        db: db.clone(),
+        may_dir: dir.path().to_path_buf(),
+        model_factory: Arc::new(FixedBotModelFactory { llm: llm2 }),
+        curator_factory: Arc::new(ScriptedCuratorFactory {
+            fail_first_invariant: false,
+        }),
+        delegate_runner: Arc::new(NoopDelegateRunner),
+        search_backend: MemoryCollections::default(),
+        sessions,
+        runtime_service: None,
+        notifications: None,
+        sleep: None,
+        ui_event_bus: UiEventBus::new(),
+        publish_event: Arc::new(|_| {}),
+    });
+    restarted.start_all().await.expect("start_all");
+
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move {
+            db.list_bot_chat_messages(&id, 20)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|m| m.content.contains("results are unknown"))
+        }
+    })
+    .await;
+
+    assert!(
+        db.active_bot_batch(&bot.id)
+            .await
+            .expect("active")
+            .is_none(),
+        "the interrupted batch must be terminalized"
+    );
+    assert!(
+        created.lock().expect("created").is_empty(),
+        "an unfinished call must never be dispatched"
+    );
+    assert!(
+        requests2.lock().expect("requests").is_empty(),
+        "terminalization must not replay the batch through the model"
+    );
+
+    // Further wakes and a restart repeat neither the notice nor the recovery.
+    restarted.wake_bot(&bot.id);
+    restarted.shutdown().await;
+    drop(restarted);
+    let (llm3, requests3) =
+        ScriptedBotLlm::new(vec![vec![Event::Text("fresh answer".to_string())]]);
+    let third = new_test_service(db.clone(), dir.path(), llm3);
+    third.start_all().await.expect("start_all");
+
+    // The next user message starts a normal new batch; the model request for
+    // it carries the persisted interruption warning, so no background wake
+    // silently re-runs the recorded work.
+    third
+        .send_user_message(&bot.id, "fresh question")
+        .await
+        .expect("send follow-up");
+    wait_until(|| {
+        let requests = requests3.clone();
+        async move { !requests.lock().expect("requests").is_empty() }
+    })
+    .await;
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move { db.active_bot_batch(&id).await.ok().flatten().is_none() }
+    })
+    .await;
+
+    let notices: Vec<_> = db
+        .list_bot_chat_messages(&bot.id, 20)
+        .await
+        .expect("messages")
+        .into_iter()
+        .filter(|m| m.content.contains("results are unknown"))
+        .collect();
+    assert_eq!(notices.len(), 1, "the notice must appear exactly once");
+    let notice = &notices[0];
+    assert!(notice.content.contains("create_session"));
+    assert!(notice.content.contains("may_1_9"));
+    assert!(notice.content.contains("not be retried"));
+
+    // The restored context carries the interruption warning verbatim.
+    let request = requests3.lock().expect("requests")[0].clone();
+    let carries_warning = request
+        .messages()
+        .iter()
+        .any(|message| message.content().contains("<interrupted-batch-notice>"));
+    assert!(
+        carries_warning,
+        "the next model request must contain the persisted interruption warning"
+    );
+    third.shutdown().await;
+}
+
+/// Rapid disable/enable churn on a blocked run must leave exactly one live
+/// loop owning the durable batch — never two tasks racing the same bot.
+#[tokio::test]
+async fn bot_disable_enable_keeps_single_loop_and_durable_batch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = ChatDb::open(&dir.path().join("history.db"))
+        .await
+        .expect("db");
+    let (llm, entered) = BlockingBotLlm::new();
+    let requests = llm.requests.clone();
+    let service = new_test_service(db.clone(), dir.path(), llm);
+    let bot = service
+        .create_bot(CreateBotRequest {
+            name: "racy".to_string(),
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("create bot");
+    service
+        .send_user_message(&bot.id, "long job")
+        .await
+        .expect("send user message");
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), entered.recv())
+        .await
+        .expect("first drive reaches the model");
+    assert_eq!(requests.lock().expect("requests").len(), 1);
+    let batch = db
+        .active_bot_batch(&bot.id)
+        .await
+        .expect("active")
+        .expect("batch begun");
+
+    // Rapid churn: each disable joins the blocked drive; each enable starts
+    // exactly one replacement loop — awaited via its actual model entry.
+    for _ in 0..3 {
+        service
+            .update_bot(
+                &bot.id,
+                UpdateBotRequest {
+                    enabled: Some(false),
+                    ..UpdateBotRequest::default()
+                },
+            )
+            .await
+            .expect("disable");
+        service
+            .update_bot(
+                &bot.id,
+                UpdateBotRequest {
+                    enabled: Some(true),
+                    ..UpdateBotRequest::default()
+                },
+            )
+            .await
+            .expect("enable");
+        let _ = tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .expect("replacement drive reaches the model");
+    }
+    // Exactly one loop ever owns the batch: one drive per enable — the batch
+    // stays durably active, never duplicated.
+    assert_eq!(
+        requests.lock().expect("requests").len(),
+        4,
+        "one drive per enable, never a second racing loop"
+    );
+    assert!(
+        db.active_bot_batch(&bot.id)
+            .await
+            .expect("active")
+            .is_some_and(|b| b.batch_id == batch.batch_id),
+        "the same durable batch survives the churn"
+    );
+
+    service
+        .update_bot(
+            &bot.id,
+            UpdateBotRequest {
+                enabled: Some(false),
+                ..UpdateBotRequest::default()
+            },
+        )
+        .await
+        .expect("final disable");
+    // No stray loop may still reach the model once the join returned.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), entered.recv())
+            .await
+            .is_err(),
+        "no further drive may start after the disable join"
+    );
+    service.shutdown().await;
+}
+
+/// Identical calls inside one live batch are genuinely new work — dedup only
+/// applies to recovered batches, never to a live run's own repeats.
+#[tokio::test]
+async fn bot_repeated_identical_calls_in_one_batch_both_dispatch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = ChatDb::open(&dir.path().join("history.db"))
+        .await
+        .expect("db");
+    let (llm, _requests) = ScriptedBotLlm::new(vec![
+        vec![Event::ToolCall(ToolCall::new(
+            "call-a",
+            "send_message",
+            serde_json::json!({"to": "user", "message": "same text"}),
+        ))],
+        vec![Event::ToolCall(ToolCall::new(
+            "call-b",
+            "send_message",
+            serde_json::json!({"to": "user", "message": "same text"}),
+        ))],
+        vec![Event::Text("done".to_string())],
+    ]);
+    let service = new_test_service(db.clone(), dir.path(), llm);
+    let bot = service
+        .create_bot(CreateBotRequest {
+            name: "repeater".to_string(),
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("create bot");
+    service
+        .send_user_message(&bot.id, "ping twice")
+        .await
+        .expect("send user message");
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move {
+            db.list_bot_chat_messages(&id, 20)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|m| m.content == "same text")
+                .count()
+                == 2
+        }
+    })
+    .await;
+    let ops = db.bot_operations(&bot.id, 1).await.expect("ops");
+    assert_eq!(ops.len(), 2, "both identical calls must be journaled");
+    assert_ne!(ops[0].call_id, ops[1].call_id);
+    service.shutdown().await;
+}
+
+/// A journaled `create_session` must not spawn a second session when the
+/// recovered batch's model repeats the identical call; a `send_message` to a
+/// non-user target whose dispatch recorded an error result is also deduplicated
+/// on recovery instead of re-sent.
+#[tokio::test]
+async fn bot_recovered_batch_does_not_duplicate_session_creation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("history.db");
+    let db = ChatDb::open(&db_path).await.expect("db");
+
+    let session_args = serde_json::json!({"prompt": "watch the queue", "title": "helper"});
+    let (llm1, _requests1) = ScriptedBotLlm::new_fallible(vec![
+        Ok(vec![
+            Event::ToolCall(ToolCall::new(
+                "call-create",
+                "create_session",
+                session_args.clone(),
+            )),
+            Event::ToolCall(ToolCall::new(
+                "call-side",
+                "send_message",
+                serde_json::json!({"to": "missing-agent", "message": "heads-up"}),
+            )),
+        ]),
+        Err(TestLlmError),
+    ]);
+    let sessions = Arc::new(RecordingSessionBridge {
+        db: db.clone(),
+        created: Arc::new(Mutex::new(Vec::new())),
+        stopped: Arc::new(Mutex::new(Vec::new())),
+    });
+    let created = sessions.created.clone();
+    let service = BotService::new(BotServiceDeps {
+        db: db.clone(),
+        may_dir: dir.path().to_path_buf(),
+        model_factory: Arc::new(FixedBotModelFactory { llm: llm1 }),
+        curator_factory: Arc::new(ScriptedCuratorFactory {
+            fail_first_invariant: false,
+        }),
+        delegate_runner: Arc::new(NoopDelegateRunner),
+        search_backend: MemoryCollections::default(),
+        sessions: sessions.clone(),
+        runtime_service: None,
+        notifications: None,
+        sleep: None,
+        ui_event_bus: UiEventBus::new(),
+        publish_event: Arc::new(|_| {}),
+    });
+    let bot = service
+        .create_bot(CreateBotRequest {
+            name: "spawner".to_string(),
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("create bot");
+    service
+        .send_user_message(&bot.id, "spin up a worker and tell someone")
+        .await
+        .expect("send user message");
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move {
+            let Some(batch) = db.active_bot_batch(&id).await.ok().flatten() else {
+                return false;
+            };
+            db.bot_operations(&id, batch.batch_id)
+                .await
+                .is_ok_and(|ops| ops.len() == 2 && ops.iter().all(|op| op.result_json.is_some()))
+        }
+    })
+    .await;
+    assert_eq!(created.lock().expect("created").len(), 1);
+    service.shutdown().await;
+    drop(service);
+    drop(db);
+    let db = ChatDb::open(&db_path).await.expect("reopen db");
+
+    // Recovery: the model repeats both identical calls under fresh provider
+    // ids; both must collapse onto the journaled results without dispatch.
+    let (llm2, _requests2) = ScriptedBotLlm::new(vec![
+        vec![
+            Event::ToolCall(ToolCall::new(
+                "fresh-create",
+                "create_session",
+                session_args,
+            )),
+            Event::ToolCall(ToolCall::new(
+                "fresh-side",
+                "send_message",
+                serde_json::json!({"to": "missing-agent", "message": "heads-up"}),
+            )),
+        ],
+        vec![Event::Text("recovery done".to_string())],
+    ]);
+    let restarted = BotService::new(BotServiceDeps {
+        db: db.clone(),
+        may_dir: dir.path().to_path_buf(),
+        model_factory: Arc::new(FixedBotModelFactory { llm: llm2 }),
+        curator_factory: Arc::new(ScriptedCuratorFactory {
+            fail_first_invariant: false,
+        }),
+        delegate_runner: Arc::new(NoopDelegateRunner),
+        search_backend: MemoryCollections::default(),
+        sessions: sessions.clone(),
+        runtime_service: None,
+        notifications: None,
+        sleep: None,
+        ui_event_bus: UiEventBus::new(),
+        publish_event: Arc::new(|_| {}),
+    });
+    restarted.start_all().await.expect("start_all");
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move { db.active_bot_batch(&id).await.ok().flatten().is_none() }
+    })
+    .await;
+    assert_eq!(
+        created.lock().expect("created").len(),
+        1,
+        "the recovered batch must not create the session again"
+    );
+    let batch = db.bot_operations(&bot.id, 1).await.expect("ops");
+    assert_eq!(
+        batch.len(),
+        2,
+        "deduplicated calls must not journal new operations"
+    );
+    restarted.shutdown().await;
+}
+
+/// A `bot_operations` row that cannot be decoded must fail closed: the loop
+/// reports the corrupt journal and parks with the active batch intact —
+/// never driving a half-guessed batch or resetting state.
+#[tokio::test]
+async fn bot_corrupt_operation_journal_fails_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = ChatDb::open(&dir.path().join("history.db"))
+        .await
+        .expect("db");
+    let (llm1, _requests1) = ScriptedBotLlm::new_fallible(vec![Err(TestLlmError)]);
+    let service = new_test_service(db.clone(), dir.path(), llm1);
+    let bot = service
+        .create_bot(CreateBotRequest {
+            name: "corrupt".to_string(),
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("create bot");
+    service
+        .send_user_message(&bot.id, "queued work")
+        .await
+        .expect("send user message");
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move { db.active_bot_batch(&id).await.ok().flatten().is_some() }
+    })
+    .await;
+    let batch_id = db
+        .active_bot_batch(&bot.id)
+        .await
+        .expect("active")
+        .expect("batch")
+        .batch_id;
+    // A row whose args JSON does not decode, finished so it enters the parse.
+    db.begin_bot_operation(&bot.id, batch_id, "may_1_1", "send_message", "{not json")
+        .await
+        .expect("begin op");
+    db.finish_bot_operation(&bot.id, batch_id, "may_1_1", "{\"text\":\"done\"}")
+        .await
+        .expect("finish op");
+    service.shutdown().await;
+    drop(service);
+
+    let (llm2, requests2) =
+        ScriptedBotLlm::new(vec![vec![Event::Text("never reached".to_string())]]);
+    let restarted = new_test_service(db.clone(), dir.path(), llm2);
+    restarted.start_all().await.expect("start_all");
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move {
+            db.list_bot_trace_entries(&id, 50)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|t| t.content.contains("journal corrupt"))
+        }
+    })
+    .await;
+    assert!(
+        db.active_bot_batch(&bot.id)
+            .await
+            .expect("active")
+            .is_some(),
+        "a corrupt journal must keep the active batch for investigation"
+    );
+    assert!(
+        requests2.lock().expect("requests").is_empty(),
+        "a corrupt journal must never reach the model"
+    );
+    restarted.shutdown().await;
+}
+
+/// A user message arriving while a run is mid-flight gets processed without
+/// any extra wake: the failed run's recovery and the fresh batch both drain
+/// in one loop continuation — two wake tokens total, never a third.
+#[tokio::test]
+async fn bot_mid_run_message_drives_recovery_and_fresh_batch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = ChatDb::open(&dir.path().join("history.db"))
+        .await
+        .expect("db");
+    let (llm, requests) = ScriptedBotLlm::new_fallible(vec![
+        // Batch 1: send_reply journaled + finished, then the model fails.
+        Ok(vec![Event::ToolCall(ToolCall::new(
+            "call-1",
+            "send_message",
+            serde_json::json!({"to": "user", "message": "first reply"}),
+        ))]),
+        Err(TestLlmError),
+        // Recovery: identical call deduped, then a text turn completes batch 1.
+        Ok(vec![Event::ToolCall(ToolCall::new(
+            "call-fresh",
+            "send_message",
+            serde_json::json!({"to": "user", "message": "first reply"}),
+        ))]),
+        Ok(vec![Event::Text("recovered".to_string())]),
+        // Fresh batch for the mid-run message: answer it, then finish.
+        Ok(vec![Event::ToolCall(ToolCall::new(
+            "call-2",
+            "send_message",
+            serde_json::json!({"to": "user", "message": "second reply"}),
+        ))]),
+        Ok(vec![Event::Text("done".to_string())]),
+    ]);
+    // Gate the failing turn's stream: the mid-run message then lands inside
+    // a deterministic window — the request is recorded while its error has
+    // not yet flowed.
+    let gate = Arc::new(async_lock::Mutex::new(()));
+    llm.gate_turn(2, gate.clone());
+    let service = new_test_service(db.clone(), dir.path(), llm);
+    let bot = service
+        .create_bot(CreateBotRequest {
+            name: "midrun".to_string(),
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("create bot");
+    let hold_turn2 = gate.lock().await;
+    service
+        .send_user_message(&bot.id, "first question")
+        .await
+        .expect("send user message");
+
+    let reqs = requests.clone();
+    wait_until(move || {
+        let reqs = reqs.clone();
+        async move { reqs.lock().expect("requests").len() >= 2 }
+    })
+    .await;
+    service
+        .send_user_message(&bot.id, "mid-run question")
+        .await
+        .expect("send mid-run message");
+    drop(hold_turn2);
+
+    // No further wakes: the loop resolves the held batch, recovers it, and
+    // drains the freshly queued message in the same continuation.
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move {
+            db.active_bot_batch(&id).await.ok().flatten().is_none()
+                && db.count_unconsumed_bot_inbox(&id).await.unwrap_or(1) == 0
+        }
+    })
+    .await;
+    let messages = db
+        .list_bot_chat_messages(&bot.id, 20)
+        .await
+        .expect("messages");
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.content == "first reply")
+            .count(),
+        1,
+        "the journaled reply must dispatch exactly once"
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.content == "second reply")
+            .count(),
+        1,
+        "the mid-run message must be answered in its own fresh batch"
+    );
+    service.shutdown().await;
 }

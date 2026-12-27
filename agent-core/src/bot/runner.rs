@@ -9,16 +9,21 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use aither_agent::context::Context;
 use aither_agent::{
-    Agent, AgentCheckpoint, AgentEvent, ContextBlock, ContextSource, ExternalContent, Hooks,
-    Moment, RunOutcome, SourceId, TurnBoundaryAction, TurnBoundaryContext,
+    AfterTool, Agent, AgentCheckpoint, AgentEvent, Checkpoints, ContextBlock, ContextSource,
+    ExternalContent, Hooks, Moment, RunOutcome, SourceId, ToolDecision, ToolInvocation,
+    ToolOutcome, TurnBoundaryAction, TurnBoundaryContext,
 };
 use aither_core::LanguageModel;
-use aither_core::llm::Message;
 use aither_core::llm::model::Parameters;
+use aither_core::llm::{Message, ToolResult};
 use arc_swap::ArcSwapOption;
 use askama::Template;
-use may_db::{BotRow, ChatDb, NewBotInboxEntry, NewBotRow, UpdateBotRow};
+use may_db::{
+    BotActiveBatch, BotOperation, BotRow, ChatDb, ChatDbError, NewBotInboxEntry, NewBotRow,
+    UpdateBotRow,
+};
 use may_harness::task_trigger::TimeTriggerType;
 use may_protocol::bot::{
     BotApprovalDecision, BotApprovalItem, BotChatMessage, BotDelegateSummary, BotInboxEntry,
@@ -32,10 +37,15 @@ use may_repo_search::CollectionBackend;
 
 use super::approvals::{BotApprovalError, BotApprovalRouter, BotEventPublishFn, BotWakeFn};
 use super::delegates::{BotDelegateManager, DelegateError, DelegateRunner};
+use super::journal::{
+    BatchCallDecision, BatchJournal, RecoveredOperation, SharedJournal, is_mutating,
+    parse_finished_operations, replied_to_user,
+};
 use super::memory::{
     BOT_MEMORY_INDEX_CONTENT, BOT_MEMORY_INDEX_SOURCE, BotMemoryCuratorQueue, BotMemoryError,
-    BotMemoryRag, CuratorFactory, ensure_bot_memory_initialized, list_memory_commits_sync,
-    read_memory_tree, render_hierarchical_memory_index, reset_seen_window,
+    BotMemoryRag, CuratorFactory, CuratorSpawn, ensure_bot_memory_initialized,
+    list_memory_commits_sync, read_memory_tree, render_hierarchical_memory_index,
+    reset_seen_window,
 };
 use super::tools::{
     BotToolContext, CreateSessionTool, DecideApprovalTool, DelegateAgentTool, ReadAgentTool,
@@ -130,6 +140,49 @@ struct InboxBatchTemplate<'a> {
 #[template(path = "bot/final_turn_reply_reminder.txt", escape = "none")]
 struct FinalTurnReplyReminderTemplate;
 
+/// One journaled call whose outcome is unknown after an interrupted batch.
+struct UncertainOperation<'a> {
+    name: &'a str,
+    call_id: &'a str,
+    started_at: &'a str,
+}
+
+/// One finished call carried into the recovery-context block as a verbatim
+/// recorded result.
+struct FinishedOperation<'a> {
+    name: &'a str,
+    call_id: &'a str,
+    started_at: &'a str,
+    result_text: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "bot/batch_interrupted_notice.txt", escape = "none")]
+struct BatchInterruptedNoticeTemplate<'a> {
+    ops: &'a [UncertainOperation<'a>],
+    interrupted_at: &'a str,
+}
+
+/// Assistant-side context message persisted with terminalization: the model
+/// must see the unknown effects as recorded context so a later background
+/// wake does not re-prompt the interrupted work.
+#[derive(Template)]
+#[template(path = "bot/batch_interrupted_context.txt", escape = "none")]
+struct BatchInterruptedContextTemplate<'a> {
+    uncertain: &'a [UncertainOperation<'a>],
+    finished: &'a [FinishedOperation<'a>],
+    interrupted_at: &'a str,
+}
+
+/// Context block injected into a recovered batch before resume: records the
+/// already-finished actions with verbatim results so the model continues
+/// instead of repeating them.
+#[derive(Template)]
+#[template(path = "bot/recovered_actions.txt", escape = "none")]
+struct RecoveredActionsTemplate<'a> {
+    ops: &'a [FinishedOperation<'a>],
+}
+
 const fn inbox_kind_label(kind: BotInboxKind) -> &'static str {
     match kind {
         BotInboxKind::UserMessage => "User message",
@@ -167,15 +220,36 @@ fn render_inbox_batch(entries: &[BotInboxEntry]) -> String {
         .expect("inbox batch template must render")
 }
 
+/// Waits until a wake token or a stop signal arrives, whichever comes first.
+async fn wait_on_wake_or_stop(
+    wake_rx: &async_channel::Receiver<()>,
+    stop_rx: &async_channel::Receiver<()>,
+) {
+    futures_lite::future::or(
+        async {
+            let _ = wake_rx.recv().await;
+        },
+        async {
+            let _ = stop_rx.recv().await;
+        },
+    )
+    .await;
+}
+
 // ── Hooks & ContextSource ───────────────────────────────────────
 
 /// Hooks for a resident bot: interrupts cleanly at `on_turn_boundary` whenever
 /// newly arrived `bot_inbox` entries are waiting, so thinking blocks stay
-/// intact while the outer loop drains those entries and resumes.
+/// intact while the outer loop drains those entries and resumes; and journals
+/// every mutating tool call of the active batch so a restart can recover
+/// effects exactly once.
 struct BotHooks {
     bot_id: String,
     db: ChatDb,
     paused_for_inbox: Arc<AtomicBool>,
+    journal: SharedJournal,
+    run_checkpoints: Arc<Mutex<Option<Checkpoints>>>,
+    seen_memory: Arc<Mutex<SeenMemoryLedger>>,
 }
 
 impl Hooks for BotHooks {
@@ -186,7 +260,33 @@ impl Hooks for BotHooks {
         let db = self.db.clone();
         let bot_id = self.bot_id.clone();
         let paused = self.paused_for_inbox.clone();
+        let run_checkpoints = self.run_checkpoints.clone();
+        let seen_memory = self.seen_memory.clone();
+        let journal = self.journal.clone();
         async move {
+            // The run records its checkpoint synchronously before invoking
+            // the boundary hook, so the newest one is already visible here:
+            // persist real progress (thinking blocks included) every turn —
+            // stamped with how many journaled operations it covers.
+            if let Some(checkpoint) = run_checkpoints
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().and_then(Checkpoints::latest))
+            {
+                let batch_id = journal
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(|j| j.batch_id));
+                if let Some(batch_id) = batch_id {
+                    let ledger = seen_memory.lock().map_or_default(|g| g.clone());
+                    if let Err(error) = db
+                        .checkpoint_bot_batch(&bot_id, batch_id, &checkpoint, &ledger)
+                        .await
+                    {
+                        tracing::error!(%bot_id, batch_id, %error, "failed to persist bot turn-boundary checkpoint");
+                    }
+                }
+            }
             let pending = db.count_unconsumed_bot_inbox(&bot_id).await.unwrap_or(0);
             if pending > 0 {
                 paused.store(true, Ordering::Release);
@@ -196,6 +296,162 @@ impl Hooks for BotHooks {
             }
         }
     }
+
+    fn before_tool(&self, call: &ToolInvocation<'_>) -> impl Future<Output = ToolDecision> + Send {
+        let journal = self.journal.clone();
+        let db = self.db.clone();
+        let bot_id = self.bot_id.clone();
+        let name = call.name.to_string();
+        let provider_call_id = call.call.call().as_str().to_string();
+        let arguments = call.arguments.clone();
+        async move {
+            let mutating = is_mutating(&name, &arguments);
+            if mutating && provider_call_id.is_empty() {
+                return ToolDecision::Abort(format!(
+                    "mutating tool call `{name}` arrived without a call id"
+                ));
+            }
+            let decision = {
+                let Ok(mut guard) = journal.lock() else {
+                    return if mutating {
+                        ToolDecision::Abort(format!(
+                            "operation journal for `{name}` is unavailable"
+                        ))
+                    } else {
+                        ToolDecision::Allow
+                    };
+                };
+                match guard.as_mut() {
+                    Some(journal) => journal.decide(&name, &provider_call_id, &arguments),
+                    None => {
+                        return if mutating {
+                            ToolDecision::Abort(format!(
+                                "mutating tool call `{name}` has no active batch journal"
+                            ))
+                        } else {
+                            ToolDecision::Allow
+                        };
+                    }
+                }
+            };
+            match decision {
+                BatchCallDecision::ReadOnly => ToolDecision::Allow,
+                BatchCallDecision::Replayed => ToolDecision::Deny(
+                    "this action was already performed in this batch; its recorded result follows"
+                        .to_string(),
+                ),
+                BatchCallDecision::Journal {
+                    batch_id,
+                    call_id,
+                    args_json,
+                } => {
+                    match db
+                        .begin_bot_operation(&bot_id, batch_id, &call_id, &name, &args_json)
+                        .await
+                    {
+                        Ok(()) => ToolDecision::Allow,
+                        Err(error) => ToolDecision::Abort(format!(
+                            "could not journal tool call `{name}`: {error}"
+                        )),
+                    }
+                }
+            }
+        }
+    }
+
+    fn after_tool(&self, outcome: &ToolOutcome) -> impl Future<Output = AfterTool> + Send {
+        let journal = self.journal.clone();
+        let db = self.db.clone();
+        let bot_id = self.bot_id.clone();
+        let provider_call_id = outcome.call.call().as_str().to_string();
+        let name = outcome.name.clone();
+        let arguments = outcome.arguments.clone();
+        let model_result = outcome.for_model();
+        async move {
+            enum Persist {
+                Keep,
+                Replace(ToolResult),
+                Finish { batch_id: i64, call_id: String },
+            }
+            let mutating = is_mutating(&name, &arguments);
+            let unjournaled = |message: String| {
+                if mutating {
+                    AfterTool::Abort(message)
+                } else {
+                    AfterTool::Keep
+                }
+            };
+            let action = {
+                let Ok(mut guard) = journal.lock() else {
+                    return unjournaled(format!("operation journal for `{name}` is unavailable"));
+                };
+                match guard.as_mut() {
+                    Some(journal) => {
+                        // A denied replayed call must not overwrite the
+                        // recorded result: surface it and never re-journal.
+                        if let Some(recorded) = journal.take_pending_replace(&provider_call_id) {
+                            Persist::Replace(recorded)
+                        } else if let Some(call_id) = journal.journal_call_id(&provider_call_id) {
+                            Persist::Finish {
+                                batch_id: journal.batch_id,
+                                call_id,
+                            }
+                        } else {
+                            Persist::Keep
+                        }
+                    }
+                    None => {
+                        return unjournaled(format!(
+                            "mutating tool `{name}` finished without an active batch journal"
+                        ));
+                    }
+                }
+            };
+            match action {
+                Persist::Keep => {
+                    // A mutating call that reaches after_tool without a
+                    // journal id means its begin was never recorded: abort
+                    // rather than silently accepting an unknown effect.
+                    unjournaled(format!(
+                        "mutating tool `{name}` finished without a journal id"
+                    ))
+                }
+                Persist::Replace(recorded) => AfterTool::Replace(recorded),
+                Persist::Finish { batch_id, call_id } => {
+                    let result_json = match serde_json::to_string(&model_result) {
+                        Ok(json) => json,
+                        Err(error) => {
+                            return AfterTool::Abort(format!(
+                                "could not encode tool `{name}` result: {error}"
+                            ));
+                        }
+                    };
+                    match db
+                        .finish_bot_operation(&bot_id, batch_id, &call_id, &result_json)
+                        .await
+                    {
+                        Ok(()) => AfterTool::Keep,
+                        Err(error) => AfterTool::Abort(format!(
+                            "could not persist tool `{name}` result: {error}"
+                        )),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The unit of work one loop iteration resolves: a fresh inbox batch to
+/// begin, or a durable batch whose earlier run was interrupted.
+enum PendingWork {
+    Fresh(Vec<BotInboxEntry>),
+    Recover {
+        batch: BotActiveBatch,
+        ops: Vec<RecoveredOperation>,
+        /// Index into `ops` beyond which the persisted checkpoint does not yet
+        /// reflect results — only these are replayed into context.
+        uncovered_from: usize,
+    },
 }
 
 /// Shared per-run state observed by [`BotContextSource`].
@@ -312,7 +568,10 @@ where
     ui_event_bus: UiEventBus,
     publish_event: BotEventPublishFn,
     wake_bot_fn: BotWakeFn,
-    loops: Arc<Mutex<HashMap<String, BotLoopHandle>>>,
+    loops: Arc<Mutex<HashMap<String, Arc<BotLoopHandle>>>>,
+    lifecycle: Arc<Mutex<HashMap<String, Arc<async_lock::Mutex<()>>>>>,
+    curator_locks: Arc<Mutex<HashMap<String, Arc<async_lock::Mutex<()>>>>>,
+    shutting_down: AtomicBool,
 }
 
 impl<LLM, B> std::fmt::Debug for BotService<LLM, B>
@@ -406,7 +665,7 @@ where
             wake_bot_fn.clone(),
         );
 
-        let loops: Arc<Mutex<HashMap<String, BotLoopHandle>>> =
+        let loops: Arc<Mutex<HashMap<String, Arc<BotLoopHandle>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
         let service = Arc::new(Self {
@@ -425,6 +684,9 @@ where
             publish_event: deps.publish_event,
             wake_bot_fn,
             loops: loops.clone(),
+            lifecycle: Arc::new(Mutex::new(HashMap::new())),
+            curator_locks: Arc::new(Mutex::new(HashMap::new())),
+            shutting_down: AtomicBool::new(false),
         });
 
         tokio::spawn(async move {
@@ -484,7 +746,8 @@ where
 
     /// Stops every active resident bot loop and waits for each loop task to exit cleanly.
     pub async fn shutdown(&self) {
-        let handles: Vec<BotLoopHandle> = {
+        self.shutting_down.store(true, Ordering::Release);
+        let handles: Vec<Arc<BotLoopHandle>> = {
             let Ok(mut guard) = self.loops.lock() else {
                 return;
             };
@@ -645,6 +908,12 @@ where
         let existing = self.resolve_bot_row(bot_id).await?;
         let needs_rebuild = req.name.is_some() || req.persona.is_some() || req.model.is_some();
 
+        // The lifecycle guard covers the stored `enabled` write and the loop
+        // transition as one step, so the DB flag and the actual loop state
+        // can never be interleaved by a concurrent send or start.
+        let lifecycle = self.lifecycle_lock(&existing.id);
+        let _serialized = lifecycle.lock().await;
+
         let updated = self
             .db
             .update_bot(
@@ -661,7 +930,7 @@ where
             .ok_or_else(|| BotServiceError::NotFound(bot_id.to_string()))?;
 
         if updated.enabled {
-            self.ensure_bot_loop_started(&updated).await?;
+            self.ensure_bot_loop_locked(&updated).await?;
             if needs_rebuild
                 && let Ok(guard) = self.loops.lock()
                 && let Some(handle) = guard.get(&updated.id)
@@ -670,9 +939,8 @@ where
                 let _ = handle.wake_tx.try_send(());
             }
         } else {
-            self.stop_bot_loop(&updated.id);
+            self.stop_bot_loop_locked(&updated.id).await;
         }
-
         let summary = self.row_to_summary(updated).await?;
         self.emit_state().await;
         Ok(summary)
@@ -684,7 +952,11 @@ where
     /// Returns [`BotServiceError`] if not found or storage fails.
     pub async fn delete_bot(&self, bot_id: &str) -> Result<(), BotServiceError> {
         let existing = self.resolve_bot_row(bot_id).await?;
-        self.stop_bot_loop(&existing.id);
+        // Serialize stop+delete under the lifecycle guard so a racing enable
+        // can never resurrect a loop for a bot that is already gone.
+        let lifecycle = self.lifecycle_lock(&existing.id);
+        let _serialized = lifecycle.lock().await;
+        self.stop_bot_loop_locked(&existing.id).await;
         let _ = self.db.delete_bot(&existing.id).await?;
         self.emit_state().await;
         Ok(())
@@ -985,24 +1257,72 @@ where
         self.ui_event_bus.publish(UiEventTopics::BOTS);
     }
 
-    fn stop_bot_loop(&self, bot_id: &str) {
-        if let Ok(mut guard) = self.loops.lock()
-            && let Some(handle) = guard.remove(bot_id)
-        {
-            let _ = handle.stop_tx.try_send(());
-            handle.stop_tx.close();
-        }
+    /// Per-bot async lock serializing `ensure`/`stop` lifecycle transitions so
+    /// a rapid disable→enable can never drop a freshly started loop or leave
+    /// two curators racing one bot.
+    fn lifecycle_lock(&self, bot_id: &str) -> Arc<async_lock::Mutex<()>> {
+        self.lifecycle
+            .lock()
+            .expect("bot lifecycle locks")
+            .entry(bot_id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Per-bot async lock shared by every curator queue spawned for the bot,
+    /// so a replacement queue can never run a curation while the previous
+    /// queue's run is still in flight.
+    fn curator_lock(&self, bot_id: &str) -> Arc<async_lock::Mutex<()>> {
+        self.curator_locks
+            .lock()
+            .expect("bot curator locks")
+            .entry(bot_id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Stops `bot_id`'s loop and joins the task before returning: the stop
+    /// signal also cancels any in-flight `run.drive`, so the active batch
+    /// stays durable for the next start. Callers must hold the bot's
+    /// lifecycle lock.
+    async fn stop_bot_loop_locked(&self, bot_id: &str) {
+        let Some(handle) = self
+            .loops
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(bot_id))
+        else {
+            return;
+        };
+        let _ = handle.stop_tx.try_send(());
+        handle.stop_tx.close();
+        let _ = handle.done_rx.recv().await;
     }
 
     async fn ensure_bot_loop_started(
         self: &Arc<Self>,
         bot: &BotRow,
     ) -> Result<(), BotServiceError> {
-        if self
-            .loops
-            .lock()
-            .expect("bot loops lock")
-            .contains_key(&bot.id)
+        let lifecycle = self.lifecycle_lock(&bot.id);
+        let _serialized = lifecycle.lock().await;
+        // The row the caller holds may predate a concurrent update: re-read
+        // the stored row under the guard and only start an enabled bot.
+        let Some(fresh) = self.db.get_bot(&bot.id).await? else {
+            return Ok(());
+        };
+        if !fresh.enabled {
+            return Ok(());
+        }
+        self.ensure_bot_loop_locked(&fresh).await
+    }
+
+    async fn ensure_bot_loop_locked(self: &Arc<Self>, bot: &BotRow) -> Result<(), BotServiceError> {
+        if self.shutting_down.load(Ordering::Acquire)
+            || self
+                .loops
+                .lock()
+                .expect("bot loops lock")
+                .contains_key(&bot.id)
         {
             return Ok(());
         }
@@ -1017,45 +1337,52 @@ where
         let rebuild_needed = Arc::new(AtomicBool::new(false));
         let run_state = Arc::new(Mutex::new(BotRunState::Idle));
 
+        let handle = Arc::new(BotLoopHandle {
+            wake_tx: wake_tx.clone(),
+            stop_tx,
+            done_rx,
+            rebuild_needed: rebuild_needed.clone(),
+            run_state: run_state.clone(),
+        });
+
+        {
+            let mut guard = self.loops.lock().expect("bot loops lock");
+            // Recheck under the map lock: a shutdown concurrent with the
+            // lifecycle guard must never admit a new loop.
+            if self.shutting_down.load(Ordering::Acquire) || guard.contains_key(&bot.id) {
+                return Ok(());
+            }
+            guard.insert(bot.id.clone(), handle.clone());
+        }
+
+        // The handle is reserved: spawn the curator only now, so a losing
+        // `ensure` race can never leave a second curator task behind.
         let curator = {
             let dirty = index_dirty.clone();
             let publish = self.publish_event.clone();
             let ui_bus = self.ui_event_bus.clone();
             let wake_tx_c = wake_tx.clone();
             BotMemoryCuratorQueue::spawn(
-                self.db.clone(),
-                bot.id.clone(),
-                bot.agent_id.clone(),
-                paths.clone(),
-                self.curator_factory.clone(),
-                self.rag.clone(),
-                move |committed_bot_id, sha| {
-                    dirty.store(true, Ordering::Release);
-                    let _ = wake_tx_c.try_send(());
-                    (publish)(BotSseEvent::BotMemory {
-                        bot_id: committed_bot_id,
-                        commit_sha: sha,
-                    });
-                    ui_bus.publish(UiEventTopics::BOTS);
+                CuratorSpawn {
+                    db: self.db.clone(),
+                    bot_id: bot.id.clone(),
+                    bot_agent_id: bot.agent_id.clone(),
+                    paths: paths.clone(),
+                    curator_factory: self.curator_factory.clone(),
+                    on_commit: move |committed_bot_id, sha| {
+                        dirty.store(true, Ordering::Release);
+                        let _ = wake_tx_c.try_send(());
+                        (publish)(BotSseEvent::BotMemory {
+                            bot_id: committed_bot_id,
+                            commit_sha: sha,
+                        });
+                        ui_bus.publish(UiEventTopics::BOTS);
+                    },
+                    coordination: self.curator_lock(&bot.id),
                 },
+                self.rag.clone(),
             )
         };
-
-        let handle = BotLoopHandle {
-            wake_tx: wake_tx.clone(),
-            stop_tx,
-            done_rx,
-            rebuild_needed: rebuild_needed.clone(),
-            run_state: run_state.clone(),
-        };
-
-        {
-            let mut guard = self.loops.lock().expect("bot loops lock");
-            if guard.contains_key(&bot.id) {
-                return Ok(());
-            }
-            guard.insert(bot.id.clone(), handle);
-        }
 
         let this = self.clone();
         let bot_id = bot.id.clone();
@@ -1071,6 +1398,7 @@ where
                 index_dirty,
                 rebuild_needed,
                 run_state,
+                handle,
             )
             .await;
         });
@@ -1091,6 +1419,7 @@ where
         index_dirty: Arc<AtomicBool>,
         rebuild_needed: Arc<AtomicBool>,
         run_state: Arc<Mutex<BotRunState>>,
+        handle: Arc<BotLoopHandle>,
     ) {
         let seen_memory: Arc<Mutex<SeenMemoryLedger>> =
             Arc::new(Mutex::new(SeenMemoryLedger::default()));
@@ -1108,12 +1437,29 @@ where
             .sync_incremental(&bot_id, &initial_hashes, &paths.memory_dir())
             .await;
 
+        // The operation journal shared with `BotHooks`: `Some` while a batch
+        // run is live, `None` between batches.
+        let journal: SharedJournal = Arc::new(Mutex::new(None));
+        // The live run's checkpoint handle, refreshed before every drive so
+        // `BotHooks::on_turn_boundary` can persist real progress each turn.
+        let run_checkpoints: Arc<Mutex<Option<Checkpoints>>> = Arc::new(Mutex::new(None));
+        // Whether the last completed batch left a user message unanswered:
+        // carried into the next batch so the reply reminder keeps firing.
+        let mut prev_needs_reply = false;
+
         let mut agent: Option<Agent<LLM, BotHooks, LLM>> = None;
+        // A delayed wake for a message the failed attempt already saw is not new work.
+        let mut retry_after: Option<i64> = None;
 
         loop {
             if stop_rx.is_closed() || stop_rx.try_recv().is_ok() {
                 break;
             }
+
+            // Wake tokens accumulated before this point are stale: the inbox
+            // read below already covers everything they signalled, so they
+            // must not act as implicit retries after a failed run.
+            while wake_rx.try_recv().is_ok() {}
 
             let Some(bot_row) = self.db.get_bot(&bot_id).await.ok().flatten() else {
                 break;
@@ -1141,26 +1487,175 @@ where
                 }
             }
 
-            let pending_count = self
-                .db
-                .count_unconsumed_bot_inbox(&bot_id)
-                .await
-                .unwrap_or(0);
-            if pending_count == 0 {
-                futures_lite::future::or(
-                    async {
-                        let _ = wake_rx.recv().await;
-                    },
-                    async {
-                        let _ = stop_rx.recv().await;
-                    },
-                )
-                .await;
+            // ── Resolve this iteration's unit of work ─────────────
+            // An active batch means an earlier begin committed but the run
+            // was interrupted before completion — recover it instead of
+            // starting fresh work.
+            let work = {
+                let active = match self.db.active_bot_batch(&bot_id).await {
+                    Ok(active) => active,
+                    Err(error) => {
+                        tracing::error!(%bot_id, %error, "failed to load active bot batch");
+                        self.record_trace(
+                            &bot_id,
+                            "error",
+                            &format!("active batch lookup failed: {error}"),
+                        )
+                        .await;
+                        wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
+                        continue;
+                    }
+                };
+                if let Some(batch) = active {
+                    let ops = match self.db.bot_operations(&bot_id, batch.batch_id).await {
+                        Ok(ops) => ops,
+                        Err(error) => {
+                            tracing::error!(%bot_id, %error, "failed to load bot operations");
+                            self.record_trace(
+                                &bot_id,
+                                "error",
+                                &format!("operation journal lookup failed: {error}"),
+                            )
+                            .await;
+                            wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
+                            continue;
+                        }
+                    };
+                    if ops.iter().any(|op| op.result_json.is_none()) {
+                        // At least one journaled call left no result: replaying
+                        // the batch through the model could duplicate an
+                        // already-applied effect. Terminalize the batch with a
+                        // single visible uncertainty notice instead.
+                        match self
+                            .terminalize_uncertain_batch(&bot_id, &batch, &ops)
+                            .await
+                        {
+                            Ok((message, count)) => {
+                                (self.publish_event)(BotSseEvent::BotChat { message });
+                                self.ui_event_bus.publish(UiEventTopics::BOTS);
+                                prev_needs_reply = false;
+                                retry_after = None;
+                                if let Ok(mut ctx_s) = run_ctx_state.lock() {
+                                    ctx_s.consumed_user_message = false;
+                                    ctx_s.pending_memory_recall = None;
+                                }
+                                self.record_trace(
+                                    &bot_id,
+                                    "error",
+                                    &format!(
+                                        "batch {} terminalized: {count} call(s) with unknown result",
+                                        batch.batch_id
+                                    ),
+                                )
+                                .await;
+                            }
+                            Err(error) => {
+                                tracing::error!(%bot_id, %error, "failed to terminalize bot batch");
+                                self.record_trace(
+                                    &bot_id,
+                                    "error",
+                                    &format!(
+                                        "batch {} terminalization failed: {error}",
+                                        batch.batch_id
+                                    ),
+                                )
+                                .await;
+                                wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
+                            }
+                        }
+                        continue;
+                    }
+                    match parse_finished_operations(&ops) {
+                        Ok(ops) => {
+                            let Some(uncovered_from) = usize::try_from(batch.checkpointed_ops)
+                                .ok()
+                                .filter(|from| ops.get(*from..).is_some())
+                            else {
+                                tracing::error!(%bot_id, batch_id = batch.batch_id, checkpointed_ops = batch.checkpointed_ops, "bot batch checkpoint watermark out of range");
+                                self.record_trace(
+                                    &bot_id,
+                                    "error",
+                                    &format!(
+                                        "batch {} checkpoint watermark {} out of range",
+                                        batch.batch_id, batch.checkpointed_ops
+                                    ),
+                                )
+                                .await;
+                                wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
+                                continue;
+                            };
+                            PendingWork::Recover {
+                                batch,
+                                ops,
+                                uncovered_from,
+                            }
+                        }
+                        Err(corrupt) => {
+                            tracing::error!(%bot_id, call_id = %corrupt.call_id, source = %corrupt.source, "bot operation journal corrupt");
+                            self.record_trace(
+                                &bot_id,
+                                "error",
+                                &format!(
+                                    "batch {} journal corrupt at {}: {}",
+                                    batch.batch_id, corrupt.call_id, corrupt.source
+                                ),
+                            )
+                            .await;
+                            wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
+                            continue;
+                        }
+                    }
+                } else {
+                    let pending = match self.db.pending_bot_inbox(&bot_id).await {
+                        Ok(pending) => pending,
+                        Err(error) => {
+                            tracing::error!(%bot_id, %error, "failed to list pending bot inbox");
+                            self.record_trace(
+                                &bot_id,
+                                "error",
+                                &format!("inbox lookup failed: {error}"),
+                            )
+                            .await;
+                            wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
+                            continue;
+                        }
+                    };
+                    if pending.is_empty() {
+                        wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
+                        continue;
+                    }
+                    PendingWork::Fresh(pending)
+                }
+            };
+
+            // High-water of everything present at attempt start: tokens for
+            // these messages are already-consumed signals, not new work.
+            let attempt_high_water = match &work {
+                PendingWork::Fresh(entries) => entries.last().map_or(0, |entry| entry.id),
+                PendingWork::Recover { .. } => match self.db.latest_bot_inbox_id(&bot_id).await {
+                    Ok(latest) => latest,
+                    Err(error) => {
+                        tracing::error!(%bot_id, %error, "failed to read inbox high-water");
+                        self.record_trace(
+                            &bot_id,
+                            "error",
+                            &format!("inbox high-water lookup failed: {error}"),
+                        )
+                        .await;
+                        wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
+                        continue;
+                    }
+                },
+            };
+
+            let rebuild = rebuild_needed.swap(false, Ordering::AcqRel);
+            if !rebuild && retry_after.is_some_and(|water| attempt_high_water <= water) {
+                wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
                 continue;
             }
-
-            // Rebuild agent on first turn or live config change (preserving persisted checkpoint!).
-            if agent.is_none() || rebuild_needed.swap(false, Ordering::AcqRel) {
+            retry_after = None;
+            let recovering = matches!(work, PendingWork::Recover { .. });
+            if agent.is_none() || rebuild {
                 match self
                     .build_bot_agent(
                         &bot_row,
@@ -1170,6 +1665,9 @@ where
                         sent_to_user_flag.clone(),
                         paused_for_inbox.clone(),
                         run_ctx_state.clone(),
+                        journal.clone(),
+                        run_checkpoints.clone(),
+                        recovering,
                     )
                     .await
                 {
@@ -1185,7 +1683,7 @@ where
                             &format!("agent build failed: {error}"),
                         )
                         .await;
-                        async_io::Timer::after(std::time::Duration::from_secs(2)).await;
+                        wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
                         continue;
                     }
                 }
@@ -1198,84 +1696,176 @@ where
             }
             self.emit_state().await;
 
-            sent_to_user_flag.store(false, Ordering::Release);
-            let mut batch = self.db.drain_bot_inbox(&bot_id).await.unwrap_or_default();
-            if batch.is_empty() {
-                if let Ok(mut s) = run_state.lock() {
-                    *s = BotRunState::Idle;
-                }
-                self.emit_state().await;
-                continue;
-            }
-            let mut consumed_any_user = batch.iter().any(|e| e.kind == BotInboxKind::UserMessage);
-
-            loop {
-                if index_dirty.swap(false, Ordering::AcqRel) {
-                    let mem_root = paths.memory_dir();
-                    if let Ok(index_text) =
-                        blocking::unblock(move || render_hierarchical_memory_index(&mem_root)).await
-                    {
-                        active_agent.context_mut().update_live(
-                            &BOT_MEMORY_INDEX_CONTENT,
-                            |update| {
-                                update.external(
-                                    &tag::BOT_MEMORY_INDEX,
-                                    Some(ExternalContent::data(
-                                        BOT_MEMORY_INDEX_SOURCE,
-                                        index_text,
-                                    )),
-                                );
-                            },
-                        );
+            let batch_id;
+            match work {
+                PendingWork::Fresh(batch) => {
+                    // Reset the reply flag when the new batch carries a user
+                    // message; an unanswered user message is carried across
+                    // turn boundaries via `needs_reply`.
+                    let has_user = batch.iter().any(|e| e.kind == BotInboxKind::UserMessage);
+                    let replied = sent_to_user_flag.load(Ordering::Acquire);
+                    let needs_reply = has_user || (prev_needs_reply && !replied);
+                    prev_needs_reply = needs_reply;
+                    if has_user {
+                        sent_to_user_flag.store(false, Ordering::Release);
                     }
-                }
 
-                // Hybrid RAG query across inbound event text with context-ledger dedup.
-                let rag_query = batch
-                    .iter()
-                    .map(|e| e.body.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let recall_block = {
-                    let mut ledger_snapshot = seen_memory.lock().map_or_default(|g| g.clone());
-                    let recalled = self
-                        .rag
-                        .recall_for_event(
+                    // Hybrid RAG query across inbound event text with context-ledger dedup.
+                    let rag_query = batch
+                        .iter()
+                        .map(|e| e.body.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let recall_block = {
+                        let mut ledger_snapshot = seen_memory.lock().map_or_default(|g| g.clone());
+                        let recalled = self
+                            .rag
+                            .recall_for_event(
+                                &bot_id,
+                                &rag_query,
+                                &paths.memory_dir(),
+                                &mut ledger_snapshot,
+                                MAX_RAG_HITS,
+                            )
+                            .await
+                            .ok()
+                            .flatten();
+                        if let Ok(mut guard) = seen_memory.lock() {
+                            *guard = ledger_snapshot;
+                        }
+                        recalled
+                    };
+
+                    if let Ok(mut ctx_s) = run_ctx_state.lock() {
+                        ctx_s.consumed_user_message = needs_reply;
+                        ctx_s.reminded_once = false;
+                        ctx_s.pending_memory_recall.clone_from(&recall_block);
+                    }
+
+                    // Push enqueue-time UTC-stamped inbox batch directly as Message::user
+                    // and drive with agent.resume() so NO drain-time re-stamping occurs.
+                    let rendered = render_inbox_batch(&batch);
+                    active_agent.push_message(Message::user(rendered));
+                    batch_id = batch.iter().map(|e| e.id).max().unwrap_or(0);
+
+                    // Atomically begin the batch: the checkpoint (carrying the
+                    // pushed message), the seen ledger, the active row and the
+                    // consumed marks commit or roll back together.
+                    let checkpoint = match active_agent.export_checkpoint().await {
+                        Ok(checkpoint) => checkpoint,
+                        Err(error) => {
+                            self.record_trace(
+                                &bot_id,
+                                "error",
+                                &format!("checkpoint export failed: {error}"),
+                            )
+                            .await;
+                            agent = None;
+                            wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
+                            continue;
+                        }
+                    };
+                    let ledger = seen_memory.lock().map_or_default(|g| g.clone());
+                    if let Err(error) = self
+                        .db
+                        .begin_bot_batch(
                             &bot_id,
-                            &rag_query,
-                            &paths.memory_dir(),
-                            &mut ledger_snapshot,
-                            MAX_RAG_HITS,
+                            &BotActiveBatch {
+                                batch_id,
+                                needs_reply,
+                                recall: recall_block,
+                                checkpointed_ops: 0,
+                            },
+                            &checkpoint,
+                            &ledger,
+                            batch.len(),
                         )
                         .await
-                        .ok()
-                        .flatten();
-                    if let Ok(mut guard) = seen_memory.lock() {
-                        *guard = ledger_snapshot;
+                    {
+                        tracing::error!(%bot_id, %error, "failed to begin bot batch");
+                        self.record_trace(
+                            &bot_id,
+                            "error",
+                            &format!("begin batch failed: {error}"),
+                        )
+                        .await;
+                        // The in-memory agent pushed a message the journal
+                        // never accepted — discard it so the next attempt
+                        // pushes exactly once.
+                        agent = None;
+                        wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
+                        continue;
                     }
-                    recalled
-                };
-
-                if let Ok(mut ctx_s) = run_ctx_state.lock() {
-                    ctx_s.consumed_user_message = consumed_any_user;
-                    ctx_s.reminded_once = false;
-                    ctx_s.pending_memory_recall = recall_block;
+                    if let Ok(mut guard) = journal.lock() {
+                        *guard = Some(BatchJournal::new(batch_id));
+                    }
                 }
+                PendingWork::Recover {
+                    batch,
+                    ops,
+                    uncovered_from,
+                } => {
+                    batch_id = batch.batch_id;
+                    // A recorded successful `send_message` to the user counts
+                    // as already replied; the reminder re-arms only while the
+                    // batch's user message is still unanswered.
+                    let replied = replied_to_user(&ops);
+                    sent_to_user_flag.store(replied, Ordering::Release);
+                    prev_needs_reply = batch.needs_reply && !replied;
+                    if let Ok(mut ctx_s) = run_ctx_state.lock() {
+                        ctx_s.consumed_user_message = batch.needs_reply;
+                        ctx_s.reminded_once = false;
+                        ctx_s.pending_memory_recall = batch.recall;
+                    }
+                    // Inject the not-yet-checkpointed recorded actions once
+                    // as a typed context block with verbatim untrusted
+                    // results — calls the restored checkpoint already covers
+                    // appear as their real tool results, never duplicated.
+                    let uncovered = &ops[uncovered_from..];
+                    if !uncovered.is_empty() {
+                        let texts: Vec<String> = uncovered
+                            .iter()
+                            .map(|op| op.result.render_for_model())
+                            .collect();
+                        let finished: Vec<FinishedOperation> = uncovered
+                            .iter()
+                            .zip(texts.iter())
+                            .map(|(op, text)| FinishedOperation {
+                                name: &op.name,
+                                call_id: &op.call_id,
+                                started_at: &op.started_at,
+                                result_text: text,
+                            })
+                            .collect();
+                        active_agent.push_message(Message::user(
+                            RecoveredActionsTemplate { ops: &finished }
+                                .render()
+                                .expect("recovered actions template must render"),
+                        ));
+                    }
+                    if let Ok(mut guard) = journal.lock() {
+                        *guard = Some(BatchJournal::recovered(batch_id, &ops));
+                    }
+                }
+            }
 
-                // Push enqueue-time UTC-stamped inbox batch directly as Message::user
-                // and drive with agent.resume() so NO drain-time re-stamping occurs.
-                let rendered = render_inbox_batch(&batch);
-                active_agent.push_message(Message::user(rendered));
-                paused_for_inbox.store(false, Ordering::Release);
+            paused_for_inbox.store(false, Ordering::Release);
+            let mut text_buf = String::new();
+            let mut run_outcome: Option<RunOutcome> = None;
+            let mut tool_traces: Vec<String> = Vec::new();
+            let mut tool_names: HashMap<String, String> = HashMap::new();
 
-                let mut text_buf = String::new();
-                let mut run_outcome: Option<RunOutcome> = None;
-                let mut tool_traces: Vec<String> = Vec::new();
-                let mut tool_names: HashMap<String, String> = HashMap::new();
-
-                let run = active_agent.resume();
-                let driven = run
-                    .drive((), std::future::pending::<()>(), |(), timed| {
+            let run = active_agent.resume();
+            if let Ok(mut guard) = run_checkpoints.lock() {
+                *guard = Some(run.checkpoints());
+            }
+            let driven = run
+                .drive(
+                    (),
+                    async {
+                        let _ = stop_rx.recv().await;
+                    },
+                    |(), timed| {
                         match timed.event {
                             AgentEvent::BlockDelta {
                                 kind: aither_agent::OutputKind::Text,
@@ -1302,51 +1892,91 @@ where
                             _ => {}
                         }
                         std::future::ready(ControlFlow::<(), _>::Continue(()))
-                    })
-                    .await;
+                    },
+                )
+                .await;
 
-                for line in tool_traces {
-                    self.record_trace(&bot_id, "tool", &line).await;
-                }
-                if !text_buf.trim().is_empty() {
-                    self.record_trace(&bot_id, "text", text_buf.trim()).await;
-                }
-                if let Err(error) = driven {
-                    self.record_trace(&bot_id, "error", &error.to_string())
-                        .await;
-                } else if let Some(RunOutcome::Failed { error }) = run_outcome {
-                    self.record_trace(&bot_id, "error", &error.to_string())
-                        .await;
-                }
-
-                // Persist checkpoint + SeenMemoryLedger after every turn boundary.
-                if let Ok(cp) = active_agent.export_checkpoint().await {
-                    let ledger = seen_memory.lock().map_or_default(|g| g.clone());
-                    let _ = self
-                        .db
-                        .upsert_bot_context_snapshot(&bot_id, &cp, &ledger)
-                        .await;
-                }
-
-                if stop_rx.is_closed() || stop_rx.try_recv().is_ok() {
-                    break;
-                }
-
-                // Drain any newly arrived inbox entries immediately while keeping
-                // the warm agent and thinking blocks intact!
-                let next_batch = self.db.drain_bot_inbox(&bot_id).await.unwrap_or_default();
-                if next_batch.is_empty() {
-                    break;
-                }
-                if next_batch
-                    .iter()
-                    .any(|e| e.kind == BotInboxKind::UserMessage)
-                {
-                    consumed_any_user = true;
-                }
-                batch = next_batch;
+            for line in tool_traces {
+                self.record_trace(&bot_id, "tool", &line).await;
+            }
+            if !text_buf.trim().is_empty() {
+                self.record_trace(&bot_id, "text", text_buf.trim()).await;
             }
 
+            // ── Batch outcome ─────────────────────────────────────
+            // A clean Completed turn commits the batch; every other way out —
+            // drive error, cancellation, pause, iteration limit, checkpoint
+            // or journal failure — keeps the durable batch for recovery and
+            // parks until a wake so a broken model cannot hot-loop.
+            let complete_error = 'outcome: {
+                if let Err(error) = &driven {
+                    break 'outcome Some(format!("run failed: {error}"));
+                }
+                match &run_outcome {
+                    Some(RunOutcome::Completed { .. }) => {}
+                    other => {
+                        let reason = match other {
+                            Some(RunOutcome::Failed { error }) => {
+                                format!("run failed: {error}")
+                            }
+                            Some(RunOutcome::Paused { .. }) => "run paused".to_string(),
+                            Some(RunOutcome::Cancelled) => "run cancelled".to_string(),
+                            Some(RunOutcome::IterationLimit) => {
+                                "iteration limit reached".to_string()
+                            }
+                            None => "run ended without an outcome".to_string(),
+                            _ => "run ended unexpectedly".to_string(),
+                        };
+                        break 'outcome Some(reason);
+                    }
+                }
+                let checkpoint = match active_agent.export_checkpoint().await {
+                    Ok(checkpoint) => checkpoint,
+                    Err(error) => {
+                        break 'outcome Some(format!("checkpoint export failed: {error}"));
+                    }
+                };
+                let ledger = seen_memory.lock().map_or_default(|g| g.clone());
+                match self
+                    .db
+                    .complete_bot_batch(&bot_id, batch_id, &checkpoint, &ledger)
+                    .await
+                {
+                    Ok(()) => None,
+                    Err(error) => Some(format!("complete batch failed: {error}")),
+                }
+            };
+
+            if let Some(reason) = complete_error {
+                tracing::error!(%bot_id, batch_id, %reason, "bot batch left active for recovery");
+                self.record_trace(
+                    &bot_id,
+                    "error",
+                    &format!("batch {batch_id} held: {reason}"),
+                )
+                .await;
+                if let Ok(mut guard) = journal.lock() {
+                    *guard = None;
+                }
+                if let Ok(mut guard) = seen_memory.lock() {
+                    *guard = SeenMemoryLedger::default();
+                }
+                // The in-memory agent and ledger may be inconsistent with the
+                // journaled batch: discard both; the next wake restores from
+                // the batch's persisted checkpoint instead of hot-looping.
+                agent = None;
+                if let Ok(mut s) = run_state.lock() {
+                    *s = BotRunState::Error;
+                }
+                self.emit_state().await;
+                // Unknown effects are resolved before the retry gate.
+                retry_after = Some(attempt_high_water);
+                continue;
+            }
+
+            if let Ok(mut guard) = journal.lock() {
+                *guard = None;
+            }
             if let Ok(mut s) = run_state.lock() {
                 *s = BotRunState::Idle;
             }
@@ -1356,7 +1986,13 @@ where
         if let Ok(mut s) = run_state.lock() {
             *s = BotRunState::Disabled;
         }
-        let _ = self.loops.lock().map(|mut g| g.remove(&bot_id));
+        // Remove only this loop's own handle: a replacement started during a
+        // stop join must never be dropped from the map by the stale loop.
+        if let Ok(mut g) = self.loops.lock()
+            && g.get(&bot_id).is_some_and(|h| Arc::ptr_eq(h, &handle))
+        {
+            g.remove(&bot_id);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1369,6 +2005,9 @@ where
         sent_to_user_flag: Arc<AtomicBool>,
         paused_for_inbox: Arc<AtomicBool>,
         run_ctx_state: Arc<Mutex<BotRunContextState>>,
+        journal: SharedJournal,
+        run_checkpoints: Arc<Mutex<Option<Checkpoints>>>,
+        recovering: bool,
     ) -> anyhow::Result<Agent<LLM, BotHooks, LLM>> {
         let (llm, params) = self.model_factory.build_model(bot).await?;
         let mem_root = paths.memory_dir();
@@ -1401,6 +2040,9 @@ where
             bot_id: bot.id.clone(),
             db: self.db.clone(),
             paused_for_inbox,
+            journal,
+            run_checkpoints,
+            seen_memory: seen_memory.clone(),
         };
         let context_source = BotContextSource {
             seen_memory: seen_memory.clone(),
@@ -1469,10 +2111,14 @@ where
             );
         }
 
-        if let Ok(Some(stored)) = self.db.get_bot_context_snapshot(&bot.id).await {
-            if let Err(error) = agent.restore_checkpoint(stored.checkpoint) {
-                tracing::warn!(bot_id = %bot.id, %error, "failed to restore bot checkpoint; starting fresh");
-            } else if let Ok(mut guard) = seen_memory.lock() {
+        let snapshot = self.db.get_bot_context_snapshot(&bot.id).await?;
+        anyhow::ensure!(
+            !recovering || snapshot.is_some(),
+            "active batch is missing its checkpoint"
+        );
+        if let Some(stored) = snapshot {
+            agent.restore_checkpoint(stored.checkpoint)?;
+            if let Ok(mut guard) = seen_memory.lock() {
                 *guard = stored.seen_memory;
             }
         }
@@ -1490,6 +2136,109 @@ where
             });
 
         Ok(agent)
+    }
+
+    /// Terminalizes a batch that holds journaled calls with unknown results:
+    /// extends the persisted context with an assistant notice (so a later
+    /// background wake never re-prompts the interrupted work) and commits the
+    /// visible user notice plus the active-row removal in one transaction.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure — the active batch then
+    /// stays so the notice is retried on the next resolution, never silently
+    /// dropped.
+    async fn terminalize_uncertain_batch(
+        &self,
+        bot_id: &str,
+        batch: &BotActiveBatch,
+        ops: &[BotOperation],
+    ) -> Result<(BotChatMessage, usize), ChatDbError> {
+        let batch_id = batch.batch_id;
+        let stored = self
+            .db
+            .get_bot_context_snapshot(bot_id)
+            .await?
+            .ok_or_else(|| {
+                ChatDbError::Storage("active batch is missing its context snapshot".to_string())
+            })?;
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let ts_utc = format_monotonic_utc(now_ms);
+        let uncertain: Vec<UncertainOperation> = ops
+            .iter()
+            .filter(|op| op.result_json.is_none())
+            .map(|op| UncertainOperation {
+                name: &op.name,
+                call_id: &op.call_id,
+                started_at: &op.started_at,
+            })
+            .collect();
+        let uncertain_count = uncertain.len();
+        // Results the persisted checkpoint already covers appear there as
+        // real tool results — the notice block lists only uncovered work.
+        let uncovered_rows = usize::try_from(batch.checkpointed_ops)
+            .ok()
+            .and_then(|from| ops.get(from..))
+            .ok_or_else(|| {
+                ChatDbError::Storage(format!(
+                    "batch {batch_id} checkpoint watermark {} out of range",
+                    batch.checkpointed_ops
+                ))
+            })?;
+        let finished_ops = parse_finished_operations(uncovered_rows).map_err(|corrupt| {
+            ChatDbError::Storage(format!(
+                "operation {} journal corrupt: {}",
+                corrupt.call_id, corrupt.source
+            ))
+        })?;
+        let finished_texts: Vec<String> = finished_ops
+            .iter()
+            .map(|op| op.result.render_for_model())
+            .collect();
+        let finished: Vec<FinishedOperation> = finished_ops
+            .iter()
+            .zip(finished_texts.iter())
+            .map(|(op, text)| FinishedOperation {
+                name: &op.name,
+                call_id: &op.call_id,
+                started_at: &op.started_at,
+                result_text: text,
+            })
+            .collect();
+        let notice = BatchInterruptedNoticeTemplate {
+            ops: &uncertain,
+            interrupted_at: &ts_utc,
+        }
+        .render()
+        .expect("batch interrupted notice template must render");
+        let context_notice = BatchInterruptedContextTemplate {
+            uncertain: &uncertain,
+            finished: &finished,
+            interrupted_at: &ts_utc,
+        }
+        .render()
+        .expect("batch interrupted context template must render");
+        let mut context = Context::default();
+        context.restore(stored.checkpoint.context.clone());
+        context.push(Message::assistant(context_notice));
+        let checkpoint = AgentCheckpoint {
+            context: context.checkpoint(),
+            ..stored.checkpoint
+        };
+        let message = self
+            .db
+            .terminalize_bot_batch(
+                bot_id,
+                batch_id,
+                &checkpoint,
+                &stored.seen_memory,
+                may_db::BotBatchNotice {
+                    content: &notice,
+                    ts_ms: now_ms,
+                    ts_utc: &ts_utc,
+                },
+            )
+            .await?;
+        Ok((message, uncertain_count))
     }
 
     async fn record_trace(&self, bot_id: &str, kind: &str, content: &str) {
