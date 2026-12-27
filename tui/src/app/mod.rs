@@ -5132,7 +5132,7 @@ impl App {
     }
 
     /// Check if any attachment jobs are still pending.
-    pub fn has_pending_attachments(&self) -> bool {
+    pub const fn has_pending_attachments(&self) -> bool {
         self.pending_attachment_jobs > 0 || !self.pending_paste_results.is_empty()
     }
 

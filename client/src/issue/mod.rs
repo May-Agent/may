@@ -539,6 +539,26 @@ pub fn repository_identity(dir: &Path) -> Result<PathBuf, IssueError> {
     }
 }
 
+/// Resolves `--repo` targets to issue stores.
+///
+/// A target is a filesystem path (absolute, or starting with `.`, `..` or
+/// `~`, relative to the session's working directory) naming a local
+/// repository, or a forge coordinate naming a remote repository:
+/// `OWNER/REPO` (GitHub on `github.com`), `group/sub/repo` (GitLab on
+/// `gitlab.com`), a `github:`/`gitlab:` binding, or `host/namespace/repo`
+/// whose kind the `[forge]` configuration declares. A path whose project
+/// the workspace config keeps on a forge resolves to that repository's
+/// store, as the session's own store does.
+#[derive(Debug, Clone)]
+pub struct IssueTargets<T> {
+    db: ChatDb,
+    cwd: PathBuf,
+    workspace_config: PathBuf,
+    may_config: std::sync::Arc<may_config::config::MayConfig>,
+    rest: GitHubRest<T>,
+    forge_auth: may_config::forge::LiveForgeAuth,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ResolvedIssueStore, resolve_issue_store};
@@ -648,24 +668,4 @@ mod tests {
         .expect("unconfigured directory");
         assert!(matches!(resolved, ResolvedIssueStore::May(_)));
     }
-}
-
-/// Resolves `--repo` targets to issue stores.
-///
-/// A target is a filesystem path (absolute, or starting with `.`, `..` or
-/// `~`, relative to the session's working directory) naming a local
-/// repository, or a forge coordinate naming a remote repository:
-/// `OWNER/REPO` (GitHub on `github.com`), `group/sub/repo` (GitLab on
-/// `gitlab.com`), a `github:`/`gitlab:` binding, or `host/namespace/repo`
-/// whose kind the `[forge]` configuration declares. A path whose project
-/// the workspace config keeps on a forge resolves to that repository's
-/// store, as the session's own store does.
-#[derive(Debug, Clone)]
-pub struct IssueTargets<T> {
-    db: ChatDb,
-    cwd: PathBuf,
-    workspace_config: PathBuf,
-    may_config: std::sync::Arc<may_config::config::MayConfig>,
-    rest: GitHubRest<T>,
-    forge_auth: may_config::forge::LiveForgeAuth,
 }

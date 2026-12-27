@@ -136,9 +136,8 @@ fn cells_to_spans(cells: &[Cell], fallback: Style, patch: Style) -> Vec<Span<'st
         if next_style == cur_style {
             cur_text.push_str(&cell.grapheme);
         } else {
-            spans.push(Span::styled(cur_text, cur_style));
+            spans.push(Span::styled(std::mem::take(&mut cur_text), cur_style));
             cur_style = next_style;
-            cur_text = String::new();
             cur_text.clone_from(&cell.grapheme);
         }
     }

@@ -139,7 +139,7 @@ impl MessageQueue {
 
     /// Check if queue is empty.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.pending_immediate.is_none() && self.queued.is_empty()
     }
 
