@@ -737,8 +737,30 @@ impl ChatDb {
         fence: &RunFence,
         messages: &[ChatMessage],
     ) -> Result<Option<i64>, ChatDbError> {
-        if messages.is_empty() {
-            return Ok(None);
+        Ok(self
+            .append_chat_messages_as_run_with_report(fence, messages, None)
+            .await?
+            .0)
+    }
+
+    /// Same fenced atomic append, additionally recording `report` and
+    /// enqueueing the supervised bot's `session_event` in the same
+    /// transaction when this is the first write to report `turn_key`.
+    ///
+    /// Returns the last appended message id and the owning bot to wake —
+    /// only after the caller commits to the same transaction's success.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError::RunLost`] when `fence` no longer names the
+    /// session's run, or [`ChatDbError`] on storage failure.
+    pub async fn append_chat_messages_as_run_with_report(
+        &self,
+        fence: &RunFence,
+        messages: &[ChatMessage],
+        report: Option<&crate::BotSessionReport>,
+    ) -> Result<(Option<i64>, Option<String>), ChatDbError> {
+        if messages.is_empty() && report.is_none() {
+            return Ok((None, None));
         }
         let mut tx = self.begin_fenced(fence).await?;
         let mut last_id = None;
@@ -748,8 +770,52 @@ impl ChatDb {
                 .await?;
             last_id = Some(i64::from(row.id));
         }
+        let bot_id = match report {
+            Some(report) => {
+                self.report_supervised_turn_in_tx(&mut tx, &fence.session_id, report)
+                    .await?
+            }
+            None => None,
+        };
         tx.commit().await?;
-        Ok(last_id)
+        Ok((last_id, bot_id))
+    }
+
+    /// Appends previously deferred `messages` and records every `report` in
+    /// one unfenced transaction — the deferred flush path runs long after its
+    /// originating run released the lease.
+    ///
+    /// Returns the owning bots to wake once the commit landed.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure.
+    pub async fn append_chat_messages_deferred(
+        &self,
+        session_id: &str,
+        messages: &[ChatMessage],
+        reports: &[crate::BotSessionReport],
+    ) -> Result<Vec<String>, ChatDbError> {
+        if messages.is_empty() && reports.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.check_write_fault()?;
+        let mut tx = self.db.begin().await?;
+        for message in messages {
+            self.append_chat_message_in_tx(&mut tx, session_id, message, None)
+                .await?;
+        }
+        let mut bots = Vec::new();
+        for report in reports {
+            if let Some(bot_id) = self
+                .report_supervised_turn_in_tx(&mut tx, session_id, report)
+                .await?
+                && !bots.contains(&bot_id)
+            {
+                bots.push(bot_id);
+            }
+        }
+        tx.commit().await?;
+        Ok(bots)
     }
 
     async fn append_chat_message_fenced(

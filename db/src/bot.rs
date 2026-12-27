@@ -11,9 +11,12 @@ use may_protocol::bot::{
     BotTraceEntry, SeenMemoryLedger, format_monotonic_utc, next_monotonic_ts_ms, parse_utc_to_ms,
 };
 
-use crate::common::{I64ValueRow, storage_error};
+use askama::Template;
+
+use crate::common::{I32ValueRow, I64ValueRow, storage_error};
 use crate::context_snapshot::CONTEXT_SNAPSHOT_FORMAT;
-use crate::{ChatDb, ChatDbError, query};
+use crate::session_run::RunFence;
+use crate::{ChatDb, ChatDbError, query, truncate_preview};
 
 /// Persisted row for one May Bot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +96,99 @@ pub struct NewBotInboxEntry<'a> {
     pub body: &'a str,
     /// Optional structured JSON metadata.
     pub meta_json: Option<&'a str>,
+}
+
+/// Terminal classification a supervised-session turn reports to its bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotSessionReportOutcome {
+    /// The turn finished its work.
+    Completed,
+    /// A provider or internal error ended it.
+    Failed,
+    /// The user or the turn's owning client stopped it.
+    Cancelled,
+}
+
+impl BotSessionReportOutcome {
+    /// Stable wire string for the `session_event` metadata.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Past-tense phrase the inbox body renders with.
+    #[must_use]
+    const fn verb(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "was cancelled",
+        }
+    }
+}
+
+/// One terminal report for a supervised session's turn, deduplicated across
+/// retries and restarts by its `turn_key` marker row.
+#[derive(Debug, Clone)]
+pub struct BotSessionReport {
+    /// Stable turn identity: `run:{run_id}` for a direct turn,
+    /// `queue:{entry_id}` for a queued message.
+    pub turn_key: String,
+    /// How the turn ended.
+    pub outcome: BotSessionReportOutcome,
+    /// The queued entry the turn was claimed from, when any: the report is
+    /// recorded only once the entry is settled (`committed` or `failed`), so
+    /// an entry released back for retry reports nothing yet.
+    pub pending_entry_id: Option<i64>,
+    /// Reply preview or failure detail the notice carries, when any.
+    pub detail: Option<String>,
+}
+
+impl BotSessionReport {
+    /// The report `fence`'s turn writes: `run:{run_id}` for a direct turn,
+    /// `queue:{entry_id}` for a queued message — stable across provider
+    /// retries and identical whether the persister or the run-boundary
+    /// fallback builds it.
+    #[must_use]
+    pub fn for_turn(
+        fence: &RunFence,
+        pending_entry_id: Option<i64>,
+        outcome: BotSessionReportOutcome,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            turn_key: pending_entry_id.map_or_else(
+                || format!("run:{}", fence.run_id),
+                |id| format!("queue:{id}"),
+            ),
+            outcome,
+            pending_entry_id,
+            detail,
+        }
+    }
+}
+
+/// `meta_json` of a `session_event` inbox entry.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BotSessionEventMeta<'a> {
+    session_id: &'a str,
+    turn_key: &'a str,
+    outcome: &'a str,
+}
+
+/// One-line `session_event` inbox body.
+#[derive(Template)]
+#[template(path = "bot_session_event.txt", escape = "none")]
+struct BotSessionEventTemplate<'a> {
+    session_id: &'a str,
+    /// `"completed"`, `"failed"` or `"was cancelled"`.
+    verb: &'a str,
+    detail: Option<&'a str>,
 }
 
 /// Stored bot context snapshot paired with its `SeenMemoryLedger`.
@@ -737,6 +833,7 @@ impl ChatDb {
             "DELETE FROM bot_delegate_messages WHERE bot_id = ?",
             "DELETE FROM bot_delegates WHERE bot_id = ?",
             "DELETE FROM bot_supervised_sessions WHERE bot_id = ?",
+            "DELETE FROM bot_session_reports WHERE bot_id = ?",
             "DELETE FROM bot_approvals WHERE bot_id = ?",
             "DELETE FROM bot_schedules WHERE bot_id = ?",
             "DELETE FROM bot_store_fact_queue WHERE bot_id = ?",
@@ -765,6 +862,23 @@ impl ChatDb {
         now: jiff::Timestamp,
     ) -> Result<BotInboxEntry, ChatDbError> {
         let mut tx = self.db.begin().await?;
+        let row = self.enqueue_bot_inbox_in_tx(&mut tx, entry, now).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// Enqueues an entry into `bot_inbox` inside `tx`, sharing its monotonic
+    /// timestamp allocation so a report and its notice commit or roll back
+    /// together.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] when the bot does not exist or storage fails.
+    async fn enqueue_bot_inbox_in_tx(
+        &self,
+        tx: &mut skyzen_services::DbTransaction,
+        entry: NewBotInboxEntry<'_>,
+        now: jiff::Timestamp,
+    ) -> Result<BotInboxEntry, ChatDbError> {
         let Some(last) = query!(
             tx,
             "SELECT last_ts_ms AS value FROM bots WHERE id = ?",
@@ -807,7 +921,6 @@ impl ChatDb {
         )
         .fetch_one::<RawBotInboxRow>()
         .await?;
-        tx.commit().await?;
         BotInboxEntry::try_from(row)
     }
 
@@ -821,6 +934,104 @@ impl ChatDb {
     ) -> Result<BotInboxEntry, ChatDbError> {
         self.enqueue_bot_inbox_at(entry, jiff::Timestamp::now())
             .await
+    }
+
+    /// Records `report` for `session_id` inside `tx` and, exactly once per
+    /// `turn_key`, enqueues the owning bot's `session_event` inbox entry in
+    /// the same transaction.
+    ///
+    /// Returns the owning bot to wake, only when this call inserted the
+    /// marker: an unsupervised session, a duplicate turn key or a queued
+    /// entry still pending produces no notice at all.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure.
+    pub(crate) async fn report_supervised_turn_in_tx(
+        &self,
+        tx: &mut skyzen_services::DbTransaction,
+        session_id: &str,
+        report: &BotSessionReport,
+    ) -> Result<Option<String>, ChatDbError> {
+        // A queued entry released back for a retry is not terminal yet.
+        if let Some(entry_id) = report.pending_entry_id {
+            let settled = query!(
+                tx,
+                "SELECT 1 AS value FROM session_pending_message_entries WHERE id = ? AND session_id = ? AND state IN ('committed', 'failed')",
+                entry_id,
+                session_id
+            )
+            .fetch_optional::<I32ValueRow>()
+            .await?
+            .is_some();
+            if !settled {
+                return Ok(None);
+            }
+        }
+        let Some(owner) = query!(
+            tx,
+            "INSERT INTO bot_session_reports (session_id, turn_key, bot_id) SELECT session_id, ?, bot_id FROM bot_supervised_sessions WHERE session_id = ? ON CONFLICT(session_id, turn_key) DO NOTHING RETURNING bot_id AS value",
+            report.turn_key.as_str(),
+            session_id
+        )
+        .fetch_optional::<super::bot::StringValueRow>()
+        .await?
+        else {
+            return Ok(None);
+        };
+        let bot_id = owner.value;
+        let detail = report
+            .detail
+            .as_deref()
+            .map(truncate_preview)
+            .filter(|text| !text.is_empty());
+        let body = BotSessionEventTemplate {
+            session_id,
+            verb: report.outcome.verb(),
+            detail: detail.as_deref(),
+        }
+        .render()
+        .map_err(|error| storage_error(format!("failed to render session event: {error}")))?;
+        let meta = serde_json::to_string(&BotSessionEventMeta {
+            session_id,
+            turn_key: report.turn_key.as_str(),
+            outcome: report.outcome.as_str(),
+        })
+        .map_err(|error| {
+            storage_error(format!("failed to serialize session event meta: {error}"))
+        })?;
+        self.enqueue_bot_inbox_in_tx(
+            tx,
+            NewBotInboxEntry {
+                bot_id: &bot_id,
+                kind: BotInboxKind::SessionEvent,
+                sender_id: Some(session_id),
+                sender_name: None,
+                body: &body,
+                meta_json: Some(meta.as_str()),
+            },
+            jiff::Timestamp::now(),
+        )
+        .await?;
+        Ok(Some(bot_id))
+    }
+
+    /// Records `report` under `fence`'s run and returns the owning bot to
+    /// wake after commit.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError::RunLost`] when `fence` no longer names the
+    /// session's run, or [`ChatDbError`] on storage failure.
+    pub async fn report_supervised_turn_as_run(
+        &self,
+        fence: &RunFence,
+        report: &BotSessionReport,
+    ) -> Result<Option<String>, ChatDbError> {
+        let mut tx = self.begin_fenced(fence).await?;
+        let bot_id = self
+            .report_supervised_turn_in_tx(&mut tx, &fence.session_id, report)
+            .await?;
+        tx.commit().await?;
+        Ok(bot_id)
     }
 
     /// Lists all unconsumed `bot_inbox` rows for `bot_id` in strictly
@@ -2315,6 +2526,8 @@ impl ChatDb {
 
 #[cfg(test)]
 mod tests {
+    use may_protocol::session_messages::ChatMessage;
+
     use super::*;
     use tempfile::tempdir;
 
@@ -2776,5 +2989,367 @@ mod tests {
                 .is_err(),
             "a non-pending row must not be re-acknowledged"
         );
+    }
+
+    fn report_keyed(turn_key: &str, outcome: BotSessionReportOutcome) -> BotSessionReport {
+        BotSessionReport {
+            turn_key: turn_key.to_string(),
+            outcome,
+            pending_entry_id: None,
+            detail: None,
+        }
+    }
+
+    async fn supervised_fixture(db: &ChatDb, session_id: &str) {
+        db.create_session(session_id, None, None)
+            .await
+            .expect("session");
+        db.create_bot(NewBotRow {
+            id: "b1",
+            agent_id: "swift-amber-fox",
+            name: "Bot",
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: &BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("bot");
+        db.register_bot_supervised_session("b1", session_id)
+            .await
+            .expect("supervise");
+    }
+
+    fn claimed_fence(session_id: &str, run_id: &str) -> RunFence {
+        RunFence {
+            session_id: session_id.to_string(),
+            run_id: run_id.to_string(),
+        }
+    }
+
+    async fn session_events(db: &ChatDb, bot_id: &str) -> Vec<BotInboxEntry> {
+        db.pending_bot_inbox(bot_id)
+            .await
+            .expect("inbox rows")
+            .into_iter()
+            .filter(|entry| entry.kind == BotInboxKind::SessionEvent)
+            .collect()
+    }
+
+    async fn marker_count(db: &ChatDb, session_id: &str) -> i64 {
+        query!(
+            db.db,
+            "SELECT COUNT(*) AS value FROM bot_session_reports WHERE session_id = ?",
+            session_id
+        )
+        .fetch_one::<I64ValueRow>()
+        .await
+        .expect("count")
+        .value
+    }
+
+    #[tokio::test]
+    async fn bot_session_report_writes_marker_and_event_once_across_reopen() {
+        let dir = tempdir().expect("tempdir");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db");
+        supervised_fixture(&db, "s1").await;
+        let fence = claimed_fence("s1", "run-1");
+        assert!(db.claim_session_run(&fence).await.expect("claim"));
+
+        let report = BotSessionReport {
+            detail: Some("done here".to_string()),
+            ..report_keyed("run:run-1", BotSessionReportOutcome::Completed)
+        };
+        let bot = db
+            .report_supervised_turn_as_run(&fence, &report)
+            .await
+            .expect("report");
+        assert_eq!(bot.as_deref(), Some("b1"));
+        let events = session_events(&db, "b1").await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sender_id.as_deref(), Some("s1"));
+        assert!(
+            events[0].body.contains("Session s1 completed: done here"),
+            "body: {}",
+            events[0].body
+        );
+        let meta: serde_json::Value =
+            serde_json::from_str(events[0].meta_json.as_deref().expect("meta")).expect("meta json");
+        assert_eq!(meta["turnKey"], "run:run-1");
+        assert_eq!(meta["outcome"], "completed");
+
+        // A second report of the same turn — a retry, restart or the outer
+        // fallback after the flush's own report — inserts nothing.
+        assert_eq!(
+            db.report_supervised_turn_as_run(&fence, &report)
+                .await
+                .expect("second report"),
+            None
+        );
+        assert_eq!(session_events(&db, "b1").await.len(), 1);
+        assert_eq!(marker_count(&db, "s1").await, 1);
+
+        let reopened = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("reopen");
+        reopened
+            .finish_session_run(&fence)
+            .await
+            .expect("finish run-1");
+        let fence2 = claimed_fence("s1", "run-2");
+        assert!(reopened.claim_session_run(&fence2).await.expect("claim2"));
+        assert_eq!(
+            reopened
+                .report_supervised_turn_as_run(&fence2, &report)
+                .await
+                .expect("report after reopen"),
+            None,
+            "the durable marker deduplicates across reopen"
+        );
+        assert_eq!(session_events(&reopened, "b1").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bot_session_report_denies_a_stale_run_and_outcome_bodies() {
+        let dir = tempdir().expect("tempdir");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db");
+        supervised_fixture(&db, "s1").await;
+        let stale = claimed_fence("s1", "run-1");
+        assert!(db.claim_session_run(&stale).await.expect("claim"));
+        db.finish_session_run(&stale).await.expect("finish run-1");
+        let live = claimed_fence("s1", "run-2");
+        assert!(db.claim_session_run(&live).await.expect("claim2"));
+
+        assert!(
+            db.report_supervised_turn_as_run(
+                &stale,
+                &report_keyed("run:run-1", BotSessionReportOutcome::Failed),
+            )
+            .await
+            .is_err(),
+            "a superseded run cannot report"
+        );
+        assert_eq!(session_events(&db, "b1").await.len(), 0);
+
+        db.report_supervised_turn_as_run(
+            &live,
+            &BotSessionReport {
+                detail: Some("quota blown".to_string()),
+                ..report_keyed("run:run-2", BotSessionReportOutcome::Failed)
+            },
+        )
+        .await
+        .expect("failed report");
+        db.report_supervised_turn_as_run(
+            &live,
+            &report_keyed("run:other", BotSessionReportOutcome::Cancelled),
+        )
+        .await
+        .expect("cancelled report");
+        let events = session_events(&db, "b1").await;
+        assert!(events[0].body.contains("failed: quota blown"));
+        assert!(events[1].body.contains("was cancelled"));
+        assert!(events[1].ts_ms > events[0].ts_ms, "monotonic ts");
+    }
+
+    #[tokio::test]
+    async fn bot_session_report_ignores_unsupervised_and_foreign_sessions() {
+        let dir = tempdir().expect("tempdir");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db");
+        supervised_fixture(&db, "s1").await;
+        db.create_session("s2", None, None).await.expect("s2");
+
+        let fence = claimed_fence("s2", "run-1");
+        assert!(db.claim_session_run(&fence).await.expect("claim"));
+        assert_eq!(
+            db.report_supervised_turn_as_run(
+                &fence,
+                &report_keyed("run:run-1", BotSessionReportOutcome::Completed),
+            )
+            .await
+            .expect("unsupervised"),
+            None,
+            "an unsupervised session reports nothing"
+        );
+        assert_eq!(session_events(&db, "b1").await.len(), 0);
+        assert_eq!(marker_count(&db, "s2").await, 0);
+    }
+
+    #[tokio::test]
+    async fn queued_turn_reports_only_once_its_entry_is_settled() {
+        let dir = tempdir().expect("tempdir");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db");
+        supervised_fixture(&db, "s1").await;
+        let fence = claimed_fence("s1", "run-1");
+        assert!(db.claim_session_run(&fence).await.expect("claim"));
+
+        db.execute_for_test(
+            "INSERT INTO session_pending_message_entries (session_id, delivery_mode, content, created_at) VALUES ('s1', 'queue', 'queued work', '2026-01-01T00:00:00Z')",
+        )
+        .await
+        .expect("pending row");
+        let claimed = db
+            .claim_next_pending_message(&fence, "s1")
+            .await
+            .expect("claim")
+            .expect("an entry");
+        let entry_id = claimed.id.expect("claimed id");
+        let report = BotSessionReport {
+            pending_entry_id: Some(entry_id),
+            ..report_keyed(
+                &format!("queue:{entry_id}"),
+                BotSessionReportOutcome::Cancelled,
+            )
+        };
+        assert_eq!(
+            db.report_supervised_turn_as_run(&fence, &report)
+                .await
+                .expect("claimed entry"),
+            None,
+            "a still-claimed entry reports nothing"
+        );
+        db.release_pending_claim(entry_id, &fence)
+            .await
+            .expect("release");
+        assert_eq!(
+            db.report_supervised_turn_as_run(&fence, &report)
+                .await
+                .expect("released entry"),
+            None,
+            "an entry released back for retry reports nothing"
+        );
+
+        // A permanently failed entry reports failed once settled.
+        let claimed = db
+            .claim_next_pending_message(&fence, "s1")
+            .await
+            .expect("reclaim")
+            .expect("an entry");
+        assert_eq!(claimed.id, Some(entry_id));
+        db.fail_pending_claim(entry_id, &fence, "quota")
+            .await
+            .expect("fail claim");
+        let failed_report = BotSessionReport {
+            pending_entry_id: Some(entry_id),
+            detail: Some("quota".to_string()),
+            ..report_keyed(
+                &format!("queue:{entry_id}"),
+                BotSessionReportOutcome::Failed,
+            )
+        };
+        assert_eq!(
+            db.report_supervised_turn_as_run(&fence, &failed_report)
+                .await
+                .expect("failed entry"),
+            Some("b1".to_string())
+        );
+
+        // An entry that settled under another session settles nothing here.
+        db.create_session("s2", None, None).await.expect("s2");
+        db.execute_for_test(
+            "INSERT INTO session_pending_message_entries (session_id, delivery_mode, content, created_at, state) VALUES ('s2', 'queue', 'foreign', '2026-01-01T00:00:02Z', 'failed')",
+        )
+        .await
+        .expect("foreign row");
+        let foreign_id = query!(
+            db.db,
+            "SELECT id AS value FROM session_pending_message_entries WHERE session_id = 's2'"
+        )
+        .fetch_one::<I64ValueRow>()
+        .await
+        .expect("foreign id")
+        .value;
+        let foreign = BotSessionReport {
+            pending_entry_id: Some(foreign_id),
+            ..report_keyed("queue:foreign", BotSessionReportOutcome::Failed)
+        };
+        assert_eq!(
+            db.report_supervised_turn_as_run(&fence, &foreign)
+                .await
+                .expect("foreign entry"),
+            None,
+            "an entry id that is not this session's reports nothing"
+        );
+
+        // A second queued key in the same run reports separately.
+        db.execute_for_test(
+            "INSERT INTO session_pending_message_entries (session_id, delivery_mode, content, created_at) VALUES ('s1', 'queue', 'more work', '2026-01-01T00:00:01Z')",
+        )
+        .await
+        .expect("pending row 2");
+        let claimed = db
+            .claim_next_pending_message(&fence, "s1")
+            .await
+            .expect("claim")
+            .expect("an entry");
+        db.commit_pending_entry_as_run(&fence, claimed.id.expect("claimed id"))
+            .await
+            .expect("commit entry");
+        let entry2 = claimed.id.expect("claimed id");
+        let report2 = BotSessionReport {
+            pending_entry_id: Some(entry2),
+            detail: Some("第二份 / 二番目 / 두 번째".to_string()),
+            ..report_keyed(
+                &format!("queue:{entry2}"),
+                BotSessionReportOutcome::Completed,
+            )
+        };
+        assert_eq!(
+            db.report_supervised_turn_as_run(&fence, &report2)
+                .await
+                .expect("committed entry"),
+            Some("b1".to_string())
+        );
+        let events = session_events(&db, "b1").await;
+        assert_eq!(events.len(), 2);
+        assert!(events[1].body.contains("第二份"));
+    }
+
+    #[tokio::test]
+    async fn report_rolls_back_atomically_with_the_turn_batch() {
+        let dir = tempdir().expect("tempdir");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db");
+        supervised_fixture(&db, "s1").await;
+        let fence = claimed_fence("s1", "run-1");
+        assert!(db.claim_session_run(&fence).await.expect("claim"));
+
+        db.execute_for_test(
+            "CREATE TRIGGER abort_inbox BEFORE INSERT ON bot_inbox BEGIN SELECT RAISE(ABORT, 'inbox insert failed'); END;",
+        )
+        .await
+        .expect("trigger");
+        let report = BotSessionReport {
+            pending_entry_id: None,
+            ..report_keyed("run:run-1", BotSessionReportOutcome::Completed)
+        };
+        assert!(
+            db.append_chat_messages_as_run_with_report(
+                &fence,
+                &[ChatMessage::assistant("answer", jiff::Timestamp::now())],
+                Some(&report),
+            )
+            .await
+            .is_err(),
+            "the inbox insert failure fails the whole batch"
+        );
+        assert!(
+            db.get_messages("s1").await.expect("rows").is_empty(),
+            "no partial turn rows survive"
+        );
+        assert_eq!(marker_count(&db, "s1").await, 0, "no marker survives");
+        db.execute_for_test("DROP TRIGGER abort_inbox;")
+            .await
+            .expect("drop trigger");
     }
 }

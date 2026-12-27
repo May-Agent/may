@@ -9,9 +9,12 @@ use std::sync::{Arc, Mutex};
 
 use jiff::Timestamp;
 
+use crate::bot::BotWakeFn;
 use crate::command_reading::CommandReading;
-use crate::db::{ChatDb, RunFence};
-use crate::session::history::{ChatMessage, MessageRole, MessageTranslation, TurnEndRecord};
+use crate::db::{BotSessionReport, BotSessionReportOutcome, ChatDb, RunFence};
+use crate::session::history::{
+    ChatMessage, MessageRole, MessageTranslation, TurnEndKind, TurnEndRecord,
+};
 
 /// A buffered message to be persisted at the end of the turn.
 struct PendingMessage {
@@ -27,6 +30,14 @@ struct PendingMessage {
     at: Timestamp,
 }
 
+/// How a supervised turn reaches the bot owning its session.
+pub struct TurnSupervision {
+    /// The queued entry the turn was claimed from, when any.
+    pending_entry_id: Option<i64>,
+    /// Wakes the owning bot once its notice commits.
+    wake: BotWakeFn,
+}
+
 /// Buffers chat messages for a turn and writes them atomically.
 pub struct TurnPersister {
     fence: RunFence,
@@ -37,6 +48,10 @@ pub struct TurnPersister {
     /// Asynchronous reading updates (for example fast-model generated titles)
     /// that arrive before the turn flushes to SQLite.
     updated_readings: Arc<Mutex<HashMap<String, CommandReading>>>,
+    /// Supervised-session reporting, when the turn's session has an owner.
+    supervision: Option<TurnSupervision>,
+    /// The report `push_turn_end` built for the buffered end record.
+    report: Option<BotSessionReport>,
 }
 
 impl TurnPersister {
@@ -46,6 +61,21 @@ impl TurnPersister {
             pending: Vec::new(),
             reasoning: String::new(),
             updated_readings: Arc::new(Mutex::new(HashMap::new())),
+            supervision: None,
+            report: None,
+        }
+    }
+
+    /// A persister for a supervised turn: its terminal end record produces
+    /// exactly one durable `session_event` for the owning bot, deduplicated
+    /// by `turn_key` across retries and restarts.
+    pub fn for_turn(fence: RunFence, pending_entry_id: Option<i64>, wake: BotWakeFn) -> Self {
+        Self {
+            supervision: Some(TurnSupervision {
+                pending_entry_id,
+                wake,
+            }),
+            ..Self::new(fence)
         }
     }
 
@@ -103,6 +133,36 @@ impl TurnPersister {
     /// path of the turn runner writes exactly one, atomically with the
     /// turn's other rows.
     pub fn push_turn_end(&mut self, record: &TurnEndRecord, at: Timestamp) {
+        if let Some(supervision) = &self.supervision
+            && let Some(outcome) = match record.kind {
+                TurnEndKind::Completed => Some(BotSessionReportOutcome::Completed),
+                TurnEndKind::Failed => Some(BotSessionReportOutcome::Failed),
+                TurnEndKind::Interrupted => Some(BotSessionReportOutcome::Cancelled),
+                // A paused or daemon-exited turn is not terminal for the bot.
+                TurnEndKind::Paused | TurnEndKind::DaemonExit => None,
+            }
+        {
+            let detail = match record.kind {
+                // The last non-empty assistant text of this turn is the
+                // completed report's preview; the db bounds it.
+                TurnEndKind::Completed => self
+                    .pending
+                    .iter()
+                    .rev()
+                    .find(|message| {
+                        message.role == MessageRole::Assistant && !message.content.trim().is_empty()
+                    })
+                    .map(|message| message.content.clone()),
+                TurnEndKind::Failed => record.detail.clone(),
+                _ => None,
+            };
+            self.report = Some(BotSessionReport::for_turn(
+                &self.fence,
+                supervision.pending_entry_id,
+                outcome,
+                detail,
+            ));
+        }
         let content = serde_json::to_string(record).expect("a turn end record serializes");
         self.pending.push(PendingMessage {
             role: MessageRole::TurnEnd,
@@ -118,6 +178,14 @@ impl TurnPersister {
     /// partial output is discarded, never stored.
     pub fn drop_pending(&mut self) {
         self.pending.clear();
+        self.report = None;
+    }
+
+    /// Take the buffered messages plus the turn's report for a deferred
+    /// (disk-exhausted) flush: the report commits alongside the turn's rows
+    /// whenever space returns.
+    pub fn take_deferred(&mut self) -> (Vec<ChatMessage>, Option<BotSessionReport>) {
+        (self.take_pending_chat_messages(), self.report.take())
     }
 
     fn build_chat_messages(&self) -> Vec<ChatMessage> {
@@ -176,22 +244,34 @@ impl TurnPersister {
         }
 
         let chat_messages = self.build_chat_messages();
-        let last_id = db
-            .append_chat_messages_as_run(&self.fence, &chat_messages)
+        let (last_id, bot_id) = db
+            .append_chat_messages_as_run_with_report(
+                &self.fence,
+                &chat_messages,
+                self.report.as_ref(),
+            )
             .await?;
         self.pending.clear();
+        self.report = None;
+        if let Some(bot_id) = bot_id
+            && let Some(supervision) = &self.supervision
+        {
+            (supervision.wake)(&bot_id);
+        }
         Ok(last_id)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use jiff::Timestamp;
     use tempfile::tempdir;
 
     use super::TurnPersister;
     use crate::db::ChatDb;
-    use crate::session::history::ChatMessage;
+    use crate::session::history::{ChatMessage, TurnEndKind, TurnEndRecord};
     use crate::session::load_history_from_db;
 
     #[tokio::test]
@@ -365,6 +445,212 @@ mod tests {
                 Some(answer_at)
             ]
         );
+    }
+
+    async fn supervised_fixture(db: &ChatDb, session_id: &str) -> crate::db::RunFence {
+        supervised_fixture_bot(db, "b1", session_id).await
+    }
+
+    /// `session_id` supervised by `bot_id` under a unique agent id.
+    async fn supervised_fixture_bot(
+        db: &ChatDb,
+        bot_id: &str,
+        session_id: &str,
+    ) -> crate::db::RunFence {
+        db.create_bot(crate::db::NewBotRow {
+            id: bot_id,
+            agent_id: &format!("swift-amber-{bot_id}"),
+            name: "Bot",
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: &may_protocol::bot::BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("bot");
+        db.register_bot_supervised_session(bot_id, session_id)
+            .await
+            .expect("supervise");
+        let fence = crate::db::RunFence {
+            session_id: session_id.to_string(),
+            run_id: "run-1".to_string(),
+        };
+        assert!(db.claim_session_run(&fence).await.expect("claim"));
+        fence
+    }
+
+    fn recorded_wake() -> (crate::bot::BotWakeFn, Arc<Mutex<Vec<String>>>) {
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        let woken_clone = Arc::clone(&woken);
+        (
+            Arc::new(move |bot_id: &str| {
+                woken_clone
+                    .lock()
+                    .expect("woken lock")
+                    .push(bot_id.to_string());
+            }),
+            woken,
+        )
+    }
+
+    async fn session_event_bodies(db: &ChatDb, bot_id: &str) -> Vec<String> {
+        db.pending_bot_inbox(bot_id)
+            .await
+            .expect("inbox")
+            .into_iter()
+            .filter(|entry| entry.kind == may_protocol::bot::BotInboxKind::SessionEvent)
+            .map(|entry| entry.body)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_completed_supervised_turn_reports_once_and_wakes_its_bot() {
+        let dir = tempdir().expect("temp dir should be created");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db should open");
+        let session_id = "session-supervised";
+        db.create_session(session_id, None, None)
+            .await
+            .expect("session");
+        let fence = supervised_fixture(&db, session_id).await;
+        let (wake, woken) = recorded_wake();
+
+        let mut persister = TurnPersister::for_turn(fence.clone(), None, wake);
+        let at = Timestamp::now();
+        persister.push_assistant("All set.".to_string(), at);
+        persister.push_turn_end(
+            &TurnEndRecord::new(TurnEndKind::Completed),
+            Timestamp::now(),
+        );
+        persister.flush(&db).await.expect("flush");
+
+        assert_eq!(woken.lock().expect("woken").as_slice(), ["b1"]);
+        let bodies = session_event_bodies(&db, "b1").await;
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("completed: All set."),
+            "body: {}",
+            bodies[0]
+        );
+
+        // A second write under the same key — a retry or the outer
+        // fallback — meets the durable marker and inserts nothing.
+        assert_eq!(
+            db.report_supervised_turn_as_run(
+                &fence,
+                &crate::db::BotSessionReport {
+                    turn_key: "run:run-1".to_string(),
+                    outcome: crate::db::BotSessionReportOutcome::Completed,
+                    pending_entry_id: None,
+                    detail: None,
+                },
+            )
+            .await
+            .expect("second report"),
+            None,
+            "the durable marker deduplicates the second write"
+        );
+        assert_eq!(session_event_bodies(&db, "b1").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_and_cancelled_supervised_turns_report_their_outcome() {
+        let dir = tempdir().expect("temp dir should be created");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db should open");
+        db.create_session("s-fail", None, None)
+            .await
+            .expect("session");
+        db.create_session("s-stop", None, None)
+            .await
+            .expect("session");
+        let fence_fail = supervised_fixture_bot(&db, "b1", "s-fail").await;
+        let fence_stop = supervised_fixture_bot(&db, "b2", "s-stop").await;
+        let (wake, woken) = recorded_wake();
+
+        let mut persister = TurnPersister::for_turn(fence_fail, None, wake.clone());
+        persister.push_turn_end(
+            &TurnEndRecord::failed("provider exploded"),
+            Timestamp::now(),
+        );
+        persister.flush(&db).await.expect("failed flush");
+
+        let mut persister = TurnPersister::for_turn(fence_stop, None, wake);
+        persister.push_turn_end(
+            &TurnEndRecord::new(TurnEndKind::Interrupted),
+            Timestamp::now(),
+        );
+        persister.flush(&db).await.expect("cancelled flush");
+
+        let bodies = session_event_bodies(&db, "b1").await;
+        let bodies2 = session_event_bodies(&db, "b2").await;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies2.len(), 1);
+        assert!(bodies[0].contains("failed: provider exploded"));
+        assert!(bodies2[0].contains("was cancelled"));
+        assert_eq!(woken.lock().expect("woken").as_slice(), ["b1", "b2"]);
+    }
+
+    #[tokio::test]
+    async fn paused_and_daemon_exit_turns_never_report() {
+        let dir = tempdir().expect("temp dir should be created");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db should open");
+        db.create_session("s-pause", None, None)
+            .await
+            .expect("session");
+        db.create_session("s-exit", None, None)
+            .await
+            .expect("session");
+        let fence_pause = supervised_fixture_bot(&db, "b1", "s-pause").await;
+        let fence_exit = supervised_fixture_bot(&db, "b2", "s-exit").await;
+        let (wake, woken) = recorded_wake();
+
+        let mut persister = TurnPersister::for_turn(fence_pause, None, wake.clone());
+        persister.push_turn_end(&TurnEndRecord::new(TurnEndKind::Paused), Timestamp::now());
+        persister.flush(&db).await.expect("paused flush");
+
+        let mut persister = TurnPersister::for_turn(fence_exit, None, wake);
+        persister.push_turn_end(
+            &TurnEndRecord::new(TurnEndKind::DaemonExit),
+            Timestamp::now(),
+        );
+        persister.flush(&db).await.expect("daemon exit flush");
+
+        assert_eq!(session_event_bodies(&db, "b1").await, Vec::<String>::new());
+        assert_eq!(session_event_bodies(&db, "b2").await, Vec::<String>::new());
+        assert_eq!(*woken.lock().expect("woken"), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn an_unsupervised_turn_reports_nothing() {
+        let dir = tempdir().expect("temp dir should be created");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db should open");
+        let session_id = "session-plain";
+        db.create_session(session_id, None, None)
+            .await
+            .expect("session");
+        let fence = crate::db::RunFence {
+            session_id: session_id.to_string(),
+            run_id: "run-1".to_string(),
+        };
+        assert!(db.claim_session_run(&fence).await.expect("claim"));
+        let (wake, woken) = recorded_wake();
+
+        let mut persister = TurnPersister::for_turn(fence, None, wake);
+        persister.push_turn_end(
+            &TurnEndRecord::new(TurnEndKind::Completed),
+            Timestamp::now(),
+        );
+        persister.flush(&db).await.expect("flush");
+        assert_eq!(*woken.lock().expect("woken"), Vec::<String>::new());
+        assert_eq!(session_event_bodies(&db, "b1").await, Vec::<String>::new());
     }
 
     #[tokio::test]
