@@ -8,7 +8,7 @@ use futures_util::TryStreamExt as _;
 use http_body_util::{BodyDataStream, BodyExt as _};
 use may_protocol::bot::{
     BotApprovalPolicy, BotChatMessage, BotMemoryCommit, BotMemoryNode, BotSummary,
-    CreateBotRequest, GatePolicy, SendBotMessageRequest, UpdateBotRequest,
+    CreateBotRequest, GatePolicy, SendBotMessageRequest,
 };
 use skyzen::{Request, StatusCode};
 
@@ -181,24 +181,22 @@ async fn bots_rest_crud_live_policy_memory_and_single_sse_stream() {
         json_request(
             "PATCH",
             &format!("/api/bots/{}", created.id),
-            &UpdateBotRequest {
-                name: None,
-                persona: None,
-                model: None,
-                enabled: None,
-                approval_policy: Some(BotApprovalPolicy {
-                    unsafe_cmd: GatePolicy::AutoApprove,
-                    ssh: GatePolicy::AlwaysEscalate,
-                    publish: GatePolicy::BotTriage,
-                    workspace: GatePolicy::AutoApprove,
-                }),
-            },
+            &serde_json::json!({
+                "approvalPolicy": {
+                    "unsafeCmd": "auto_approve",
+                    "ssh": "always_escalate",
+                    "publish": "bot_triage",
+                    "workspace": "auto_approve",
+                }
+            }),
         ),
         StatusCode::OK,
     )
     .await;
     assert_eq!(updated.approval_policy.unsafe_cmd, GatePolicy::AutoApprove);
     assert_eq!(updated.approval_policy.ssh, GatePolicy::AlwaysEscalate);
+    assert_eq!(updated.approval_policy.publish, GatePolicy::BotTriage);
+    assert_eq!(updated.approval_policy.workspace, GatePolicy::AutoApprove);
 
     // 5. Post a user message via REST and verify `bot_chat` multiplexes onto `/api/events`.
     let posted: BotChatMessage = read_json(

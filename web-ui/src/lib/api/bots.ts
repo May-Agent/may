@@ -3,7 +3,7 @@ import { apiDelete, apiGet, apiPatch, apiPost } from './client';
 export type GatePolicy = 'auto_approve' | 'bot_triage' | 'always_escalate';
 
 export interface BotApprovalPolicy {
-  unsafe: GatePolicy;
+  unsafeCmd: GatePolicy;
   ssh: GatePolicy;
   publish: GatePolicy;
   workspace: GatePolicy;

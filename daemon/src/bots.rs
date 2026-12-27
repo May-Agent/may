@@ -328,6 +328,9 @@ fn map_bot_error(err: BotServiceError) -> SkyError {
         | BotServiceError::Approval(crate::bot::BotApprovalError::AlreadyResolved(msg)) => {
             bad_request_error(msg)
         }
+        BotServiceError::Approval(crate::bot::BotApprovalError::Stale(msg)) => {
+            SkyError::msg(msg).set_status(StatusCode::CONFLICT)
+        }
         other => internal_error(other),
     }
 }

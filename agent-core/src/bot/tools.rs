@@ -489,7 +489,8 @@ pub struct DelegateAgentArgs {
     /// Subagent definition name (defaults to `"general"`).
     #[serde(default)]
     pub definition: Option<String>,
-    /// Optional host worktree directories granted read/write to this worker.
+    /// Optional host worktree directories this worker requests write access
+    /// for; each goes through the workspace approval gate at launch.
     #[serde(default)]
     pub worktrees: Vec<String>,
 }
