@@ -16,11 +16,10 @@ mod integration_tests;
 
 pub use approvals::{
     ApprovalOutcome, BotApprovalError, BotApprovalRouter, BotEventPublishFn, BotWakeFn,
-    DelegatedWorkerApprover,
 };
 pub use delegates::{
-    BashDelegateRunner, BotDelegateManager, DelegateError, DelegateRunResult, DelegateRunner,
-    DelegateSpawnSpec, drive_delegate_agent, make_delegate_hooks,
+    BashDelegateRunner, BotDelegateManager, DelegateConfigInput, DelegateError, DelegateRunResult,
+    DelegateRunner, DelegateSpawnSpec, drive_delegate_agent, make_delegate_hooks,
 };
 pub use memory::{
     BOT_MEMORY_INDEX_CONTENT, BOT_MEMORY_INDEX_SOURCE, BotMemoryCuratorQueue, BotMemoryError,

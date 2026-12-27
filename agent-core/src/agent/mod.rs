@@ -19,6 +19,8 @@ mod compaction_tests;
 mod compaction_watch;
 #[cfg(target_os = "macos")]
 pub mod computer_tool;
+#[cfg(test)]
+mod delegate_execution_tests;
 
 pub(crate) mod edit_bypass_alerts;
 mod environment;
@@ -43,6 +45,8 @@ pub mod live_resources;
 
 mod loop_watch;
 mod may;
+
+pub(crate) use may::DelegateAuthority;
 /// The `models` command and the listing it reads.
 pub mod models_tool;
 /// The text May's agents read for aither's alerts, notices and refusals.

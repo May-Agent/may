@@ -105,9 +105,13 @@ pub async fn handle_browser_request(
                 .read_page(url, options)
                 .await
                 .map_err(|error| BrowserToolError::request_failed(error_chain_text(&error)))?;
-            let session_paths = load_session_paths(state, session_id.as_str())
-                .await
-                .map_err(|error| BrowserToolError::request_failed(error.to_string()))?;
+            let session_paths = crate::tool_dispatch::browser_session_paths(
+                &state.db(),
+                &state.may_dir,
+                session_id.as_str(),
+            )
+            .await
+            .map_err(BrowserToolError::request_failed)?;
             let session_ids = state
                 .db()
                 .session_ids(session_id.as_str())

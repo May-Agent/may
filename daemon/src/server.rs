@@ -319,12 +319,22 @@ pub async fn start(
         tool_distribution.clone(),
         (*bot_model_factory).clone(),
     ));
-    let bot_delegate_runner = super::bots::build_daemon_delegate_runner(
-        db_for_archive.clone(),
-        may_dir.clone(),
-        tool_distribution.clone(),
-        (*bot_model_factory).clone(),
-    );
+    let tool_environments = crate::agent::ToolEnvironmentCache::spawn();
+    let bot_delegate_runner =
+        super::bots::build_daemon_delegate_runner(super::bots::DelegateConfig {
+            db: db_for_archive.clone(),
+            may_dir: may_dir.clone(),
+            config: config.clone(),
+            pushed_providers: pushed_providers.clone(),
+            permission_approver: permission_approver.clone(),
+            limits: live_limits.clone(),
+            connectivity: connectivity.clone(),
+            job_server: job_server.clone(),
+            tool_environments: tool_environments.clone(),
+            tool_distribution: tool_distribution.clone(),
+            services: services.clone(),
+            browser_broker: Some(tool_dispatchers.browser.clone()),
+        });
     let bot_service = crate::bot::BotService::new(crate::bot::BotServiceDeps {
         db: db_for_archive.clone(),
         may_dir: may_dir.clone(),
@@ -401,7 +411,7 @@ pub async fn start(
         session_prompts,
         task_runtime: task_runtime.clone(),
         tool_distribution,
-        tool_environments: crate::agent::ToolEnvironmentCache::spawn(),
+        tool_environments,
         job_server,
         services,
         quota_patterns: crate::quota::QuotaPatterns::default(),

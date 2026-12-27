@@ -13,17 +13,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use aither_core::llm::{Approval, ApprovalRequest, Approver, ApproverFailure, ToolCallId};
-use aither_sandbox::{DomainApprover, DomainRequest};
+use aither_core::llm::{Approval, ToolCallId};
 use may_db::{ChatDb, NewBotApproval, NewBotInboxEntry};
 use may_harness::harness::approval_pause::ApprovalPause;
 use may_protocol::bot::{
     BotApprovalDecision, BotApprovalGate, BotApprovalItem, BotApprovalStatus, BotInboxKind,
     BotSseEvent, GatePolicy,
 };
-use may_protocol::layout_consts::SSH_KIND;
 
-use crate::agent::permission::UNSANDBOXED_KIND;
 use crate::notification::{NotificationPayload, NotificationService};
 use crate::session::{SessionRuntimeService, UserAsk, UserWait};
 use crate::sleep::SleepState;
@@ -491,23 +488,6 @@ impl BotApprovalRouter {
             .contains_key(request_id)
     }
 
-    /// Builds an [`Approver`] for a top-level delegated worker owned by `bot_id`,
-    /// routing `unsafe` and `ssh` gates to `decide_approval` rather than hard-refusing.
-    #[must_use]
-    pub fn approver_for_delegate(
-        &self,
-        bot_id: impl Into<String>,
-        agent_id: impl Into<String>,
-        pause: ApprovalPause,
-    ) -> DelegatedWorkerApprover {
-        DelegatedWorkerApprover {
-            router: self.clone(),
-            bot_id: bot_id.into(),
-            agent_id: agent_id.into(),
-            pause,
-        }
-    }
-
     fn wake_parked(&self, request_id: &str, outcome: ApprovalOutcome) {
         let entry = self
             .parked
@@ -581,63 +561,6 @@ impl BotApprovalRouter {
                     .await;
             }
         }
-    }
-}
-
-/// [`Approver`] for a top-level delegated worker: routes `unsandboxed` and `ssh`
-/// gates through [`BotApprovalRouter`] instead of hard-refusing SSH like ordinary
-/// ephemeral subagents.
-#[derive(Debug, Clone)]
-pub struct DelegatedWorkerApprover {
-    router: BotApprovalRouter,
-    bot_id: String,
-    agent_id: String,
-    pause: ApprovalPause,
-}
-
-impl Approver for DelegatedWorkerApprover {
-    async fn approve(&self, request: ApprovalRequest) -> Result<Approval, ApproverFailure> {
-        let gate = match request.kind().as_str() {
-            UNSANDBOXED_KIND => BotApprovalGate::Unsafe,
-            SSH_KIND => BotApprovalGate::Ssh,
-            other => {
-                return Ok(Approval::Denied {
-                    reason: format!("nothing approves a `{other}` request here"),
-                });
-            }
-        };
-        let call = request.call().map(|identity| identity.call().clone());
-        let subject = if gate == BotApprovalGate::Ssh {
-            request
-                .reason()
-                .filter(|r| !r.is_empty())
-                .unwrap_or_else(|| request.subject())
-        } else {
-            request.subject()
-        };
-        match self
-            .router
-            .request(
-                &self.bot_id,
-                "delegate",
-                &self.agent_id,
-                gate,
-                subject,
-                request.reason(),
-                &self.pause,
-                call,
-            )
-            .await
-        {
-            Ok(outcome) => Ok(outcome.into_aither()),
-            Err(error) => Err(ApproverFailure::new(error)),
-        }
-    }
-}
-
-impl DomainApprover for DelegatedWorkerApprover {
-    fn approve(&self, _request: &DomainRequest) -> impl std::future::Future<Output = bool> + Send {
-        std::future::ready(true)
     }
 }
 

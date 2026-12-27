@@ -1775,12 +1775,26 @@ impl DaemonState {
             tool_distribution.clone(),
             (*bot_model_factory).clone(),
         ));
-        let bot_delegate_runner = super::bots::build_daemon_delegate_runner(
-            db.clone(),
-            may_dir.to_path_buf(),
-            tool_distribution.clone(),
-            (*bot_model_factory).clone(),
-        );
+        let tool_environments = crate::agent::ToolEnvironmentCache::spawn();
+        let job_server =
+            crate::jobserver::JobServer::start(may_dir, crate::jobserver::default_pool_size())
+                .await?;
+        let bot_delegate_runner =
+            super::bots::build_daemon_delegate_runner(super::bots::DelegateConfig {
+                db: db.clone(),
+                may_dir: may_dir.to_path_buf(),
+                config: config.clone(),
+                pushed_providers: pushed_providers.clone(),
+                permission_approver: crate::agent::PermissionApprover::new()
+                    .with_runtime_service(runtime_service.clone()),
+                limits: live_limits.clone(),
+                connectivity: connectivity.clone(),
+                job_server: job_server.clone(),
+                tool_environments: tool_environments.clone(),
+                tool_distribution: tool_distribution.clone(),
+                services: services.clone(),
+                browser_broker: Some(tool_dispatchers.browser.clone()),
+            });
         let bot_service = crate::bot::BotService::new(crate::bot::BotServiceDeps {
             db: db.clone(),
             may_dir: may_dir.to_path_buf(),
@@ -1870,13 +1884,8 @@ impl DaemonState {
             runtime_service,
             task_runtime,
             tool_distribution,
-            tool_environments: crate::agent::ToolEnvironmentCache::spawn(),
-            job_server: crate::jobserver::JobServer::start(
-                may_dir,
-                crate::jobserver::default_pool_size(),
-            )
-            .await
-            .expect("test jobserver starts"),
+            tool_environments,
+            job_server,
             may_dir: may_dir.to_path_buf(),
             services,
             quota_patterns: crate::quota::QuotaPatterns::default(),
