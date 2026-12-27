@@ -556,7 +556,8 @@ pub struct BotDelegateSummary {
     pub definition: String,
     /// Working directory on disk.
     pub work_dir: String,
-    /// Granted worktree paths.
+    /// Requested additional worktree paths; each becomes a real writable
+    /// grant only after the workspace approval gate approves it.
     pub granted_worktrees: Vec<String>,
     /// Current status.
     pub status: BotDelegateStatus,

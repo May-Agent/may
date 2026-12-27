@@ -580,6 +580,86 @@ async fn read_image_body(body: zenwave::Body, declared_image: bool) -> Result<Ve
     Ok(data)
 }
 
+/// Manager for pasted text content.
+#[derive(Debug)]
+pub struct TextManager {
+    session_dir: PathBuf,
+    counter: u32,
+}
+
+impl TextManager {
+    /// Create a new text manager.
+    #[must_use]
+    pub fn new(session_dir: &Path) -> Self {
+        Self {
+            session_dir: session_dir.join("pastes"),
+            counter: 0,
+        }
+    }
+
+    /// Save large text to a file and return the path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImageError::Io`] when creating the paste directory or writing
+    /// the file fails.
+    pub async fn save(&mut self, text: &str) -> Result<PathBuf, ImageError> {
+        async_fs::create_dir_all(&self.session_dir).await?;
+        self.counter += 1;
+        let filename = format!("paste_{:04}.txt", self.counter);
+        let path = self.session_dir.join(filename);
+        async_fs::write(&path, text).await?;
+        Ok(path)
+    }
+}
+
+/// Convert basic markdown to simple HTML for rich clipboard copy.
+#[must_use]
+pub fn markdown_to_basic_html(markdown: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, html};
+
+    // Raw HTML in the text is shown as text, never passed through.
+    let events = Parser::new_ext(
+        markdown,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
+    )
+    .map(|event| match event {
+        Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
+        other => other,
+    });
+    let mut out = String::new();
+    html::push_html(&mut out, events);
+    out
+}
+
+/// Try to write plain text into terminal clipboard via OSC52.
+///
+/// # Errors
+///
+/// Returns [`ImageError::Io`] when writing the escape sequence to standard
+/// output fails.
+pub fn copy_via_osc52(text: &str) -> Result<(), ImageError> {
+    let payload = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let mut stdout = std::io::stdout();
+    stdout
+        .write_all(format!("\x1b]52;c;{payload}\x07").as_bytes())
+        .map_err(ImageError::Io)?;
+    stdout.flush().map_err(ImageError::Io)
+}
+
+/// Copy both rich text (HTML + alt text) and plain text using arboard.
+///
+/// # Errors
+///
+/// Returns [`ImageError::Clipboard`] when the clipboard cannot be opened or
+/// the write fails.
+pub fn set_clipboard_html(html: &str, alt_text: &str) -> Result<(), ImageError> {
+    let mut clipboard = Clipboard::new().map_err(|e| ImageError::Clipboard(e.to_string()))?;
+    clipboard
+        .set_html(html, Some(alt_text))
+        .map_err(|e| ImageError::Clipboard(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,84 +753,4 @@ mod tests {
         assert_eq!(ImageFormat::from_magic_bytes(&jpg), Some(ImageFormat::Jpeg));
         assert_eq!(ImageFormat::from_magic_bytes(b"not-an-image"), None);
     }
-}
-
-/// Manager for pasted text content.
-#[derive(Debug)]
-pub struct TextManager {
-    session_dir: PathBuf,
-    counter: u32,
-}
-
-impl TextManager {
-    /// Create a new text manager.
-    #[must_use]
-    pub fn new(session_dir: &Path) -> Self {
-        Self {
-            session_dir: session_dir.join("pastes"),
-            counter: 0,
-        }
-    }
-
-    /// Save large text to a file and return the path.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ImageError::Io`] when creating the paste directory or writing
-    /// the file fails.
-    pub async fn save(&mut self, text: &str) -> Result<PathBuf, ImageError> {
-        async_fs::create_dir_all(&self.session_dir).await?;
-        self.counter += 1;
-        let filename = format!("paste_{:04}.txt", self.counter);
-        let path = self.session_dir.join(filename);
-        async_fs::write(&path, text).await?;
-        Ok(path)
-    }
-}
-
-/// Convert basic markdown to simple HTML for rich clipboard copy.
-#[must_use]
-pub fn markdown_to_basic_html(markdown: &str) -> String {
-    use pulldown_cmark::{Event, Options, Parser, html};
-
-    // Raw HTML in the text is shown as text, never passed through.
-    let events = Parser::new_ext(
-        markdown,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
-    )
-    .map(|event| match event {
-        Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
-        other => other,
-    });
-    let mut out = String::new();
-    html::push_html(&mut out, events);
-    out
-}
-
-/// Try to write plain text into terminal clipboard via OSC52.
-///
-/// # Errors
-///
-/// Returns [`ImageError::Io`] when writing the escape sequence to standard
-/// output fails.
-pub fn copy_via_osc52(text: &str) -> Result<(), ImageError> {
-    let payload = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-    let mut stdout = std::io::stdout();
-    stdout
-        .write_all(format!("\x1b]52;c;{payload}\x07").as_bytes())
-        .map_err(ImageError::Io)?;
-    stdout.flush().map_err(ImageError::Io)
-}
-
-/// Copy both rich text (HTML + alt text) and plain text using arboard.
-///
-/// # Errors
-///
-/// Returns [`ImageError::Clipboard`] when the clipboard cannot be opened or
-/// the write fails.
-pub fn set_clipboard_html(html: &str, alt_text: &str) -> Result<(), ImageError> {
-    let mut clipboard = Clipboard::new().map_err(|e| ImageError::Clipboard(e.to_string()))?;
-    clipboard
-        .set_html(html, Some(alt_text))
-        .map_err(|e| ImageError::Clipboard(e.to_string()))
 }

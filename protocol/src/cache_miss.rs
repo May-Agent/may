@@ -283,6 +283,40 @@ pub const fn block_index(block: PrefixBlock) -> Option<usize> {
     }
 }
 
+/// The cache misses of one cause inside a session.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, skyzen::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheMissCauseRow {
+    /// Why those requests missed.
+    pub cause: CacheMissCause,
+    /// How many requests missed for it.
+    pub misses: u64,
+    /// Cached tokens they did not read.
+    pub missed_tokens: u64,
+}
+
+/// One recorded cache miss.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, skyzen::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheMissRow {
+    /// When the request's usage arrived (ISO 8601).
+    pub timestamp: String,
+    /// Model the request targeted.
+    pub model: String,
+    /// Why it missed.
+    pub cause: CacheMissCause,
+    /// Cached tokens it did not read.
+    pub missed_tokens: u64,
+    /// Time since the previous request on its route, milliseconds.
+    pub gap_ms: u64,
+    /// Kind of the first prefix block it changed: `tools` or a message role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diverged_kind: Option<String>,
+    /// Message index of that block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diverged_index: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use aither_core::llm::Message;
@@ -700,38 +734,4 @@ mod tests {
         }
         assert!("soon".parse::<CacheMissCause>().is_err());
     }
-}
-
-/// The cache misses of one cause inside a session.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, skyzen::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct CacheMissCauseRow {
-    /// Why those requests missed.
-    pub cause: CacheMissCause,
-    /// How many requests missed for it.
-    pub misses: u64,
-    /// Cached tokens they did not read.
-    pub missed_tokens: u64,
-}
-
-/// One recorded cache miss.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, skyzen::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct CacheMissRow {
-    /// When the request's usage arrived (ISO 8601).
-    pub timestamp: String,
-    /// Model the request targeted.
-    pub model: String,
-    /// Why it missed.
-    pub cause: CacheMissCause,
-    /// Cached tokens it did not read.
-    pub missed_tokens: u64,
-    /// Time since the previous request on its route, milliseconds.
-    pub gap_ms: u64,
-    /// Kind of the first prefix block it changed: `tools` or a message role.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub diverged_kind: Option<String>,
-    /// Message index of that block.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub diverged_index: Option<u64>,
 }

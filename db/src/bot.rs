@@ -163,7 +163,8 @@ pub struct NewBotDelegate<'a> {
     pub definition: &'a str,
     /// Working directory path.
     pub work_dir: &'a str,
-    /// Granted worktree paths.
+    /// Requested additional worktree paths; each becomes a real writable
+    /// grant only after the workspace approval gate approves it.
     pub granted_worktrees: &'a [String],
 }
 
@@ -1419,13 +1420,17 @@ impl ChatDb {
         row.map(BotApprovalItem::try_from).transpose()
     }
 
-    /// Updates a bot approval's status and note.
+    /// Compare-and-swap update of a bot approval's status and note: the row is
+    /// written only while it still holds `expected`, which must be `pending_bot`
+    /// or `escalated` (resolved rows can never transition again). Returns `None`
+    /// when the guard did not hold, meaning another decider already won.
     ///
     /// # Errors
     /// Returns [`ChatDbError`] on storage failure.
     pub async fn update_bot_approval_status(
         &self,
         request_id: &str,
+        expected: BotApprovalStatus,
         status: BotApprovalStatus,
         decision_note: Option<&str>,
     ) -> Result<Option<BotApprovalItem>, ChatDbError> {
@@ -1434,17 +1439,42 @@ impl ChatDb {
             BotApprovalStatus::Approved | BotApprovalStatus::Denied
         )
         .then(|| jiff::Timestamp::now().to_string());
-        query!(
+        let row = query!(
             self.db,
-            "UPDATE bot_approvals SET status = ?, decision_note = COALESCE(?, decision_note), resolved_at = COALESCE(?, resolved_at) WHERE request_id = ?",
+            "UPDATE bot_approvals SET status = ?, decision_note = COALESCE(?, decision_note), resolved_at = ? WHERE request_id = ? AND status = ? AND status IN ('pending_bot', 'escalated') RETURNING request_id, bot_id, requester_kind, requester_id, gate, subject, reason, status, decision_note, created_at, resolved_at",
             status.as_str(),
             decision_note,
             resolved_at.as_deref(),
+            request_id,
+            expected.as_str()
+        )
+        .fetch_optional::<RawBotApprovalRow>()
+        .await?;
+        row.map(BotApprovalItem::try_from).transpose()
+    }
+
+    /// Denies a bot approval request whose requester stopped while waiting,
+    /// moving `pending_bot` or `escalated` straight to `denied`. Returns the
+    /// updated request, or `None` when a decider already resolved it.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure.
+    pub async fn deny_stopped_bot_approval(
+        &self,
+        request_id: &str,
+        note: &str,
+    ) -> Result<Option<BotApprovalItem>, ChatDbError> {
+        let resolved_at = jiff::Timestamp::now().to_string();
+        let row = query!(
+            self.db,
+            "UPDATE bot_approvals SET status = 'denied', decision_note = ?, resolved_at = ? WHERE request_id = ? AND status IN ('pending_bot', 'escalated') RETURNING request_id, bot_id, requester_kind, requester_id, gate, subject, reason, status, decision_note, created_at, resolved_at",
+            note,
+            resolved_at.as_str(),
             request_id
         )
-        .execute()
+        .fetch_optional::<RawBotApprovalRow>()
         .await?;
-        self.get_bot_approval(request_id).await
+        row.map(BotApprovalItem::try_from).transpose()
     }
 
     /// Lists approvals for `bot_id` (pending/escalated first, newest first).

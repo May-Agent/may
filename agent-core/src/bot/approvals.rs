@@ -67,6 +67,13 @@ pub enum BotApprovalError {
     /// Approval was already resolved.
     #[error("approval request `{0}` is already resolved")]
     AlreadyResolved(String),
+    /// Approval was escalated; only the user may resolve it now.
+    #[error("approval request `{0}` is awaiting the user")]
+    Escalated(String),
+    /// The stored request changed state before this decision was recorded
+    /// (a concurrent decider won the guarded update).
+    #[error("approval request `{0}` changed state before the decision was recorded")]
+    Stale(String),
     /// Database error.
     #[error(transparent)]
     Db(#[from] may_db::ChatDbError),
@@ -168,6 +175,43 @@ impl BotApprovalRouter {
         reason: Option<&str>,
         pause: &ApprovalPause,
         call: Option<ToolCallId>,
+    ) -> Result<ApprovalOutcome, BotApprovalError> {
+        self.request_inner(
+            bot_id,
+            requester_kind,
+            requester_id,
+            gate,
+            subject,
+            reason,
+            pause,
+            call,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::request`] internals; when `stop_rx` is supplied the wait also
+    /// ends when it fires: the persisted request is then denied (unless a
+    /// decider already resolved it) and the parked waiter is dropped, so a
+    /// late approval can never reach a requester that was stopped.
+    ///
+    /// # Errors
+    /// Returns [`BotApprovalError`] on storage failure.
+    ///
+    /// # Panics
+    /// Panics if the internal parked-approval mutex is poisoned.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn request_inner(
+        &self,
+        bot_id: &str,
+        requester_kind: &str,
+        requester_id: &str,
+        gate: BotApprovalGate,
+        subject: &str,
+        reason: Option<&str>,
+        pause: &ApprovalPause,
+        call: Option<ToolCallId>,
+        stop_rx: Option<&async_channel::Receiver<()>>,
     ) -> Result<ApprovalOutcome, BotApprovalError> {
         let _pause_hold = pause.hold(call);
 
@@ -272,17 +316,53 @@ impl BotApprovalRouter {
             (self.wake_bot)(bot_id);
         }
 
-        let outcome = rx
-            .recv()
+        let outcome = match stop_rx {
+            Some(stop) => match futures_lite::future::race(async { rx.recv().await.ok() }, async {
+                let _ = stop.recv().await;
+                None
+            })
             .await
-            .unwrap_or_else(|_| ApprovalOutcome::Denied("approval request cancelled".to_string()));
+            {
+                Some(outcome) => outcome,
+                None => self.deny_stopped(&request_id).await?,
+            },
+            None => rx.recv().await.unwrap_or_else(|_| {
+                ApprovalOutcome::Denied("approval request cancelled".to_string())
+            }),
+        };
         Ok(outcome)
+    }
+
+    /// Denies a still-open request because its requester was stopped: drops the
+    /// parked waiter first, then writes `Denied` through a single guarded
+    /// update so a decider that already resolved the row is never overridden.
+    /// Denial still wins for the stopped requester when the update did not
+    /// apply, and a storage error surfaces instead of stranding the row.
+    ///
+    /// # Errors
+    /// Returns [`BotApprovalError::Db`] on storage failure.
+    async fn deny_stopped(&self, request_id: &str) -> Result<ApprovalOutcome, BotApprovalError> {
+        const NOTE: &str = "worker stopped while awaiting approval";
+        self.parked
+            .lock()
+            .expect("bot approval parked lock")
+            .remove(request_id);
+        if let Some(updated) = self.db.deny_stopped_bot_approval(request_id, NOTE).await? {
+            self.emit_approval(updated);
+        }
+        Ok(ApprovalOutcome::Denied(NOTE.to_string()))
     }
 
     /// Resolves a parked approval request via the bot's `decide_approval` tool.
     ///
+    /// Once the bot has escalated a request, the final decision belongs to the
+    /// user alone: `approve`, `deny`, and re-`escalate` all fail while the
+    /// request is `awaiting the user`, including requests that were escalated
+    /// at once by an `always_escalate` gate policy.
+    ///
     /// # Errors
-    /// Returns [`BotApprovalError`] if unknown, unauthorized, or already resolved.
+    /// Returns [`BotApprovalError`] if unknown, unauthorized, awaiting the
+    /// user, already resolved, or lost to a concurrent decision.
     pub async fn decide_by_bot(
         &self,
         bot_id: &str,
@@ -297,6 +377,9 @@ impl BotApprovalRouter {
         if existing.bot_id != bot_id {
             return Err(BotApprovalError::Unauthorized(request_id.to_string()));
         }
+        if existing.status == BotApprovalStatus::Escalated {
+            return Err(BotApprovalError::Escalated(request_id.to_string()));
+        }
         if matches!(
             existing.status,
             BotApprovalStatus::Approved | BotApprovalStatus::Denied
@@ -307,42 +390,24 @@ impl BotApprovalRouter {
         match decision {
             BotApprovalDecision::Approve => {
                 let updated = self
-                    .db
-                    .update_bot_approval_status(
-                        request_id,
-                        BotApprovalStatus::Approved,
-                        Some("approved by bot"),
-                    )
-                    .await?
-                    .ok_or_else(|| BotApprovalError::NotFound(request_id.to_string()))?;
+                    .transition(&existing, BotApprovalStatus::Approved, "approved by bot")
+                    .await?;
                 self.wake_parked(request_id, ApprovalOutcome::Approved);
                 self.emit_approval(updated.clone());
                 Ok(updated)
             }
             BotApprovalDecision::Deny { reason } => {
                 let updated = self
-                    .db
-                    .update_bot_approval_status(
-                        request_id,
-                        BotApprovalStatus::Denied,
-                        Some(&reason),
-                    )
-                    .await?
-                    .ok_or_else(|| BotApprovalError::NotFound(request_id.to_string()))?;
+                    .transition(&existing, BotApprovalStatus::Denied, &reason)
+                    .await?;
                 self.wake_parked(request_id, ApprovalOutcome::Denied(reason));
                 self.emit_approval(updated.clone());
                 Ok(updated)
             }
             BotApprovalDecision::Escalate { note } => {
                 let updated = self
-                    .db
-                    .update_bot_approval_status(
-                        request_id,
-                        BotApprovalStatus::Escalated,
-                        Some(&note),
-                    )
-                    .await?
-                    .ok_or_else(|| BotApprovalError::NotFound(request_id.to_string()))?;
+                    .transition(&existing, BotApprovalStatus::Escalated, &note)
+                    .await?;
                 self.emit_approval(updated.clone());
                 self.promote_to_user_wait(&updated, &note).await;
                 Ok(updated)
@@ -353,7 +418,8 @@ impl BotApprovalRouter {
     /// Resolves an escalated (or pending) approval from a human user action (REST / TUI / Web UI).
     ///
     /// # Errors
-    /// Returns [`BotApprovalError`] if unknown or already resolved.
+    /// Returns [`BotApprovalError`] if unknown, already resolved, or lost to a
+    /// concurrent decision.
     pub async fn resolve_by_user(
         &self,
         request_id: &str,
@@ -377,23 +443,40 @@ impl BotApprovalRouter {
             BotApprovalStatus::Denied
         };
         let note = if approved {
-            Some("approved by user".to_string())
+            "approved by user".to_string()
         } else {
-            Some(reason.unwrap_or_else(|| "denied by user".to_string()))
+            reason.unwrap_or_else(|| "denied by user".to_string())
         };
-        let updated = self
-            .db
-            .update_bot_approval_status(request_id, status, note.as_deref())
-            .await?
-            .ok_or_else(|| BotApprovalError::NotFound(request_id.to_string()))?;
+        let updated = self.transition(&existing, status, &note).await?;
         let outcome = if approved {
             ApprovalOutcome::Approved
         } else {
-            ApprovalOutcome::Denied(note.unwrap_or_else(|| "denied by user".to_string()))
+            ApprovalOutcome::Denied(note)
         };
         self.wake_parked(request_id, outcome);
         self.emit_approval(updated.clone());
         Ok(updated)
+    }
+
+    /// Records a decision through the compare-and-swap update: the row moves to
+    /// `status` only while it still holds `existing`'s status, and a lost race
+    /// is a [`BotApprovalError::Stale`] with no side effects — the decider that
+    /// won is the only one that wakes the parked requester, emits the SSE
+    /// event, and promotes to `UserWait`.
+    ///
+    /// # Errors
+    /// Returns [`BotApprovalError::Stale`] when the guarded update did not
+    /// apply, or [`BotApprovalError::Db`] on storage failure.
+    async fn transition(
+        &self,
+        existing: &BotApprovalItem,
+        status: BotApprovalStatus,
+        note: &str,
+    ) -> Result<BotApprovalItem, BotApprovalError> {
+        self.db
+            .update_bot_approval_status(&existing.request_id, existing.status, status, Some(note))
+            .await?
+            .ok_or_else(|| BotApprovalError::Stale(existing.request_id.clone()))
     }
 
     /// Returns whether `request_id` is currently parked waiting for a decision.
@@ -665,6 +748,39 @@ mod tests {
             .expect("UserWait MUST fire after Escalate");
         assert_eq!(wait_event.session_id, "bot-a");
 
+        // While the request awaits the user, the bot may not approve, deny, or
+        // escalate it again — escalation hands the decision to the user alone.
+        for decision in [
+            BotApprovalDecision::Approve,
+            BotApprovalDecision::Deny {
+                reason: "bot overrules escalation".to_string(),
+            },
+            BotApprovalDecision::Escalate {
+                note: "second escalation".to_string(),
+            },
+        ] {
+            assert!(
+                matches!(
+                    router
+                        .decide_by_bot("bot-a", &req_id, decision)
+                        .await
+                        .expect_err("bot decision on escalated request must fail"),
+                    BotApprovalError::Escalated(_)
+                ),
+                "decide_approval on an escalated request must report `awaiting the user`"
+            );
+        }
+        assert_eq!(
+            db.get_bot_approval(&req_id)
+                .await
+                .expect("get")
+                .expect("row")
+                .status,
+            BotApprovalStatus::Escalated,
+            "rejected bot decisions must not move the request"
+        );
+        assert!(router.is_parked(&req_id), "requester must stay parked");
+
         // Human approves -> parked waiter resumes with Approved.
         router
             .resolve_by_user(&req_id, true, None)
@@ -672,5 +788,204 @@ mod tests {
             .expect("human approve");
         let outcome = waiter.await.expect("join").expect("outcome");
         assert_eq!(outcome, ApprovalOutcome::Approved);
+    }
+
+    #[tokio::test]
+    async fn always_escalate_reserves_final_decision_for_user() {
+        let dir = tempdir().expect("tempdir");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db");
+        let bus = UiEventBus::new();
+        let runtime = Arc::new(SessionRuntimeService::new(
+            db.clone(),
+            bus.clone(),
+            may_protocol::session_layout::MayHomePaths::new(dir.path().to_path_buf()),
+        ));
+        let mut user_waits = runtime.subscribe_user_waits();
+
+        let policy = BotApprovalPolicy {
+            ssh: GatePolicy::AlwaysEscalate,
+            ..BotApprovalPolicy::default()
+        };
+        db.create_bot(NewBotRow {
+            id: "bot-e",
+            agent_id: "calm-birch-fox",
+            name: "Escalating Bot",
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: &policy,
+        })
+        .await
+        .expect("bot");
+
+        let router = BotApprovalRouter::new(db.clone(), bus, Arc::new(|_| {}), Arc::new(|_| {}))
+            .with_runtime_service(runtime);
+
+        let req_router = router.clone();
+        let waiter = tokio::spawn(async move {
+            req_router
+                .request(
+                    "bot-e",
+                    "delegate",
+                    "swift-pine-wolf",
+                    BotApprovalGate::Ssh,
+                    "prod-box.internal",
+                    None,
+                    &ApprovalPause::new(),
+                    None,
+                )
+                .await
+        });
+
+        // AlwaysEscalate promotes to a user-facing request at once.
+        let wait_event = tokio::time::timeout(std::time::Duration::from_secs(5), user_waits.recv())
+            .await
+            .expect("UserWait must fire for always_escalate")
+            .expect("wait channel open");
+        assert_eq!(wait_event.session_id, "bot-e");
+        let pending = db.list_bot_approvals("bot-e").await.expect("list");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].status, BotApprovalStatus::Escalated);
+        let req_id = pending[0].request_id.clone();
+
+        // The bot never decides a request that is awaiting the user.
+        assert!(matches!(
+            router
+                .decide_by_bot("bot-e", &req_id, BotApprovalDecision::Approve)
+                .await
+                .expect_err("bot approve on always-escalated request must fail"),
+            BotApprovalError::Escalated(_)
+        ));
+
+        router
+            .resolve_by_user(&req_id, true, None)
+            .await
+            .expect("human approve");
+        let outcome = waiter.await.expect("join").expect("outcome");
+        assert_eq!(outcome, ApprovalOutcome::Approved);
+    }
+
+    #[tokio::test]
+    async fn concurrent_bot_decisions_leave_exactly_one_winner() {
+        let dir = tempdir().expect("tempdir");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db");
+        let bus = UiEventBus::new();
+        db.create_bot(NewBotRow {
+            id: "bot-c",
+            agent_id: "grand-oak-wren",
+            name: "Concurrent Bot",
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: &BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("bot");
+
+        let (approval_tx, approval_rx) = async_channel::unbounded();
+        let router = BotApprovalRouter::new(
+            db.clone(),
+            bus,
+            Arc::new(|_| {}),
+            Arc::new(move |event| {
+                if let BotSseEvent::BotApproval { approval } = event
+                    && approval.status == BotApprovalStatus::PendingBot
+                {
+                    approval_tx.try_send(approval).expect("approval event send");
+                }
+            }),
+        );
+
+        let req_router = router.clone();
+        let waiter = tokio::spawn(async move {
+            req_router
+                .request(
+                    "bot-c",
+                    "delegate",
+                    "swift-pine-wolf",
+                    BotApprovalGate::Unsafe,
+                    "cargo check",
+                    None,
+                    &ApprovalPause::new(),
+                    None,
+                )
+                .await
+        });
+
+        // The create emit carries the parked request; no DB polling needed.
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), approval_rx.recv())
+            .await
+            .expect("pending approval must be emitted")
+            .expect("approval channel open");
+        let req_id = request.request_id;
+
+        // Conflicting concurrent decisions: exactly one transition wins, the
+        // loser produces no side effects — `Stale` when its guarded update is
+        // lost after reading the same row, `AlreadyResolved` when it is
+        // scheduled strictly after the winner.
+        let (approved, denied) = tokio::join!(
+            router.decide_by_bot("bot-c", &req_id, BotApprovalDecision::Approve),
+            router.decide_by_bot(
+                "bot-c",
+                &req_id,
+                BotApprovalDecision::Deny {
+                    reason: "conflicting deny".to_string(),
+                },
+            ),
+        );
+        let winners = [approved.is_ok(), denied.is_ok()]
+            .into_iter()
+            .filter(|won| *won)
+            .count();
+        assert_eq!(winners, 1, "exactly one concurrent decision may win");
+        for result in [approved.as_ref(), denied.as_ref()] {
+            if let Err(error) = result {
+                assert!(
+                    matches!(
+                        error,
+                        BotApprovalError::Stale(_) | BotApprovalError::AlreadyResolved(_)
+                    ),
+                    "losing decision must report a stale or resolved request: {error}"
+                );
+            }
+        }
+
+        let stored = db
+            .get_bot_approval(&req_id)
+            .await
+            .expect("get")
+            .expect("row");
+        let outcome = waiter.await.expect("join").expect("outcome");
+        match stored.status {
+            BotApprovalStatus::Approved => {
+                assert!(approved.is_ok());
+                assert_eq!(outcome, ApprovalOutcome::Approved);
+            }
+            BotApprovalStatus::Denied => {
+                assert!(denied.is_ok());
+                assert!(matches!(outcome, ApprovalOutcome::Denied(_)));
+            }
+            other => panic!("concurrent decisions must resolve the row, got {other}"),
+        }
+        // A stale expected status can never move the row again.
+        assert!(
+            db.update_bot_approval_status(
+                &req_id,
+                BotApprovalStatus::PendingBot,
+                BotApprovalStatus::Escalated,
+                None,
+            )
+            .await
+            .expect("cas update")
+            .is_none(),
+            "the guarded update must reject a stale expected status"
+        );
+        assert!(!router.is_parked(&req_id));
     }
 }

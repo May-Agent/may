@@ -103,11 +103,19 @@ impl TryFrom<String> for XmlBlock {
     }
 }
 
+impl std::str::FromStr for XmlBlock {
+    type Err = XmlBlockError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
 impl TryFrom<&str> for XmlBlock {
     type Error = XmlBlockError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::parse(value)
+        value.parse()
     }
 }
 

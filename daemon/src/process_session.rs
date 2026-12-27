@@ -245,6 +245,11 @@ compile_error!("the daemon reads process sessions on macOS and Linux only");
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        process::{PidfdFlags, pidfd_open},
+    };
 
     /// A session whose leader exited, with members of its own process
     /// group and of another, is emptied.
@@ -283,8 +288,25 @@ mod tests {
             );
         }
 
+        // Linux keeps an exited member's session ID until its new parent reaps
+        // it. A pidfd reports exit independently of when that happens.
+        #[cfg(target_os = "linux")]
+        let member_fds = members
+            .iter()
+            .map(|&pid| pidfd_open(pid, PidfdFlags::empty()).expect("open member pidfd"))
+            .collect::<Vec<_>>();
         let killed = end_exited_session(leader).expect("the session is ended");
         assert_eq!(killed, 2);
+        #[cfg(target_os = "linux")]
+        for (member, fd) in members.iter().zip(&member_fds) {
+            let mut fds = [PollFd::new(fd, PollFlags::IN)];
+            poll(&mut fds, Some(&Timespec::default())).expect("check member exit");
+            assert!(
+                fds[0].revents().contains(PollFlags::IN),
+                "member {member:?} is still alive"
+            );
+        }
+        #[cfg(target_os = "macos")]
         for member in members {
             assert_eq!(
                 rustix::process::getsid(Some(member)),

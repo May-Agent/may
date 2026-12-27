@@ -11,7 +11,7 @@ const SAMPLE_BOT: BotSummary = {
   profileId: null,
   enabled: true,
   approvalPolicy: {
-    unsafe: 'bot_triage',
+    unsafeCmd: 'bot_triage',
     ssh: 'bot_triage',
     publish: 'bot_triage',
     workspace: 'bot_triage',

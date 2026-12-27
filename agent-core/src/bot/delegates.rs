@@ -1,8 +1,9 @@
 //! Asynchronous bash-first delegated workers for May Bots.
 //!
 //! Each delegated worker runs under `~/.may/bots/<bot_id>/delegates/<agent_id>/`
-//! (plus any granted worktrees) with a dedicated **delegated-worker authority
-//! level** distinct from ephemeral nested subagents:
+//! (plus any requested worktrees the workspace gate approves at launch) with a
+//! dedicated **delegated-worker authority level** distinct from ephemeral
+//! nested subagents:
 //! - Top-level delegated workers can request workspace access, open SSH
 //!   connections, mutate issues, and push/open PRs, routing all four gates
 //!   (`unsafe`, `ssh`, `publish`, `workspace`) through the owning bot's
@@ -16,7 +17,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -46,7 +47,8 @@ pub struct DelegateSpawnSpec {
     pub definition: String,
     /// Initial task prompt.
     pub prompt: String,
-    /// Additional host worktree directories granted read/write.
+    /// Additional host worktree directories to request write access for; each
+    /// goes through the workspace approval gate at launch before it is granted.
     pub worktrees: Vec<String>,
 }
 
@@ -78,11 +80,77 @@ pub enum DelegateError {
 
 /// Live handle to an active delegated worker run.
 struct RunningDelegate {
-    cancel: aither_agent::CancelHandle,
+    /// Slot the runner's real `CancelHandle` is installed into; starts holding a
+    /// default handle so a stop before the run exists is never lost.
+    cancel: Arc<Mutex<Option<aither_agent::CancelHandle>>>,
+    /// Signals the launch task to stop waiting on initial approvals.
+    stop_tx: async_channel::Sender<()>,
     steer_tx: async_channel::Sender<String>,
     active_command: Arc<Mutex<Option<String>>>,
     started_at: Instant,
     base_elapsed_ms: i64,
+}
+
+/// Inputs to the launch-time workspace gate for one worker.
+struct LaunchGate<'a> {
+    work_dir: &'a Path,
+    grants: &'a Grants,
+    approvals: &'a BotApprovalRouter,
+    bot_id: &'a str,
+    agent_id: &'a str,
+    pause: &'a ApprovalPause,
+    stop_rx: &'a async_channel::Receiver<()>,
+}
+
+/// Requests workspace-gate approval for each requested worktree, granting the
+/// canonical directory on approval. `Err` carries the reason the worker must
+/// not start — a denial, an unresolvable or non-directory path, or a gate
+/// error.
+async fn approve_launch_worktrees(
+    gate: &LaunchGate<'_>,
+    requested: &[String],
+) -> Result<(), String> {
+    for worktree in requested {
+        let canonical = async_fs::canonicalize(gate.work_dir.join(worktree))
+            .await
+            .map_err(|error| {
+                format!("requested worktree `{worktree}` cannot be resolved: {error}")
+            })?;
+        if !async_fs::metadata(&canonical)
+            .await
+            .map_err(|error| format!("requested worktree `{worktree}` metadata failed: {error}"))?
+            .is_dir()
+        {
+            return Err(format!(
+                "requested worktree `{worktree}` is not a directory"
+            ));
+        }
+        let subject = canonical.display().to_string();
+        match gate
+            .approvals
+            .request_inner(
+                gate.bot_id,
+                "delegate",
+                gate.agent_id,
+                BotApprovalGate::Workspace,
+                &subject,
+                Some("workspace grant requested at worker launch"),
+                gate.pause,
+                None,
+                Some(gate.stop_rx),
+            )
+            .await
+        {
+            Ok(ApprovalOutcome::Approved) => gate.grants.add_writable(&canonical),
+            Ok(ApprovalOutcome::Denied(reason)) => {
+                return Err(format!("workspace grant for `{subject}` denied: {reason}"));
+            }
+            Err(error) => {
+                return Err(format!("workspace grant for `{subject}` failed: {error}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Factory that builds a delegated worker's `aither_agent::Agent` (or runs it),
@@ -224,6 +292,12 @@ pub async fn drive_delegate_agent<LLM: LanguageModel + 'static>(
         let handle = run.cancel_handle();
         let checkpoints = run.checkpoints();
         if let Ok(mut guard) = cancel_out.lock() {
+            if guard
+                .as_ref()
+                .is_some_and(aither_agent::CancelHandle::is_cancelled)
+            {
+                handle.cancel();
+            }
             *guard = Some(handle);
         }
 
@@ -659,14 +733,20 @@ impl BotDelegateManager {
         if existing.bot_id != bot_id {
             return Err(DelegateError::Unauthorized(agent_id.to_string()));
         }
-        let cancel = self
+        let entry = self
             .running
             .lock()
             .expect("running delegates lock")
             .get(agent_id)
-            .map(|r| r.cancel.clone());
-        if let Some(handle) = cancel {
-            handle.cancel();
+            .map(|r| (r.cancel.clone(), r.stop_tx.clone()));
+        if let Some((cancel_slot, stop_tx)) = entry {
+            if let Ok(guard) = cancel_slot.lock()
+                && let Some(handle) = guard.as_ref()
+            {
+                handle.cancel();
+            }
+            // Bounded(1): already-delivered or closed is fine to ignore.
+            let _ = stop_tx.try_send(());
         } else if existing.status == BotDelegateStatus::Running {
             self.db
                 .update_bot_delegate_state(
@@ -841,23 +921,23 @@ impl BotDelegateManager {
         checkpoint: Option<AgentCheckpoint>,
     ) {
         let (steer_tx, steer_rx) = async_channel::unbounded();
+        let (stop_tx, stop_rx) = async_channel::bounded(1);
         let active_command: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let cancel_slot: Arc<Mutex<Option<aither_agent::CancelHandle>>> =
-            Arc::new(Mutex::new(None));
+            Arc::new(Mutex::new(Some(aither_agent::CancelHandle::default())));
         let work_dir = PathBuf::from(&summary.work_dir);
+        // Only the worker's own directory is unconditional: every additional
+        // worktree is a workspace-gate request decided live at launch below.
         let grants = Grants::new();
         grants.add_writable(&work_dir);
-        for wt in &summary.granted_worktrees {
-            grants.add_writable(PathBuf::from(wt));
-        }
 
-        let placeholder_cancel = aither_agent::CancelHandle::default();
         let started_at = Instant::now();
         {
             self.running.lock().expect("running delegates lock").insert(
                 summary.agent_id.clone(),
                 RunningDelegate {
-                    cancel: placeholder_cancel,
+                    cancel: cancel_slot.clone(),
+                    stop_tx,
                     steer_tx,
                     active_command: active_command.clone(),
                     started_at,
@@ -880,45 +960,70 @@ impl BotDelegateManager {
             let base_prompt_tokens = summary.prompt_tokens;
             let base_completion_tokens = summary.completion_tokens;
 
-            // Watch for the real cancel handle once the runner builds the Run.
-            let sync_map = running_map.clone();
-            let sync_slot = cancel_slot.clone();
-            let sync_id = agent_id.clone();
-            let handle_sync = tokio::spawn(async move {
-                loop {
-                    if let Some(real_cancel) = sync_slot.lock().ok().and_then(|g| g.clone()) {
-                        if let Some(entry) = sync_map.lock().ok().and_then(|mut g| {
-                            g.get_mut(&sync_id).map(|e| {
-                                e.cancel = real_cancel.clone();
-                            })
-                        }) {
-                            let () = entry;
-                        }
-                        break;
-                    }
-                    async_io::Timer::after(std::time::Duration::from_millis(5)).await;
-                }
-            });
+            let slot_cancelled = || {
+                cancel_slot
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone())
+                    .is_some_and(|handle| handle.is_cancelled())
+            };
 
-            let result = runner
-                .run_worker(
-                    bot_id.clone(),
-                    agent_id.clone(),
-                    summary.name.clone(),
-                    summary.definition.clone(),
-                    work_dir,
-                    grants,
-                    prompt,
-                    checkpoint,
-                    approvals,
-                    pause,
-                    steer_rx,
-                    cancel_slot,
-                    active_command,
+            // Requested worktrees are workspace-gate approvals decided live at
+            // launch (and on resume), never grants handed over unconditionally.
+            let gated = if summary.granted_worktrees.is_empty() || slot_cancelled() {
+                Ok(())
+            } else {
+                approve_launch_worktrees(
+                    &LaunchGate {
+                        work_dir: &work_dir,
+                        grants: &grants,
+                        approvals: &approvals,
+                        bot_id: &bot_id,
+                        agent_id: &agent_id,
+                        pause: &pause,
+                        stop_rx: &stop_rx,
+                    },
+                    &summary.granted_worktrees,
                 )
-                .await;
+                .await
+            };
 
-            handle_sync.abort();
+            let result = if slot_cancelled() {
+                DelegateRunResult {
+                    status: BotDelegateStatus::Stopped,
+                    summary: "stopped before the worker started".to_string(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    checkpoint,
+                }
+            } else if let Err(reason) = gated {
+                DelegateRunResult {
+                    status: BotDelegateStatus::Failed,
+                    summary: reason,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    checkpoint,
+                }
+            } else {
+                runner
+                    .run_worker(
+                        bot_id.clone(),
+                        agent_id.clone(),
+                        summary.name.clone(),
+                        summary.definition.clone(),
+                        work_dir,
+                        grants,
+                        prompt,
+                        checkpoint,
+                        approvals,
+                        pause,
+                        steer_rx,
+                        cancel_slot,
+                        active_command,
+                    )
+                    .await
+            };
+
             let _ = running_map
                 .lock()
                 .expect("running delegates lock")

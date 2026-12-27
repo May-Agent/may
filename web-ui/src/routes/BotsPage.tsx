@@ -555,12 +555,14 @@ export function BotsPage() {
                   <section className="space-y-2">
                     <h2 className="text-sm font-semibold">Approval Triage Policy</h2>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      {(['unsafe', 'ssh', 'publish', 'workspace'] as const).map((gate) => (
+                      {(['unsafeCmd', 'ssh', 'publish', 'workspace'] as const).map((gate) => (
                         <label
                           key={gate}
                           className="flex items-center justify-between rounded border border-border px-3 py-2 text-xs"
                         >
-                          <span className="font-mono uppercase">{gate}</span>
+                          <span className="font-mono uppercase">
+                            {gate === 'unsafeCmd' ? 'unsafe' : gate}
+                          </span>
                           <select
                             value={selected.approvalPolicy[gate]}
                             onChange={(e) =>

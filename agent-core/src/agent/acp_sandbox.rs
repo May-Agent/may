@@ -627,8 +627,8 @@ fn choose(options: &[PermissionOption], approved: bool) -> PermissionOutcome {
                 .iter()
                 .find(|option| option.kind == Open::Known(*kind))
         })
-        .map_or_else(
-            || PermissionOutcome::Cancelled(CancelledOutcome { meta: None }),
+        .map_or(
+            PermissionOutcome::Cancelled(CancelledOutcome { meta: None }),
             |option| {
                 PermissionOutcome::Selected(SelectedOutcome {
                     option_id: option.option_id.clone(),

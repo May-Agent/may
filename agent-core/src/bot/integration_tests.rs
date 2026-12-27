@@ -13,8 +13,8 @@ use futures_lite::Stream;
 use may_db::{ChatDb, NewBotInboxEntry};
 use may_harness::harness::approval_pause::ApprovalPause;
 use may_protocol::bot::{
-    BotApprovalDecision, BotApprovalGate, BotApprovalPolicy, BotApprovalStatus, BotDelegateStatus,
-    BotInboxKind, BotSseEvent, CreateBotRequest, GatePolicy, UpdateBotRequest,
+    BotApprovalDecision, BotApprovalGate, BotApprovalItem, BotApprovalPolicy, BotApprovalStatus,
+    BotDelegateStatus, BotInboxKind, BotSseEvent, CreateBotRequest, GatePolicy, UpdateBotRequest,
 };
 use may_repo_search::backend::testing::MemoryCollections;
 
@@ -448,6 +448,21 @@ async fn bot_non_bash_surface_explicit_reply_guard_and_silent_background_wake() 
 
 struct MockDelegateRunner {
     db: ChatDb,
+    /// `grants.snapshot().writable` captured at each `run_worker` invocation.
+    writable_grants: Arc<Mutex<Vec<Vec<PathBuf>>>>,
+}
+
+impl MockDelegateRunner {
+    fn new(db: ChatDb) -> (Self, Arc<Mutex<Vec<Vec<PathBuf>>>>) {
+        let writable_grants = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                db,
+                writable_grants: writable_grants.clone(),
+            },
+            writable_grants,
+        )
+    }
 }
 
 impl DelegateRunner for MockDelegateRunner {
@@ -458,7 +473,7 @@ impl DelegateRunner for MockDelegateRunner {
         _name: String,
         _definition: String,
         _work_dir: PathBuf,
-        _grants: aither_sandbox::Grants,
+        grants: aither_sandbox::Grants,
         prompt: Option<String>,
         _checkpoint: Option<aither_agent::AgentCheckpoint>,
         _approvals: crate::bot::BotApprovalRouter,
@@ -468,6 +483,10 @@ impl DelegateRunner for MockDelegateRunner {
         _active_command: Arc<Mutex<Option<String>>>,
     ) -> Pin<Box<dyn Future<Output = DelegateRunResult> + Send + 'static>> {
         let db = self.db.clone();
+        self.writable_grants
+            .lock()
+            .expect("writable grants")
+            .push(grants.snapshot().writable.clone());
         Box::pin(async move {
             let text = format!(
                 "Worker completed task: {} (中文/日本語/한국어)",
@@ -521,7 +540,7 @@ async fn bot_delegated_worker_checkpoint_resume_and_four_gate_approval_triage() 
         curator_factory: Arc::new(ScriptedCuratorFactory {
             fail_first_invariant: true,
         }),
-        delegate_runner: Arc::new(MockDelegateRunner { db: db.clone() }),
+        delegate_runner: Arc::new(MockDelegateRunner::new(db.clone()).0),
         search_backend: MemoryCollections::default(),
         sessions: session_bridge.clone(),
         runtime_service: Some(runtime_service.clone()),
@@ -1209,5 +1228,215 @@ async fn bot_turn_boundary_inbox_drain_preserves_thinking_blocks_and_survives_re
     assert!(
         restored_debug.contains("Start long multi-step work"),
         "restarted BotService must restore persisted context snapshot from history.db: {restored_debug}"
+    );
+}
+
+/// The next emitted `PendingBot` workspace approval for `agent_id`, bounded.
+async fn workspace_request(
+    rx: &async_channel::Receiver<BotApprovalItem>,
+    agent_id: &str,
+) -> BotApprovalItem {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let approval = rx.recv().await.expect("approval channel open");
+            if approval.gate == BotApprovalGate::Workspace && approval.requester_id == agent_id {
+                return approval;
+            }
+        }
+    })
+    .await
+    .expect("workspace approval request must be emitted")
+}
+
+/// Spawns a worker requesting `worktree`; bounded so the call itself proves a
+/// pending launch gate never blocks `spawn`.
+async fn spawn_gated_worker(
+    delegates: &crate::bot::BotDelegateManager,
+    bot_id: &str,
+    name: &str,
+    worktree: &str,
+) -> may_protocol::bot::BotDelegateSummary {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        delegates.spawn(crate::bot::DelegateSpawnSpec {
+            bot_id: bot_id.to_string(),
+            name: name.to_string(),
+            definition: "general".to_string(),
+            prompt: "work in the extra tree".to_string(),
+            worktrees: vec![worktree.to_string()],
+        }),
+    )
+    .await
+    .expect("spawn must return while the workspace gate is pending")
+    .expect("spawn worker")
+}
+
+#[tokio::test]
+async fn bot_delegate_worktrees_gate_through_workspace_approval_at_launch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = ChatDb::open(&dir.path().join("history.db"))
+        .await
+        .expect("open db");
+    let ui_bus = UiEventBus::new();
+
+    let (llm, _) = ScriptedBotLlm::new(vec![]);
+    let factory = Arc::new(PerBotModelFactory {
+        models: Mutex::new(std::collections::HashMap::new()),
+        default_model: llm,
+    });
+    let (runner, writable_grants) = MockDelegateRunner::new(db.clone());
+    let (approval_tx, approval_rx) = async_channel::unbounded::<BotApprovalItem>();
+    let service = BotService::new(BotServiceDeps {
+        db: db.clone(),
+        may_dir: dir.path().to_path_buf(),
+        model_factory: factory,
+        curator_factory: Arc::new(ScriptedCuratorFactory {
+            fail_first_invariant: false,
+        }),
+        delegate_runner: Arc::new(runner),
+        search_backend: MemoryCollections::default(),
+        sessions: Arc::new(NoopSessionBridge),
+        runtime_service: None,
+        notifications: None,
+        sleep: None,
+        ui_event_bus: ui_bus,
+        publish_event: Arc::new(move |event| {
+            if let BotSseEvent::BotApproval { approval } = event
+                && approval.status == BotApprovalStatus::PendingBot
+            {
+                approval_tx.try_send(approval).expect("approval event send");
+            }
+        }),
+    });
+
+    let bot = service
+        .create_bot(CreateBotRequest {
+            name: "gated-worker-bot".to_string(),
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            // workspace gate is `bot_triage` by default: requests park.
+            approval_policy: BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("create bot");
+
+    let requested_dir = tempfile::tempdir().expect("requested dir");
+    let requested = requested_dir.path().to_path_buf();
+    let canonical = std::fs::canonicalize(&requested).expect("canonical requested dir");
+
+    let delegates = service.delegates();
+    let requested_str = requested.display().to_string();
+    let delegate_status = |agent_id: &str, status: BotDelegateStatus| {
+        let db = db.clone();
+        let id = agent_id.to_string();
+        async move {
+            db.get_bot_delegate(&id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|worker| worker.status == status)
+        }
+    };
+
+    // 1. Approved: spawn returns while the workspace gate is still pending and
+    // the runner only ever starts after the approval lands.
+    let approved_worker =
+        spawn_gated_worker(&delegates, &bot.id, "approved-worker", &requested_str).await;
+    let approved_req = workspace_request(&approval_rx, &approved_worker.agent_id).await;
+    assert_eq!(approved_req.status, BotApprovalStatus::PendingBot);
+    assert_eq!(approved_req.requester_kind, "delegate");
+    assert_eq!(
+        approved_req.subject,
+        canonical.display().to_string(),
+        "the gate subject must be the canonical directory"
+    );
+    assert!(
+        writable_grants.lock().expect("grants").is_empty(),
+        "runner must not start before the workspace approval"
+    );
+
+    service
+        .resolve_approval_by_user(&bot.id, &approved_req.request_id, true, None)
+        .await
+        .expect("user approve workspace grant");
+
+    wait_until(|| {
+        let grants = writable_grants.clone();
+        async move { !grants.lock().expect("grants").is_empty() }
+    })
+    .await;
+    let snapshots = writable_grants.lock().expect("grants").clone();
+    assert!(
+        snapshots[0].contains(&canonical),
+        "approved canonical dir must be writable in the runner's grants: {snapshots:?}"
+    );
+    wait_until(|| delegate_status(&approved_worker.agent_id, BotDelegateStatus::Completed)).await;
+
+    // 2. Denied: the runner is never invoked and the worker fails with the reason.
+    let denied_worker =
+        spawn_gated_worker(&delegates, &bot.id, "denied-worker", &requested_str).await;
+    let denied_req = workspace_request(&approval_rx, &denied_worker.agent_id).await;
+    service
+        .resolve_approval_by_user(
+            &bot.id,
+            &denied_req.request_id,
+            false,
+            Some("no extra trees".to_string()),
+        )
+        .await
+        .expect("user deny workspace grant");
+
+    wait_until(|| delegate_status(&denied_worker.agent_id, BotDelegateStatus::Failed)).await;
+    assert_eq!(
+        writable_grants.lock().expect("grants").len(),
+        1,
+        "a denied workspace request must never reach the runner"
+    );
+    let denied_row = db
+        .get_bot_delegate(&denied_worker.agent_id)
+        .await
+        .expect("get delegate")
+        .expect("delegate row");
+    assert!(
+        denied_row
+            .last_output
+            .as_deref()
+            .unwrap_or_default()
+            .contains("denied"),
+        "failed launch must carry the denial reason"
+    );
+
+    // 3. Stopped mid-wait: the runner is never invoked, the pending request is
+    // denied with the stopped note, and nothing stays parked.
+    let stopped_worker =
+        spawn_gated_worker(&delegates, &bot.id, "stopped-worker", &requested_str).await;
+    let stopped_req = workspace_request(&approval_rx, &stopped_worker.agent_id).await;
+    service
+        .delegates()
+        .stop(&bot.id, &stopped_worker.agent_id)
+        .await
+        .expect("stop while awaiting workspace approval");
+
+    wait_until(|| delegate_status(&stopped_worker.agent_id, BotDelegateStatus::Stopped)).await;
+    assert_eq!(
+        writable_grants.lock().expect("grants").len(),
+        1,
+        "a stopped worker's pending request must never reach the runner"
+    );
+    let stopped_req_row = db
+        .get_bot_approval(&stopped_req.request_id)
+        .await
+        .expect("get approval")
+        .expect("approval row");
+    assert_eq!(stopped_req_row.status, BotApprovalStatus::Denied);
+    assert_eq!(
+        stopped_req_row.decision_note.as_deref(),
+        Some("worker stopped while awaiting approval")
+    );
+    assert!(
+        !service.approvals().is_parked(&stopped_req.request_id),
+        "no parked request may be left after a stop"
     );
 }

@@ -2617,30 +2617,6 @@ pub struct LocalUrlMapResponse {
     pub mapped_url: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{NullableStringPatch, SessionPatch};
-
-    fn reasoning_effort(body: &str) -> Option<NullableStringPatch> {
-        serde_json::from_str::<SessionPatch>(body)
-            .expect("patch parses")
-            .reasoning_effort
-    }
-
-    #[test]
-    fn update_session_reasoning_effort_keeps_absent_null_and_value_apart() {
-        assert!(reasoning_effort("{}").is_none());
-        assert!(matches!(
-            reasoning_effort(r#"{"reasoningEffort":null}"#),
-            Some(NullableStringPatch::Null)
-        ));
-        assert!(matches!(
-            reasoning_effort(r#"{"reasoningEffort":"high"}"#),
-            Some(NullableStringPatch::Set(value)) if value == "high"
-        ));
-    }
-}
-
 /// A tunnel's registration.
 #[derive(Debug, serde::Serialize, serde::Deserialize, skyzen::ToSchema)]
 pub struct TunnelRegisterRequest {
@@ -2844,4 +2820,28 @@ pub enum UiAnswerInputError {
     /// A secret question was answered with a selection.
     #[error("a secret question takes the value as text, not a selection")]
     SelectedSecret,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NullableStringPatch, SessionPatch};
+
+    fn reasoning_effort(body: &str) -> Option<NullableStringPatch> {
+        serde_json::from_str::<SessionPatch>(body)
+            .expect("patch parses")
+            .reasoning_effort
+    }
+
+    #[test]
+    fn update_session_reasoning_effort_keeps_absent_null_and_value_apart() {
+        assert!(reasoning_effort("{}").is_none());
+        assert!(matches!(
+            reasoning_effort(r#"{"reasoningEffort":null}"#),
+            Some(NullableStringPatch::Null)
+        ));
+        assert!(matches!(
+            reasoning_effort(r#"{"reasoningEffort":"high"}"#),
+            Some(NullableStringPatch::Set(value)) if value == "high"
+        ));
+    }
 }
