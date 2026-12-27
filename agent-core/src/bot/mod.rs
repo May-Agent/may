@@ -26,8 +26,8 @@ pub use memory::{
     BOT_MEMORY_INDEX_CONTENT, BOT_MEMORY_INDEX_SOURCE, BotMemoryCuratorQueue, BotMemoryError,
     BotMemoryRag, ConfinedShellCuratorSession, CuratorFactory, CuratorSession, RecalledMemoryHit,
     ResolvedFactSource, blake3_hex, bot_memory_collection, commit_memory_staging_sync,
-    ensure_bot_memory_initialized, list_memory_commits_sync, normalize_leaf_path,
-    publish_staging_atomically, read_memory_tree, recall_leaf, record_leaf_seen,
+    drain_memory_index, ensure_bot_memory_initialized, list_memory_commits_sync,
+    normalize_leaf_path, read_memory_tree, recall_leaf, record_leaf_seen,
     render_hierarchical_memory_index, reset_seen_window, resolve_store_fact_source,
     run_one_store_fact, verify_memory_tree,
 };

@@ -25,6 +25,7 @@ use serde::Deserialize;
 
 use super::approvals::{BotApprovalRouter, BotEventPublishFn, BotWakeFn};
 use super::delegates::{BotDelegateManager, DelegateSpawnSpec};
+use super::journal::SharedJournal;
 use super::memory::{
     BotMemoryCuratorQueue, recall_leaf, record_leaf_seen, resolve_store_fact_source,
 };
@@ -337,17 +338,39 @@ struct StoreFactTemplate<'a> {
     source_time: &'a str,
 }
 
+/// The exact text a `store_fact` call's recorded [`ToolResult`] carries —
+/// shared by the live call and by recovery replaying a durably enqueued fact.
+///
+/// # Panics
+/// Panics if the compiled Askama template fails to render.
+#[must_use]
+pub(crate) fn store_fact_result_text(
+    queue_id: i64,
+    source_agent: &str,
+    source_time: &str,
+) -> String {
+    StoreFactTemplate {
+        queue_id,
+        source_agent,
+        source_time,
+    }
+    .render()
+    .expect("store_fact template must render")
+}
+
 /// Enqueues a fact curation request onto the bot's serial FIFO curator queue.
 #[derive(Debug, Clone)]
 pub struct StoreFactTool {
     ctx: BotToolContext,
+    journal: SharedJournal,
 }
 
 impl StoreFactTool {
-    /// Creates a `store_fact` tool bound to `ctx`.
+    /// Creates a `store_fact` tool bound to `ctx` and the batch `journal`
+    /// assigning its operation id.
     #[must_use]
-    pub const fn new(ctx: BotToolContext) -> Self {
-        Self { ctx }
+    pub(super) const fn new(ctx: BotToolContext, journal: SharedJournal) -> Self {
+        Self { ctx, journal }
     }
 }
 
@@ -366,11 +389,21 @@ impl Tool for StoreFactTool {
     type Res = ToolResult;
     type Error = BotToolError;
 
-    async fn call(
-        &self,
-        args: Self::Arguments,
-        _cx: ToolContext,
-    ) -> Result<Self::Res, Self::Error> {
+    async fn call(&self, args: Self::Arguments, cx: ToolContext) -> Result<Self::Res, Self::Error> {
+        // The journal call id for this very dispatch: read before any await
+        // so a parallel call reusing the provider id cannot race the pop.
+        let provider_call_id = cx.identity().map(|id| id.call().as_str().to_string());
+        let operation_id = provider_call_id
+            .as_deref()
+            .and_then(|id| {
+                self.journal
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref()?.active_call_id(id).map(str::to_string))
+            })
+            .ok_or_else(|| {
+                BotToolError::Invalid("store_fact call has no journaled operation id".to_string())
+            })?;
         let fact = args.fact.trim();
         if fact.is_empty() {
             return Err(BotToolError::Invalid(
@@ -392,22 +425,19 @@ impl Tool for StoreFactTool {
             .db
             .enqueue_bot_store_fact(
                 &self.ctx.bot_id,
+                &operation_id,
                 fact,
                 &resolved.source_time,
-                args.source_agent.as_deref(),
+                Some(&resolved.source_agent),
             )
             .await?;
         self.ctx.curator.wake();
 
-        Ok(ToolResult::text(
-            StoreFactTemplate {
-                queue_id: row.id,
-                source_agent: &resolved.source_agent,
-                source_time: &resolved.source_time,
-            }
-            .render()
-            .expect("store_fact template must render"),
-        ))
+        Ok(ToolResult::text(store_fact_result_text(
+            row.id,
+            &resolved.source_agent,
+            &resolved.source_time,
+        )))
     }
 }
 

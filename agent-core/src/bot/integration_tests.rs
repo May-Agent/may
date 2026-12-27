@@ -955,13 +955,15 @@ async fn bot_memory_curator_warm_retry_cjk_provenance_and_dedup_rag() {
             persona: None,
             model: None,
             profile_id: None,
-            enabled: true,
+            enabled: false,
             approval_policy: BotApprovalPolicy::default(),
         })
         .await
         .expect("create bot");
 
     // Enqueue CJK user message into bot_inbox (covering Chinese, Japanese, Korean).
+    // The bot stays disabled: this test drives `run_one_store_fact` directly
+    // and must not race a live background queue over the same rows.
     let inbox_row = db
         .enqueue_bot_inbox(NewBotInboxEntry {
             bot_id: &bot.id,
@@ -980,40 +982,40 @@ async fn bot_memory_curator_warm_retry_cjk_provenance_and_dedup_rag() {
     let curator = ScriptedCuratorFactory {
         fail_first_invariant: true,
     };
-    let mut hashes = std::collections::HashMap::new();
-    assert!(
-        crate::bot::run_one_store_fact(
-            &db,
+    let bogus = db
+        .enqueue_bot_store_fact(
             &bot.id,
-            &bot.agent_id,
-            &paths,
+            "may_bogus_1",
             "bogus fact",
             "1999-01-01T00:00:00Z",
             None,
-            &curator,
-            &rag,
-            &mut hashes,
         )
         .await
-        .is_err(),
+        .expect("enqueue bogus fact");
+    assert!(
+        crate::bot::run_one_store_fact(&db, &bot.agent_id, &paths, &bogus, &curator)
+            .await
+            .is_err(),
         "unknown source_time must fail fast"
     );
 
     // 2. Valid source_time -> warm curator fails invariant on attempt 1, fixes on retry, commits to memory.git, publishes atomically, and indexes leaf in repo-search!
-    let sha1 = crate::bot::run_one_store_fact(
-        &db,
-        &bot.id,
-        &bot.agent_id,
-        &paths,
-        "User likes spicy Sichuan hotpot (麻辣烫), Japanese sushi (寿司), and Korean bibimbap (비빔밥)",
-        &inbox_row.ts_utc,
-        None,
-        &curator,
-        &rag,
-        &mut hashes,
-    )
-    .await
-    .expect("first curation succeeds after warm invariant retry");
+    let item1 = db
+        .enqueue_bot_store_fact(
+            &bot.id,
+            "may_1_1",
+            "User likes spicy Sichuan hotpot (麻辣烫), Japanese sushi (寿司), and Korean bibimbap (비빔밥)",
+            &inbox_row.ts_utc,
+            None,
+        )
+        .await
+        .expect("enqueue fact 1");
+    let sha1 = crate::bot::run_one_store_fact(&db, &bot.agent_id, &paths, &item1, &curator)
+        .await
+        .expect("first curation succeeds after warm invariant retry");
+    crate::bot::drain_memory_index(&db, &bot.id, &paths, &rag)
+        .await
+        .expect("index drain");
 
     // Verify 1 commit in memory.git containing verbatim quote + source_agent + source_time!
     let commits = service
@@ -1024,6 +1026,15 @@ async fn bot_memory_curator_warm_retry_cjk_provenance_and_dedup_rag() {
     assert_eq!(commits[0].sha, sha1);
     assert!(commits[0].message.contains(&inbox_row.ts_utc));
     assert!(commits[0].message.contains("麻辣烫, 寿司, and 비빔밥"));
+    assert_eq!(
+        commits[0]
+            .message
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty()),
+        Some("May-Operation: may_1_1"),
+        "commit trailer must carry the store_fact journal operation id"
+    );
 
     // Verify leaf-only recall(path) normalizes `preference/food` -> `preference/food.md` and rejects MEMORY.md/traversal!
     let (norm, content, _hash) = crate::bot::recall_leaf(&paths.memory_dir(), "preference/food")
@@ -1080,20 +1091,22 @@ async fn bot_memory_curator_warm_retry_cjk_provenance_and_dedup_rag() {
     let curator_ok = ScriptedCuratorFactory {
         fail_first_invariant: false,
     };
-    let _sha2 = crate::bot::run_one_store_fact(
-        &db,
-        &bot.id,
-        &bot.agent_id,
-        &paths,
-        "Updated food preference to tonkotsu ramen (拉面 / ラーメン / 라면)",
-        &inbox_row2.ts_utc,
-        None,
-        &curator_ok,
-        &rag,
-        &mut hashes,
-    )
-    .await
-    .expect("second curation");
+    let item2 = db
+        .enqueue_bot_store_fact(
+            &bot.id,
+            "may_1_2",
+            "Updated food preference to tonkotsu ramen (拉面 / ラーメン / 라면)",
+            &inbox_row2.ts_utc,
+            None,
+        )
+        .await
+        .expect("enqueue fact 2");
+    let _sha2 = crate::bot::run_one_store_fact(&db, &bot.agent_id, &paths, &item2, &curator_ok)
+        .await
+        .expect("second curation");
+    crate::bot::drain_memory_index(&db, &bot.id, &paths, &rag)
+        .await
+        .expect("index drain 2");
 
     let hit3 = rag
         .recall_for_event(&bot.id, "ramen", &paths.memory_dir(), &mut ledger, 5)
@@ -2450,4 +2463,265 @@ async fn bot_mid_run_message_drives_recovery_and_fresh_batch() {
         "the mid-run message must be answered in its own fresh batch"
     );
     service.shutdown().await;
+}
+
+/// A real `store_fact` call's journaled operation id lands verbatim as the
+/// `May-Operation:` trailer of its `memory.git` provenance commit.
+#[tokio::test]
+async fn bot_store_fact_journal_id_lands_in_commit_trailer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = ChatDb::open(&dir.path().join("history.db"))
+        .await
+        .expect("db");
+
+    let (llm, requests) = ScriptedBotLlm::new(vec![
+        vec![Event::ToolCall(ToolCall::new(
+            "call-sf-1",
+            "store_fact",
+            serde_json::json!({
+                "fact": "User likes Sichuan hotpot (麻辣烫), sushi (寿司) and bibimbap (비빔밥)",
+                "source_time": "2026-06-20T09:00:00Z",
+            }),
+        ))],
+        vec![Event::Text("fact queued".to_string())],
+    ]);
+    let service = new_test_service(db.clone(), dir.path(), llm);
+    let bot = service
+        .create_bot(CreateBotRequest {
+            name: "memory-bot".to_string(),
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("create bot");
+    // Fixed-timestamp user message so the scripted source_time resolves.
+    let t0: jiff::Timestamp = "2026-06-20T09:00:00Z".parse().expect("ts");
+    let inbox = db
+        .enqueue_bot_inbox_at(
+            NewBotInboxEntry {
+                bot_id: &bot.id,
+                kind: BotInboxKind::UserMessage,
+                sender_id: Some("user"),
+                sender_name: Some("Lexo"),
+                body: "I love Sichuan hotpot 麻辣烫, sushi 寿司 and bibimbap 비빔밥",
+                meta_json: None,
+            },
+            t0,
+        )
+        .await
+        .expect("enqueue user message");
+    service.wake_bot(&bot.id);
+
+    // Wait until the journaled store_fact op landed with its recorded result.
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        let batch = inbox.id;
+        async move {
+            db.bot_operations(&id, batch)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|op| op.name == "store_fact" && op.result_json.is_some())
+        }
+    })
+    .await;
+    let paths = MayHomePaths::new(dir.path().to_path_buf()).bot_paths(&bot.id);
+    let git_dir = paths.memory_git_dir();
+
+    // The journaled call id (may_<batch>_<seq>) is the commit trailer.
+    let ops = db
+        .bot_operations(&bot.id, inbox.id)
+        .await
+        .expect("operations");
+    let sf = ops
+        .iter()
+        .find(|op| op.name == "store_fact")
+        .expect("journaled store_fact op");
+    // The commit lands in memory.git before the durable finish flips the
+    // queue row — wait for the acknowledgement, not only the commit.
+    let op_id = sf.call_id.clone();
+    let bot_id2 = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id2.clone();
+        let op = op_id.clone();
+        async move {
+            db.bot_fact_operation(&id, &op)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == "done")
+        }
+    })
+    .await;
+    let commits = crate::bot::list_memory_commits_sync(&git_dir, 10).expect("commits");
+    assert_eq!(commits.len(), 1);
+    assert_eq!(
+        commits[0]
+            .message
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty()),
+        Some(format!("May-Operation: {}", sf.call_id).as_str()),
+        "the commit trailer must name the journaled operation id"
+    );
+    let queued = db
+        .bot_fact_operation(&bot.id, &sf.call_id)
+        .await
+        .expect("mapping")
+        .expect("queue row");
+    assert_eq!(queued.status, "done");
+    assert_eq!(queued.commit_sha.as_deref(), Some(commits[0].sha.as_str()));
+    drop(requests);
+    service.shutdown().await;
+}
+
+/// A `store_fact` journaled but never result-finished while its enqueue had
+/// committed durably is *not* an unknown effect: recovery re-derives the
+/// recorded result from the fact-operations mapping, the batch completes
+/// without an uncertainty notice, and no second queue row appears.
+#[tokio::test]
+async fn bot_store_fact_unfinished_op_resolves_from_durable_mapping() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = ChatDb::open(&dir.path().join("history.db"))
+        .await
+        .expect("db");
+
+    // Fail a batch so it stays active, then journal an unfinished store_fact
+    // call whose durable enqueue mapping already exists.
+    let (llm1, _requests1) = ScriptedBotLlm::new_fallible(vec![Err(TestLlmError)]);
+    let service = new_test_service(db.clone(), dir.path(), llm1);
+    let bot = service
+        .create_bot(CreateBotRequest {
+            name: "interrupted-sf".to_string(),
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("create bot");
+    let (_chat, inbox) = service
+        .send_user_message(&bot.id, "I love 麻辣烫")
+        .await
+        .expect("send user message");
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move { db.active_bot_batch(&id).await.ok().flatten().is_some() }
+    })
+    .await;
+    let active = db
+        .active_bot_batch(&bot.id)
+        .await
+        .expect("active")
+        .expect("batch");
+    // Stop the live loop before seeding: between the op insert and the
+    // durable mapping insert a running loop would observe an unknown op and
+    // terminalize the batch.
+    service.shutdown().await;
+    drop(service);
+    db.begin_bot_operation(
+        &bot.id,
+        active.batch_id,
+        "may_1_9",
+        "store_fact",
+        &serde_json::json!({
+            "fact": "User likes Sichuan hotpot (麻辣烫), sushi (寿司) and bibimbap (비빔밥)",
+            "source_time": inbox.ts_utc,
+        })
+        .to_string(),
+    )
+    .await
+    .expect("journal unfinished op");
+    let queued = db
+        .enqueue_bot_store_fact(
+            &bot.id,
+            "may_1_9",
+            "User likes Sichuan hotpot (麻辣烫), sushi (寿司) and bibimbap (비빔밥)",
+            &inbox.ts_utc,
+            None,
+        )
+        .await
+        .expect("durable enqueue");
+
+    let (llm2, _requests2) = ScriptedBotLlm::new(vec![vec![Event::Text("recovered".to_string())]]);
+    let restarted = new_test_service(db.clone(), dir.path(), llm2);
+    restarted.start_all().await.expect("start_all");
+
+    let bot_id = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id.clone();
+        async move { db.active_bot_batch(&id).await.ok().flatten().is_none() }
+    })
+    .await;
+
+    // The batch completed — no uncertainty notice, no replayed enqueue.
+    let messages = db.list_bot_chat_messages(&bot.id, 20).await.expect("chat");
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.content.contains("results are unknown")),
+        "a durably enqueued store_fact is not an unknown effect"
+    );
+    let ops = db
+        .bot_operations(&bot.id, active.batch_id)
+        .await
+        .expect("operations");
+    let sf = ops
+        .iter()
+        .find(|op| op.name == "store_fact")
+        .expect("store_fact op");
+    let result = sf.result_json.as_deref().expect("resolved result");
+    assert!(
+        result.contains("Queued fact curation"),
+        "the recorded result is re-derived from the mapping: {result}"
+    );
+    let row = db
+        .bot_fact_operation(&bot.id, "may_1_9")
+        .await
+        .expect("mapping")
+        .expect("row");
+    assert_eq!(row.id, queued.id, "no duplicate queue row");
+    assert_eq!(
+        row.fact,
+        "User likes Sichuan hotpot (麻辣烫), sushi (寿司) and bibimbap (비빔밥)"
+    );
+
+    // The single queued item commits once the curator drains it — wait for
+    // the durable acknowledgement, then check history once.
+    let bot_id3 = bot.id.clone();
+    wait_until(|| {
+        let db = db.clone();
+        let id = bot_id3.clone();
+        async move {
+            db.bot_fact_operation(&id, "may_1_9")
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == "done")
+        }
+    })
+    .await;
+    let paths = MayHomePaths::new(dir.path().to_path_buf()).bot_paths(&bot.id);
+    let git_dir = paths.memory_git_dir();
+    let commits = crate::bot::list_memory_commits_sync(&git_dir, 10).expect("commits");
+    assert_eq!(commits.len(), 1);
+    assert_eq!(
+        commits[0]
+            .message
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty()),
+        Some("May-Operation: may_1_9")
+    );
+    restarted.shutdown().await;
 }

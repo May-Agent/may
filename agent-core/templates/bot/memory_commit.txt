@@ -7,3 +7,5 @@ Source-Time: {{ source_time }}
 
 Verbatim-Quote:
 {{ verbatim_quote }}
+
+May-Operation: {{ operation_id }}

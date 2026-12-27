@@ -9,7 +9,7 @@ May Bots are resident, always-on personal bridge agents hosted by the daemon alo
   - `memory.staging/`: isolated staging working tree edited by the confined curator before invariant verification and atomic swap.
   - `memory.git/`: separated bare git repository (`--git-dir`/`--work-tree`) recording 1-to-1 provenance commits for every `store_fact`.
   - `delegates/<agent_id>/`: isolated working directory per delegated bash-first worker.
-- In `~/.may/history.db`: `bots`, `bot_inbox`, `bot_chat_messages`, `bot_trace_entries`, `bot_context_snapshots`, `bot_active_batches`, `bot_operations`, `bot_delegates`, `bot_delegate_messages`, `bot_supervised_sessions`, `bot_approvals`, `bot_schedules`, and `bot_store_fact_queue`.
+- In `~/.may/history.db`: `bots`, `bot_inbox`, `bot_chat_messages`, `bot_trace_entries`, `bot_context_snapshots`, `bot_active_batches`, `bot_operations`, `bot_delegates`, `bot_delegate_messages`, `bot_supervised_sessions`, `bot_approvals`, `bot_schedules`, `bot_store_fact_queue`, `bot_fact_operations`, and `bot_memory_index`.
 
 ## Event-driven inbox and timestamps
 
@@ -23,7 +23,7 @@ May Bots are resident, always-on personal bridge agents hosted by the daemon alo
 Bots never register `terminal` or `monitor`. Their narrow native toolset consists solely of:
 
 - `send_message(to, message)`: `"user"`, a session (by id or title), a delegated worker (steering if running or resuming from checkpoint), or another bot.
-- `store_fact(fact, source_time, source_agent?)`: validates `(source_agent, source_time)` against `bot_inbox`, `bot_delegate_messages`, or a supervised session's `messages` (failing fast on unknown or unauthorized citations) and enqueues onto the per-bot serial FIFO curator queue.
+- `store_fact(fact, source_time, source_agent?)`: validates `(source_agent, source_time)` against `bot_inbox`, `bot_delegate_messages`, or a supervised session's `messages` (failing fast on unknown or unauthorized citations) and enqueues onto the per-bot serial FIFO curator queue, binding the row to the call's journaled operation id in `bot_fact_operations`. A call interrupted after its enqueue but before its result was recorded is recovered from that mapping, never re-enqueued or flagged uncertain.
 - `recall(path)`: reads a concrete leaf `.md` file under `memory/` (`preference/food` normalizes to `preference/food.md`), rejecting empty, directory, traversal, and `MEMORY.md` paths.
 - `delegate_agent` / `stop_agent` / `resume_agent`: asynchronously spawns, checkpoints/stops, and resumes bash-first delegated workers under a dedicated **delegated-worker authority level**. Top-level workers run in their own directories. Additional `worktrees` passed at spawn are requests, not grants: each goes through the live `workspace` gate policy at launch (and resume) and is granted only on approval; a denied or stopped wait ends the worker before it runs.
 - `read_agent(target, tail?)`: inspects live status, elapsed time, token usage, active command, and UTC-timestamped transcript entries of a delegated worker or session.
@@ -34,8 +34,8 @@ Bots never register `terminal` or `monitor`. Their narrow native toolset consist
 ## Hierarchical memory, curator, and hybrid RAG
 
 - All `MEMORY.md` files render into a resident `ExternalSlot` (`tag::BOT_MEMORY_INDEX`) updated via `Context::update_live` (`LiveContent`) so warm prompt caches stay intact until reassembly.
-- `store_fact` runs serially in FIFO order (`1 store_fact = 1 curator run = 1 memory.git commit`) inside a confined bash-first curator over `memory.staging/` (no network, no `unsafe`), verified by Rust structural invariants (`verify_memory_tree`) with warm retry feedback before committing and atomically publishing to `memory/`.
-- Leaf `.md` files (never `MEMORY.md`) sync incrementally into `repo-search` collection `may-bot-memory-<bot_id>` (`WireMode::Hybrid`). `<memory-recall>` injects at turn tail and deduplicates against `SeenMemoryLedger` (`blake3` hashes persisted with `bot_context_snapshots`), suppressing duplicates in the uncompacted window, re-injecting with `[UPDATED]` when a leaf's hash changes, and resetting on compaction.
+- `store_fact` runs serially in FIFO order (`1 store_fact = 1 curator run = 1 memory.git commit`) inside a confined bash-first curator over `memory.staging/` (no network, no `unsafe`), verified by Rust structural invariants (`verify_memory_tree`) with warm retry feedback before committing. Every commit carries the call's operation id as a `May-Operation:` trailer: a retry that finds the item's commit already at HEAD republishes it instead of curating or committing again. Publication checks the committed Git tree out into a fresh sibling and swaps it with `memory/` in one atomic rename exchange — the writable staging sandbox is never published, and no reader ever hits a missing `memory/` path gap. The queue row and the desired leaf manifest (`bot_memory_index`) are acknowledged in one transaction, so an unacknowledged commit keeps the FIFO head pending until the retry finishes it.
+- Leaf `.md` files (never `MEMORY.md`) are applied into `repo-search` collection `may-bot-memory-<bot_id>` (`WireMode::Hybrid`) by a separate worker draining `bot_memory_index` — upserts for recorded hashes, deletes for tombstones — under its own per-bot lock with timed retries, so a down backend never blocks new facts and unacknowledged rows survive restarts. `<memory-recall>` injects at turn tail and deduplicates against `SeenMemoryLedger` (`blake3` hashes persisted with `bot_context_snapshots`), suppressing duplicates in the uncompacted window, re-injecting with `[UPDATED]` when a leaf's hash changes, and resetting on compaction.
 
 ## API and clients
 
