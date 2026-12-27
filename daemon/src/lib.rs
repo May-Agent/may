@@ -532,7 +532,7 @@ impl TcpListeners {
         state: &Arc<state::DaemonState>,
     ) -> anyhow::Result<SocketAddr> {
         let mut inner = self.inner.lock().await;
-        let addr = match port.or(state.config_snapshot().daemon.port) {
+        let addr = match port.or_else(|| state.config_snapshot().daemon.port) {
             Some(port) => SocketAddr::from(([127, 0, 0, 1], port)),
             None => {
                 if let Some(addr) = inner.local {

@@ -71,7 +71,7 @@ impl DaemonTrumanExecutor {
         let model_str = truman.model.to_string();
         let effort = truman
             .effort
-            .or(self.state.config_snapshot().experimental.truman_effort)
+            .or_else(|| self.state.config_snapshot().experimental.truman_effort)
             .unwrap_or(may_protocol::truman::DEFAULT_TRUMAN_EFFORT);
         let effort = may_protocol::model_selector::reasoning_effort_label(effort);
 

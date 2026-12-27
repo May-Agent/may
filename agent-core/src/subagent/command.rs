@@ -413,7 +413,7 @@ impl<LLM: LanguageModel + Clone + Sync + 'static> SubagentCommand<LLM> {
                     .as_ref()
                     .map(|shell| shell.working_dir().as_path())
             })
-            .unwrap_or(&self.settings().base_dir)
+            .unwrap_or_else(|| &self.settings().base_dir)
     }
 
     fn lookup<'a>(&'a self, caller: Option<&'a Path>) -> SubagentLookup<'a> {

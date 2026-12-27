@@ -539,31 +539,6 @@ impl SessionRuntimeSummary {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{SessionPlanState, SessionRuntimeState, SessionRuntimeSummary};
-
-    #[test]
-    fn an_idle_draft_session_admits_a_request_but_blocks_auto_archive() {
-        let summary = SessionRuntimeSummary {
-            plan_state: SessionPlanState::Draft,
-            ..SessionRuntimeSummary::default()
-        };
-        assert!(summary.admits_new_request());
-        assert!(summary.blocks_auto_archive());
-    }
-
-    #[test]
-    fn a_running_session_admits_no_request_and_blocks_auto_archive() {
-        let summary = SessionRuntimeSummary {
-            state: SessionRuntimeState::Running,
-            ..SessionRuntimeSummary::default()
-        };
-        assert!(!summary.admits_new_request());
-        assert!(summary.blocks_auto_archive());
-    }
-}
-
 /// Persisted attachment shape for pending user messages.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, skyzen::ToSchema,
@@ -676,5 +651,30 @@ impl PersistedPermissionRequestPayload {
             reading,
             interpreter: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SessionPlanState, SessionRuntimeState, SessionRuntimeSummary};
+
+    #[test]
+    fn an_idle_draft_session_admits_a_request_but_blocks_auto_archive() {
+        let summary = SessionRuntimeSummary {
+            plan_state: SessionPlanState::Draft,
+            ..SessionRuntimeSummary::default()
+        };
+        assert!(summary.admits_new_request());
+        assert!(summary.blocks_auto_archive());
+    }
+
+    #[test]
+    fn a_running_session_admits_no_request_and_blocks_auto_archive() {
+        let summary = SessionRuntimeSummary {
+            state: SessionRuntimeState::Running,
+            ..SessionRuntimeSummary::default()
+        };
+        assert!(!summary.admits_new_request());
+        assert!(summary.blocks_auto_archive());
     }
 }

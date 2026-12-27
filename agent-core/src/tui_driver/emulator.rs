@@ -1428,7 +1428,7 @@ impl TerminalEmulator {
 
     /// Number of primary-screen lines currently stored in scrollback.
     #[must_use]
-    pub fn scrollback_len(&self) -> usize {
+    pub const fn scrollback_len(&self) -> usize {
         self.state.scrollback.len()
     }
 

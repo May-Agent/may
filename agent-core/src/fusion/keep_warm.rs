@@ -89,8 +89,8 @@ pub fn evaluate_fusion_pair_activity(
         );
     };
 
-    let lead_active_within_grace = if lead_running {
-        lead_oldest_approval_ms.map_or_else(
+    let lead_active_within_grace = lead_running
+        && lead_oldest_approval_ms.map_or_else(
             || {
                 unpaused_active = true;
                 true
@@ -104,13 +104,10 @@ pub fn evaluate_fusion_pair_activity(
                     false
                 }
             },
-        )
-    } else {
-        false
-    };
+        );
 
-    let sidekick_active_within_grace = if sidekick_running {
-        sidekick_oldest_approval_ms.map_or_else(
+    let sidekick_active_within_grace = sidekick_running
+        && sidekick_oldest_approval_ms.map_or_else(
             || {
                 unpaused_active = true;
                 true
@@ -124,13 +121,11 @@ pub fn evaluate_fusion_pair_activity(
                     false
                 }
             },
-        )
-    } else {
-        false
-    };
+        );
 
-    let open_ask_user_within_grace = if !lead_running && !sidekick_running {
-        open_ask_user_newest_ms.is_some_and(|created_ms| {
+    let open_ask_user_within_grace = !lead_running
+        && !sidekick_running
+        && open_ask_user_newest_ms.is_some_and(|created_ms| {
             let age = now_ms.saturating_sub(created_ms);
             if age < grace_ms {
                 record_grace(grace_ms.saturating_sub(age));
@@ -138,10 +133,7 @@ pub fn evaluate_fusion_pair_activity(
             } else {
                 false
             }
-        })
-    } else {
-        false
-    };
+        });
 
     let grace_expires_in = if !either_has_running_job && !unpaused_active {
         max_grace_remaining_ms
