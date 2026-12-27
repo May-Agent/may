@@ -90,6 +90,11 @@ impl ScriptedModel {
         }
     }
 
+    /// Every request body the server received, in arrival order.
+    pub(super) async fn requests(&self) -> Vec<String> {
+        self.traffic.lock().await.requests.clone()
+    }
+
     pub(super) async fn last_request(&self) -> String {
         self.traffic
             .lock()

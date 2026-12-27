@@ -1870,11 +1870,11 @@ async fn bot_interrupted_batch_terminalizes_once_with_notice() {
         .await
         .expect("active")
         .expect("batch");
+    service.shutdown().await;
+    drop(service);
     db.begin_bot_operation(&bot.id, active.batch_id, "may_1_9", "create_session", "{}")
         .await
         .expect("journal unfinished op");
-    service.shutdown().await;
-    drop(service);
 
     // Fresh service with a recording session bridge and an empty script:
     // recovery must terminalize without ever calling the model.
@@ -2322,6 +2322,8 @@ async fn bot_corrupt_operation_journal_fails_closed() {
         .expect("active")
         .expect("batch")
         .batch_id;
+    service.shutdown().await;
+    drop(service);
     // A row whose args JSON does not decode, finished so it enters the parse.
     db.begin_bot_operation(&bot.id, batch_id, "may_1_1", "send_message", "{not json")
         .await
@@ -2329,8 +2331,6 @@ async fn bot_corrupt_operation_journal_fails_closed() {
     db.finish_bot_operation(&bot.id, batch_id, "may_1_1", "{\"text\":\"done\"}")
         .await
         .expect("finish op");
-    service.shutdown().await;
-    drop(service);
 
     let (llm2, requests2) =
         ScriptedBotLlm::new(vec![vec![Event::Text("never reached".to_string())]]);

@@ -293,26 +293,137 @@ impl SessionBridge for DaemonSessionBridge {
     }
 }
 
-/// Builds the production [`BashDelegateRunner`] wired to `models`.
-#[must_use]
-pub fn build_daemon_delegate_runner(
-    db: crate::db::ChatDb,
-    may_dir: PathBuf,
-    tool_distribution: Arc<ToolDistribution>,
-    models: DaemonBotModelFactory,
-) -> Arc<dyn crate::bot::DelegateRunner> {
-    let db_for_model = db.clone();
-    Arc::new(BashDelegateRunner::new(
-        db,
-        may_dir,
-        tool_distribution,
-        move |bot_id: &str| {
-            let db = db_for_model.clone();
-            let models = models.clone();
-            let bot_id = bot_id.to_string();
-            Box::pin(async move { models.resolve_for_bot_id(&db, &bot_id).await })
+/// Everything the delegate config factory needs beyond the per-launch
+/// [`DelegateConfigInput`]: the daemon's own shared handles, so a worker's
+/// [`crate::agent::MayAgentConfig`] is built exactly the way a session's is,
+/// without a fake session.
+#[derive(Clone)]
+pub struct DelegateConfig {
+    /// Chat database.
+    pub db: crate::db::ChatDb,
+    /// `~/.may`.
+    pub may_dir: PathBuf,
+    /// The daemon's live configuration.
+    pub config: Arc<ArcSwap<MayConfig>>,
+    /// Cloud-pushed provider instances.
+    pub pushed_providers: PushedProviders,
+    /// Session-scoped permission approver; a worker binds it for attribution
+    /// and never lets an escalation fall through to a user prompt.
+    pub permission_approver: crate::agent::PermissionApprover,
+    /// Daemon live limits.
+    pub limits: crate::agent::LiveLimits,
+    /// Connectivity monitor.
+    pub connectivity: aither_connectivity::Connectivity,
+    /// Machine-wide jobserver pool.
+    pub job_server: crate::jobserver::JobServer,
+    /// Prepared tool environments cache.
+    pub tool_environments: crate::agent::ToolEnvironmentCache,
+    /// Trusted baseline tool distribution.
+    pub tool_distribution: Arc<ToolDistribution>,
+    /// Shared services (repo search, forge auth, signers).
+    pub services: crate::terminal_commands::SharedServices,
+    /// Browser broker, when the daemon's browser service is enabled.
+    pub browser_broker: Option<crate::agent::browser_tool::BrowserBroker>,
+}
+
+impl std::fmt::Debug for DelegateConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DelegateConfig").finish_non_exhaustive()
+    }
+}
+
+/// Builds a worker's [`crate::agent::MayAgentConfig`] through the same
+/// `session_config` resolution a session uses — session-only brokers stay
+/// `None`, and the worker id stands in for the session id so approvals and
+/// workspaces attribute to it.
+async fn delegate_may_config(
+    deps: &DelegateConfig,
+    input: crate::bot::DelegateConfigInput,
+) -> anyhow::Result<crate::agent::MayAgentConfig> {
+    let bot = deps.db.get_bot(&input.bot_id).await?;
+    let may_config = deps.config.load_full();
+    let model = bot
+        .as_ref()
+        .and_then(|bot| bot.model.clone())
+        .filter(|model| !model.trim().is_empty())
+        .or_else(|| resolve_default_model(&may_config, None))
+        .ok_or_else(|| anyhow::anyhow!("no model configured for delegated worker"))?;
+    let (ask_user_broker, _unused_queue) = crate::ask_user::channel();
+    Box::pin(crate::agent::MayAgent::session_config(
+        &may_config,
+        crate::agent::MayAgentSessionInput {
+            sandbox_dir: input.work_dir,
+            may_dir: deps.may_dir.clone(),
+            cwd: input.cwd,
+            session_id: crate::session::SessionId::from_string(input.agent_id.clone()),
+            workspace_request_broker: input.workspace_broker,
+            ask_user_broker,
+            db: deps.db.clone(),
+            model: &model,
+            pushed_providers: deps.pushed_providers.clone(),
+            reasoning_effort: None,
+            prompt_cache_epoch: 0,
+            profile_id: bot.as_ref().and_then(|bot| bot.profile_id.clone()),
+            permission_approver: Some(
+                deps.permission_approver
+                    .for_session(input.agent_id)
+                    .without_interactive_approval("delegated worker"),
+            ),
+            live_config: Some(deps.config.clone()),
+            agent_messaging: None,
+            profile_persona: None,
+            profile_memories: None,
+            memory_off: true,
+            non_interactive: false,
+            plan_state: crate::session::SessionPlanState::Disabled,
+            execution_mode: crate::session::ExecutionMode::Standard,
+            location: None,
+            task_broker: None,
+            session_prompts: None,
+            tunnel_broker: None,
+            browser_broker: may_config
+                .browser
+                .enabled
+                .then(|| deps.browser_broker.clone())
+                .flatten(),
+            acp_host: None,
+            #[cfg(target_os = "macos")]
+            computer: None,
+            register_skills_broker: None,
+            environment: crate::agent::AgentEnvironment::Local,
+            tool_distribution: deps.tool_distribution.clone(),
+            tool_environments: deps.tool_environments.clone(),
+            job_server: deps.job_server.clone(),
+            provider_attempt: 0,
+            subagent_tracker: None,
+            connectivity: deps.connectivity.clone(),
+            rules_import: None,
+            limits: deps.limits.clone(),
+            services: deps.services.clone(),
+            model_context_window: None,
+            sleep: None,
+            session_role: crate::fusion::SessionRole::Main,
+            truman_mode: None,
+            shared_grants: None,
+            shared_jobs: None,
+            tui_registry: None,
+            live_browser: None,
+            live_resource_providers: Vec::new(),
         },
     ))
+    .await
+    .map_err(anyhow::Error::from)
+}
+
+/// Builds the production [`BashDelegateRunner`] wired to `deps`: each worker
+/// launch resolves its [`crate::agent::MayAgentConfig`] from the deps plus the
+/// runner's [`DelegateConfigInput`].
+#[must_use]
+pub fn build_daemon_delegate_runner(deps: DelegateConfig) -> Arc<dyn crate::bot::DelegateRunner> {
+    Arc::new(BashDelegateRunner::new(deps.db.clone(), move |input| {
+        let deps = deps.clone();
+        Box::pin(async move { delegate_may_config(&deps, input).await })
+    }))
 }
 
 // ── REST API Handlers ───────────────────────────────────────────

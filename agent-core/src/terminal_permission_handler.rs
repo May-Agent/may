@@ -53,15 +53,53 @@ pub struct TerminalPermissionHandler {
     child_approvals: crate::subagent::ChildApprovals,
     runtime_service: Option<Arc<SessionRuntimeService>>,
     session_id: Option<String>,
-    /// Optional supervising May Bot routing `unsafe` and `ssh` approvals through `decide_approval`.
-    bot_route: Option<(
-        String,
-        crate::bot::BotApprovalRouter,
-        crate::harness::approval_pause::ApprovalPause,
-    )>,
+    /// Optional supervising May Bot routing `unsafe` and `ssh` approvals
+    /// through `decide_approval`, for the requester `route` names.
+    bot_route: Option<BotApprovalRoute>,
     network_policy: Arc<ArcSwap<Option<CompiledNetworkPolicy>>>,
     profile_id: Option<String>,
     source: NetworkAccessSource,
+}
+
+/// A supervising May Bot's approval route plus the pause its waits share.
+#[derive(Debug, Clone)]
+struct BotApprovalRoute {
+    route: crate::agent::publish_approval::BotPublishRoute,
+    pause: crate::harness::approval_pause::ApprovalPause,
+}
+
+impl BotApprovalRoute {
+    /// Puts `request` to the bot's `decide_approval` ledger under the gate.
+    async fn approve(
+        &self,
+        request: &ApprovalRequest,
+        gate: may_protocol::bot::BotApprovalGate,
+    ) -> Result<Approval, ApproverFailure> {
+        let subject = if gate == may_protocol::bot::BotApprovalGate::Ssh {
+            request
+                .reason()
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or_else(|| request.subject())
+        } else {
+            request.subject()
+        };
+        let call_id = request.call().map(|c| c.call().clone());
+        self.route
+            .router
+            .request(
+                &self.route.bot_id,
+                &self.route.requester_kind,
+                &self.route.requester_id,
+                gate,
+                subject,
+                request.reason(),
+                &self.pause,
+                call_id,
+            )
+            .await
+            .map(crate::bot::ApprovalOutcome::into_aither)
+            .map_err(ApproverFailure::new)
+    }
 }
 
 impl TerminalPermissionHandler {
@@ -97,14 +135,15 @@ impl TerminalPermissionHandler {
 
     /// Routes top-level `unsafe` and `ssh` escalations through a supervising
     /// May Bot's approval router instead of prompting the user directly.
+    /// `route` names the requester the bot's approval ledger records
+    /// (`"session"` for a supervised session, `"delegate"` for a worker).
     #[must_use]
     pub fn with_bot_route(
         mut self,
-        bot_id: String,
-        router: crate::bot::BotApprovalRouter,
+        route: crate::agent::publish_approval::BotPublishRoute,
         pause: crate::harness::approval_pause::ApprovalPause,
     ) -> Self {
-        self.bot_route = Some((bot_id, router, pause));
+        self.bot_route = Some(BotApprovalRoute { route, pause });
         self
     }
 
@@ -285,6 +324,12 @@ impl Approver for TerminalPermissionHandler {
         });
         match request.kind().as_str() {
             UNSANDBOXED_KIND if subagent => {
+                // Only a delegated worker's subagent parks on the bot: a
+                // supervised session's child keeps falling to its user.
+                let delegate_route = self
+                    .bot_route
+                    .as_ref()
+                    .filter(|route| route.route.requester_kind == "delegate");
                 // The parent agent decides first: the request parks until its
                 // `subagent approve`/`deny`, and only an approval reaches the
                 // session's user. A parent not watching gets the request as a
@@ -295,14 +340,39 @@ impl Approver for TerminalPermissionHandler {
                             self.child_approvals.alert_unwatched(&approval).await;
                         }
                         match decision.recv().await {
-                            Ok(Approval::Approved) | Err(_) => {}
+                            Ok(Approval::Approved) => {}
                             Ok(denied) => return Ok(denied),
+                            // A parent that disappeared mid-request is no
+                            // approval: a bot-routed worker's child denies
+                            // here, a session's child falls to the user.
+                            Err(_) if delegate_route.is_some() => {
+                                return Ok(Approval::Denied {
+                                    reason: "the parent agent stopped watching".to_string(),
+                                });
+                            }
+                            Err(_) => {}
                         }
                     }
-                    Err(error) => tracing::warn!(
-                        %error,
-                        "a subagent request could not be put to its parent"
-                    ),
+                    Err(error) => {
+                        if delegate_route.is_some() {
+                            return Ok(Approval::Denied {
+                                reason: "a delegated worker's subagent requires a parent decision"
+                                    .to_string(),
+                            });
+                        }
+                        tracing::warn!(
+                            %error,
+                            "a subagent request could not be put to its parent"
+                        );
+                    }
+                }
+                // Under a delegate route the supervising bot gates next: a
+                // worker's child never reaches an unbound user prompt, and a
+                // missing approver authorizes nothing.
+                if let Some(route) = delegate_route {
+                    return route
+                        .approve(&request, may_protocol::bot::BotApprovalGate::Unsafe)
+                        .await;
                 }
                 let approver = self
                     .subagent_approver
@@ -313,24 +383,10 @@ impl Approver for TerminalPermissionHandler {
                 }
             }
             UNSANDBOXED_KIND => {
-                if let Some((bot_id, router, pause)) = &self.bot_route {
-                    let requester = self.session_id.as_deref().unwrap_or("session");
-                    let subject = request.reason().unwrap_or("unsandboxed command");
-                    let call_id = request.call().map(|c| c.call().clone());
-                    return router
-                        .request(
-                            bot_id,
-                            "session",
-                            requester,
-                            may_protocol::bot::BotApprovalGate::Unsafe,
-                            subject,
-                            request.reason(),
-                            pause,
-                            call_id,
-                        )
-                        .await
-                        .map(crate::bot::ApprovalOutcome::into_aither)
-                        .map_err(ApproverFailure::new);
+                if let Some(route) = &self.bot_route {
+                    return route
+                        .approve(&request, may_protocol::bot::BotApprovalGate::Unsafe)
+                        .await;
                 }
                 match &self.approver {
                     Some(approver) => approver.approve(request).await,
@@ -342,23 +398,10 @@ impl Approver for TerminalPermissionHandler {
             }),
             SSH_KIND => {
                 let target = request.reason().unwrap_or_default();
-                if let Some((bot_id, router, pause)) = &self.bot_route {
-                    let requester = self.session_id.as_deref().unwrap_or("session");
-                    let call_id = request.call().map(|c| c.call().clone());
-                    return router
-                        .request(
-                            bot_id,
-                            "session",
-                            requester,
-                            may_protocol::bot::BotApprovalGate::Ssh,
-                            target,
-                            request.reason(),
-                            pause,
-                            call_id,
-                        )
-                        .await
-                        .map(crate::bot::ApprovalOutcome::into_aither)
-                        .map_err(ApproverFailure::new);
+                if let Some(route) = &self.bot_route {
+                    return route
+                        .approve(&request, may_protocol::bot::BotApprovalGate::Ssh)
+                        .await;
                 }
                 match self.authorize_server(target).await {
                     Ok(true) => Ok(Approval::Approved),

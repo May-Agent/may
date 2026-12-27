@@ -27,8 +27,8 @@ use aither_agent::{
 };
 use aither_core::LanguageModel;
 use aither_core::llm::Message;
-use aither_core::llm::model::Parameters;
-use aither_sandbox::{Grants, Interpreter};
+use aither_sandbox::Grants;
+use askama::Template;
 use may_db::{ChatDb, NewBotDelegate, NewBotInboxEntry};
 use may_harness::harness::approval_pause::ApprovalPause;
 use may_protocol::bot::{BotApprovalGate, BotDelegateStatus, BotDelegateSummary, BotInboxKind};
@@ -403,14 +403,35 @@ pub fn make_delegate_hooks(
     (hooks, pending_steers)
 }
 
-/// Production bash-first [`DelegateRunner`] that builds a sandboxed `Shell` +
-/// top-level delegated-worker IPC toolkit with all four permission gates routed
-/// through [`BotApprovalRouter`].
+/// The launch input a [`BashDelegateRunner`] hands its config factory.
+///
+/// The worker's identity, its launch-approved working set and the broker its
+/// `request_workspace` calls answer through the bot gate.
+#[derive(Debug)]
+pub struct DelegateConfigInput {
+    /// Owning bot id.
+    pub bot_id: String,
+    /// This delegated worker's agent id.
+    pub agent_id: String,
+    /// The worker's own working directory (its shell's sandbox root).
+    pub work_dir: PathBuf,
+    /// Launch-approved working cwd — the first approved worktree when present,
+    /// else `work_dir`; the issue store resolves here.
+    pub cwd: PathBuf,
+    /// Broker for the worker's `request_workspace` calls; the runner gates the
+    /// matching queue through [`BotApprovalRouter`].
+    pub workspace_broker: crate::workspace_request::WorkspaceRequestBroker,
+}
+
+/// Production bash-first [`DelegateRunner`].
+///
+/// Drives the shared [`MayAgent::delegate_execution`] assembly — the same
+/// sandbox, tools, network policy and command table a session gets — with
+/// every escalation routed through [`BotApprovalRouter`] under the
+/// `"delegate"` kind.
 pub struct BashDelegateRunner<F> {
     db: ChatDb,
-    may_dir: PathBuf,
-    tool_distribution: Arc<crate::tools::ToolDistribution>,
-    resolve_model: Arc<F>,
+    build_config: Arc<F>,
 }
 
 impl<F> std::fmt::Debug for BashDelegateRunner<F> {
@@ -419,34 +440,96 @@ impl<F> std::fmt::Debug for BashDelegateRunner<F> {
     }
 }
 
-impl<F, LLM> BashDelegateRunner<F>
+impl<F> BashDelegateRunner<F>
 where
-    LLM: LanguageModel + Clone + Sync + 'static,
-    F: Fn(&str) -> Pin<Box<dyn Future<Output = anyhow::Result<(LLM, Parameters)>> + Send>>
+    F: Fn(
+            DelegateConfigInput,
+        )
+            -> Pin<Box<dyn Future<Output = anyhow::Result<crate::agent::MayAgentConfig>> + Send>>
         + Send
         + Sync
         + 'static,
 {
-    /// Creates a bash-first delegated worker runner.
-    pub fn new(
-        db: ChatDb,
-        may_dir: PathBuf,
-        tool_distribution: Arc<crate::tools::ToolDistribution>,
-        resolve_model: F,
-    ) -> Self {
+    /// Creates a bash-first delegated worker runner: `build_config` supplies
+    /// the [`crate::agent::MayAgentConfig`] for one launch (model, SSH,
+    /// budgets, brokers — the session config shape with session-only handles
+    /// `None`).
+    pub fn new(db: ChatDb, build_config: F) -> Self {
         Self {
             db,
-            may_dir,
-            tool_distribution,
-            resolve_model: Arc::new(resolve_model),
+            build_config: Arc::new(build_config),
         }
     }
 }
 
-impl<F, LLM> DelegateRunner for BashDelegateRunner<F>
+/// The worker identity instruction block a [`BashDelegateRunner`] prepends to
+/// the shared command table.
+#[derive(askama::Template)]
+#[template(path = "bot/delegate_worker.txt", escape = "none")]
+struct DelegateWorkerContext<'a> {
+    agent_id: &'a str,
+    name: &'a str,
+    definition: &'a str,
+    bot_id: &'a str,
+    work_dir: &'a str,
+}
+
+/// Consumes `queue` (the worker's `request_workspace` calls): canonicalizes
+/// each requested directory like the launch gate does, puts it to the bot's
+/// workspace approval, and grants the *canonical* path only on approval.
+fn spawn_workspace_gate(
+    work_dir: PathBuf,
+    queue: crate::workspace_request::WorkspaceRequestQueue,
+    approvals: BotApprovalRouter,
+    grants: Grants,
+    pause: ApprovalPause,
+    bot_id: String,
+    agent_id: String,
+) {
+    tokio::spawn(async move {
+        while let Some(req) = queue.next().await {
+            let reason = req.args.request.reason.clone();
+            let approved = async {
+                let canonical = async_fs::canonicalize(work_dir.join(&req.args.request.path))
+                    .await
+                    .ok()?;
+                if !async_fs::metadata(&canonical).await.ok()?.is_dir() {
+                    return None;
+                }
+                let subject = canonical.display().to_string();
+                match approvals
+                    .request(
+                        &bot_id,
+                        "delegate",
+                        &agent_id,
+                        BotApprovalGate::Workspace,
+                        &subject,
+                        Some(&reason),
+                        &pause,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(ApprovalOutcome::Approved) => Some(canonical),
+                    _ => None,
+                }
+            }
+            .await;
+            let granted = approved.is_some();
+            if let Some(canonical) = approved {
+                grants.add_writable(canonical);
+            }
+            let _ = req.respond(granted);
+        }
+    });
+}
+
+impl<F> DelegateRunner for BashDelegateRunner<F>
 where
-    LLM: LanguageModel + Clone + Sync + 'static,
-    F: Fn(&str) -> Pin<Box<dyn Future<Output = anyhow::Result<(LLM, Parameters)>> + Send>>
+    F: Fn(
+            DelegateConfigInput,
+        )
+            -> Pin<Box<dyn Future<Output = anyhow::Result<crate::agent::MayAgentConfig>> + Send>>
         + Send
         + Sync
         + 'static,
@@ -468,154 +551,89 @@ where
         active_command: Arc<Mutex<Option<String>>>,
     ) -> Pin<Box<dyn Future<Output = DelegateRunResult> + Send + 'static>> {
         let db = self.db.clone();
-        let may_dir = self.may_dir.clone();
-        let tool_distribution = self.tool_distribution.clone();
-        let resolve_model = self.resolve_model.clone();
+        let build_config = self.build_config.clone();
         Box::pin(async move {
-            let (llm, params) = match (resolve_model)(&bot_id).await {
-                Ok(pair) => pair,
+            let failed = |summary: String, checkpoint: Option<AgentCheckpoint>| DelegateRunResult {
+                status: BotDelegateStatus::Failed,
+                summary,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                checkpoint,
+            };
+            let (workspace_broker, workspace_queue) = crate::workspace_request::channel();
+            let cwd = grants
+                .snapshot()
+                .writable
+                .iter()
+                .filter(|path| **path != work_dir)
+                .min()
+                .cloned()
+                .unwrap_or_else(|| work_dir.clone());
+            let input = DelegateConfigInput {
+                bot_id: bot_id.clone(),
+                agent_id: agent_id.clone(),
+                work_dir: work_dir.clone(),
+                cwd,
+                workspace_broker,
+            };
+            let config = match build_config(input).await {
+                Ok(config) => config,
                 Err(error) => {
-                    return DelegateRunResult {
-                        status: BotDelegateStatus::Failed,
-                        summary: format!("failed to resolve model for delegated worker: {error}"),
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
+                    return failed(
+                        format!("failed to build delegated worker config: {error}"),
                         checkpoint,
-                    };
+                    );
                 }
             };
-            let tools_dir = MayHomePaths::new(may_dir.clone()).tools_dir();
-            let tools = match crate::tools::ToolEnvironments::prepare_host(
-                &tool_distribution,
-                &tools_dir,
-                may_protocol::edit_mode::EditMode::Patch,
-            )
-            .await
-            {
-                Ok(t) => t,
-                Err(error) => {
-                    return DelegateRunResult {
-                        status: BotDelegateStatus::Failed,
-                        summary: format!("failed to prepare sandbox tools: {error}"),
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        checkpoint,
-                    };
-                }
-            };
-
-            let worker_approver =
-                approvals.approver_for_delegate(bot_id.clone(), agent_id.clone(), pause.clone());
-            // Route workspace requests from the delegated worker straight to BotApprovalRouter!
-            let (ws_broker, ws_queue) = crate::workspace_request::channel();
-            {
-                let approvals = approvals.clone();
-                let bot_id = bot_id.clone();
-                let agent_id = agent_id.clone();
-                let pause = pause.clone();
-                let grants_live = grants.clone();
-                tokio::spawn(async move {
-                    while let Some(req) = ws_queue.next().await {
-                        let path = req.args.request.path.clone();
-                        let reason = req.args.request.reason.clone();
-                        let approved = approvals
-                            .request(
-                                &bot_id,
-                                "delegate",
-                                &agent_id,
-                                BotApprovalGate::Workspace,
-                                &path,
-                                Some(&reason),
-                                &pause,
-                                None,
-                            )
-                            .await
-                            .is_ok_and(|outcome| outcome == ApprovalOutcome::Approved);
-                        if approved {
-                            grants_live.add_writable(PathBuf::from(&path));
-                        }
-                        let _ = req.respond(approved);
-                    }
-                });
-            }
-
-            let mut registry_builder = crate::ipc::CommandRegistryBuilder::new();
-            registry_builder.with_approval_pause(pause.clone());
-            registry_builder.configure_tool(
-                crate::workspace_request::RequestWorkspaceTool::new(agent_id.clone(), ws_broker)
-                    .with_approval_pause(pause.clone()),
-            );
-
-            let audit_log = match heel::NetworkAuditLog::file(work_dir.join(".network-audit.log")) {
-                Ok(log) => log,
-                Err(error) => {
-                    return DelegateRunResult {
-                        status: BotDelegateStatus::Failed,
-                        summary: format!("delegated worker audit log failed: {error}"),
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        checkpoint,
-                    };
-                }
-            };
-            let budgets = crate::shell::ShellBudgets::of(&crate::config::ShellSettings::default());
-            let toolkit = crate::shell::ShellToolkit::of(
-                &budgets,
-                aither_sandbox::DescriptionPolicy::Omitted,
-            );
-            let assembly = crate::shell::ShellAssembly {
-                tools,
-                container: None,
-                working_dir: work_dir.clone(),
+            let authority = crate::agent::DelegateAuthority {
+                bot_id: bot_id.clone(),
+                agent_id: agent_id.clone(),
+                approvals: approvals.clone(),
+                pause: pause.clone(),
                 grants: grants.clone(),
-                priority: heel::ProcessPriority::default(),
-                audit_log,
-                permissions: worker_approver.clone(),
-                env_source: None,
-                budgets,
-                interpreters: vec![Interpreter::Shell, Interpreter::Python],
-                policies: crate::command_policy::PolicySet {
-                    managed_bash: false,
-                    refused: crate::command_policy::RefusedReads::default(),
-                    host_command_notices: crate::command_policy::HostCommandNotices::default(),
-                    read_epochs: crate::command_policy::FileReadEpochs::default(),
-                    checkout_reads: None,
-                    write_lease: None,
-                    edit_mode: may_protocol::edit_mode::EditMode::Patch,
-                    edit_bypass_notices: None,
-                },
-                slot: crate::ipc::ShellSlot::new(),
-                ssh_servers: Vec::new(),
-                ids: None,
-                spaces: crate::agent::subagent_spaces::SessionSubagentSpaces::without_clones(),
-                pool: None,
-                connectivity: None,
-                jobs: None,
-                description_policy: aither_sandbox::DescriptionPolicy::Omitted,
             };
-            let shell = match assembly.build(registry_builder.build()).await {
-                Ok(sh) => sh,
-                Err(error) => {
-                    return DelegateRunResult {
-                        status: BotDelegateStatus::Failed,
-                        summary: format!("delegated worker shell failed: {error}"),
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        checkpoint,
-                    };
-                }
-            };
+            let execution =
+                match crate::agent::MayAgent::delegate_execution(&config, &authority).await {
+                    Ok(execution) => execution,
+                    Err(error) => {
+                        return failed(
+                            format!("failed to prepare delegated worker: {error}"),
+                            checkpoint,
+                        );
+                    }
+                };
+            spawn_workspace_gate(
+                work_dir.clone(),
+                workspace_queue,
+                approvals,
+                grants,
+                pause,
+                bot_id.clone(),
+                agent_id.clone(),
+            );
 
             let (hooks, pending_steers) = make_delegate_hooks(steer_rx, active_command);
-            let mut builder = Agent::builder(llm)
-                .request_parameters(params)
-                .approver(worker_approver)
-                .instruction(format!(
-                    "You are delegated worker `{agent_id}` ({name}, definition: {definition}) working for May Bot `{bot_id}` in `{}`. You have full delegated-worker authority; escalations (`unsafe`, `ssh`, `publish`, `workspace`) route to your owning bot.",
-                    work_dir.display()
-                ))
+            let builder = Agent::builder(config.llm.clone())
+                .request_parameters(config.request_parameters.clone())
+                .approver(execution.permissions.clone())
+                .fork_source(execution.fork_source)
+                .subagents(execution.subagent_tracker.runs().clone())
+                .instruction(
+                    DelegateWorkerContext {
+                        agent_id: &agent_id,
+                        name: &name,
+                        definition: &definition,
+                        bot_id: &bot_id,
+                        work_dir: &work_dir.display().to_string(),
+                    }
+                    .render()
+                    .unwrap_or_else(|error| {
+                        panic!("failed to render delegated worker context: {error}")
+                    }),
+                )
+                .instruction(execution.commands)
                 .hooks(hooks);
-            builder = toolkit.register(builder, &shell, None);
+            let mut builder = execution.toolkit.register(builder, &execution.shell, None);
 
             // Load definition prompt if a bundled subagent definition matches.
             if let Some(def) = crate::bundle::Bundle::subagent_definitions()
@@ -628,9 +646,14 @@ where
 
             let mut agent = builder.build();
             if let Some(cp) = checkpoint
-                && let Err(error) = agent.restore_checkpoint(cp)
+                && let Err(error) = agent.restore_checkpoint(cp.clone())
             {
-                tracing::warn!(%agent_id, %error, "failed to restore delegate checkpoint; continuing fresh");
+                // Never start fresh on a restore failure: the worker reports
+                // failed with its old checkpoint kept for the next attempt.
+                return failed(
+                    format!("failed to restore delegated worker checkpoint: {error}"),
+                    Some(cp),
+                );
             }
             drive_delegate_agent(
                 &db,

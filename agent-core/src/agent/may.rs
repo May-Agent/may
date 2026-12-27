@@ -106,6 +106,9 @@ pub enum MayAgentError {
     /// Sandbox error.
     #[error("Sandbox error: {0}")]
     Sandbox(String),
+    /// A delegated worker launch lacked a required dependency.
+    #[error("Delegated worker launch failed: {0}")]
+    Delegate(String),
     /// Agent error.
     #[error("Agent error: {0}")]
     Agent(#[from] AgentError),
@@ -467,6 +470,84 @@ pub struct MayAgentSessionInput<'a> {
 
 pub type MayAgentInner = Agent<ProviderLlm, MayHooks, ProviderLlm>;
 
+/// The launch-approved authority a delegated worker's execution assembly is
+/// gated by: every escalation (`unsafe`, `ssh`, `publish`, `workspace`) goes
+/// through `approvals` under the `"delegate"` requester kind, and `grants` is
+/// exactly what the launch gate approved — a worker never widens it through
+/// files it can write.
+pub struct DelegateAuthority {
+    /// Owning bot id.
+    pub bot_id: String,
+    /// This delegated worker's agent id (also its `session_id`).
+    pub agent_id: String,
+    /// The bot's approval router.
+    pub approvals: crate::bot::BotApprovalRouter,
+    /// The pause every approval wait of this worker's commands shares.
+    pub pause: may_harness::harness::approval_pause::ApprovalPause,
+    /// The launch-approved grant set the worker's shell mounts.
+    pub grants: aither_sandbox::Grants,
+}
+
+/// The prepared execution pieces a delegated worker's agent is built from:
+/// the same shell, permissions, tools and command table a session gets, with
+/// no session-only registries attached.
+pub struct DelegateExecution {
+    /// The worker's sandboxed shell.
+    pub shell: Arc<SessionShell>,
+    /// The toolkit registering the shell's tools on the agent builder.
+    pub toolkit: ShellToolkit,
+    /// The worker's permission handler: bot-routed gates, no user prompt.
+    pub permissions: TerminalPermissionHandler,
+    /// Fork source the worker's agent builder must be given.
+    pub fork_source: aither_agent::ForkSource,
+    /// The worker's subagent run tracker.
+    pub subagent_tracker: may_client::subagent_tracker::SubagentTracker,
+    /// The rendered command table instruction for the worker's agent.
+    pub commands: String,
+}
+
+/// Everything [`MayAgent::prepare_execution`] assembles before the session's
+/// agent is built: fields are the locals the session build consumes after the
+/// shell exists.
+#[allow(clippy::struct_excessive_bools)]
+struct PreparedExecution {
+    session_paths: SessionPaths,
+    workspace: MayWorkspace,
+    workspace_sync_key: Option<(PathBuf, Option<Vec<u8>>, bool, PathBuf)>,
+    skills_dir: PathBuf,
+    grants: Grants,
+    memories_dir: PathBuf,
+    tools: crate::tools::ToolEnvironments,
+    refused_reads: crate::command_policy::RefusedReads,
+    call_interpreters: super::hooks::CallInterpreters,
+    read_epochs: crate::command_policy::FileReadEpochs,
+    permissions: TerminalPermissionHandler,
+    fusion_pair: Option<Arc<crate::fusion::FusionPairState>>,
+    edit_tracker: Option<crate::fusion::WorkspaceEditTracker>,
+    edit_bypass_notices: Option<crate::command_policy::EditBypassNotices>,
+    budgets: crate::shell::ShellBudgets,
+    host_command_notices: crate::command_policy::HostCommandNotices,
+    shell: Arc<SessionShell>,
+    registry: crate::ipc::CommandRegistry,
+    shared_terminal_commands: crate::terminal_commands::SharedTerminalCommands,
+    runtime_system_context: RuntimeSystemContext,
+    llm: ProviderLlm,
+    btw_llm: ModelSlot<ProviderLlm>,
+    issue_store: crate::issue::ResolvedIssueStore,
+    hook_runtime: Option<Arc<crate::session::SessionRuntimeService>>,
+    language_guard: crate::harness::language::LanguageGuard,
+    subagent_tracker: may_client::subagent_tracker::SubagentTracker,
+    task_events: crate::harness::working_document::WorkEvents,
+    toolkit: ShellToolkit,
+    cache_lifetime: aither_agent::context::CacheLifetime,
+    vision_ocr: crate::vision_ocr::VisionOcr,
+    works_in_clone: bool,
+    readonly_checkouts: Vec<PathBuf>,
+    readonly_checkout: Option<String>,
+    remote_repo: Option<String>,
+    indexed_search_command: Option<&'static str>,
+}
+
 /// The May agent.
 pub struct MayAgent {
     inner: MayAgentInner,
@@ -749,8 +830,21 @@ impl MayAgent {
     /// prepared — opening the network audit log, preparing the tools,
     /// building the shell, or registering the skills/subagents directories
     /// fails.
-    pub async fn new(config: MayAgentConfig) -> Result<Self, MayAgentError> {
+    /// The shared execution assembly — workspace, grants, tools, policies,
+    /// permissions, shell and command registry — that a session's [`MayAgent`]
+    /// and a delegated worker's agent both build on. `delegate` is `Some` for
+    /// a delegated worker: its authority replaces every session-only source
+    /// (workspace file, session row, supervising-bot lookup, user prompts).
+    ///
+    /// # Errors
+    /// Returns [`MayAgentError`] when the environment cannot be prepared —
+    /// the audit log, tool environments, shell build or command registration.
+    async fn prepare_execution(
+        config: &MayAgentConfig,
+        delegate: Option<&DelegateAuthority>,
+    ) -> Result<PreparedExecution, MayAgentError> {
         let is_container = matches!(config.environment, AgentEnvironment::Container { .. });
+        let is_delegate = delegate.is_some();
 
         let session_paths = SessionPaths::new(config.sandbox_dir.clone());
 
@@ -758,7 +852,21 @@ impl MayAgent {
         // off the async executor because `WorkspaceConfig::load` and `MayWorkspace::new`
         // read disk and inspect git repositories.
         let ws_config_path = session_paths.workspace_config();
-        let (workspace, initial_ws_bytes) = {
+        let (workspace, initial_ws_bytes) = if is_delegate {
+            // A delegated worker's sandbox is writable by the worker: its
+            // `workspace.toml` must never shape permissions or project
+            // authority, so the workspace starts from the trusted empty
+            // default. `cwd` is the launch-approved directory the caller put
+            // in the config.
+            (
+                MayWorkspace::trusted_empty(
+                    config.sandbox_dir.clone(),
+                    config.cwd.clone(),
+                    ws_config_path.clone(),
+                ),
+                None,
+            )
+        } else {
             let sandbox_dir = config.sandbox_dir.clone();
             let cwd = config.cwd.clone();
             let ws_path = ws_config_path.clone();
@@ -766,7 +874,7 @@ impl MayAgent {
                 clippy::disallowed_methods,
                 reason = "synchronous file read runs inside blocking::unblock"
             )]
-            blocking::unblock(move || {
+            let prepared = blocking::unblock(move || {
                 let raw = match std::fs::read(&ws_path) {
                     Ok(bytes) => Ok(Some(bytes)),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -775,7 +883,8 @@ impl MayAgent {
                 let workspace = MayWorkspace::new(sandbox_dir, cwd, ws_path)?;
                 Ok::<_, crate::workspace::WorkspaceConfigError>((workspace, raw.ok()))
             })
-            .await?
+            .await?;
+            (prepared.0, prepared.1)
         };
 
         let skills_dir = profile_skills_dir(&config.may_dir, config.profile_id.as_deref());
@@ -792,8 +901,10 @@ impl MayAgent {
         // readable mounts, read-write dirs writable mounts. The launch
         // directory is readable by default — `readable_dirs` carries it — and
         // the sandbox dir is the shell's own working directory, so it needs
-        // no grant entry of its own.
-        let grants = Grants::new();
+        // no grant entry of its own. A delegated worker runs under exactly
+        // the grants its launch approved — never grants derived from a file
+        // the worker itself can write.
+        let grants = delegate.map_or_else(Grants::new, |authority| authority.grants.clone());
         let memories_dir = crate::session::MayHomePaths::new(config.may_dir.clone()).memories_dir();
         let memory_file = crate::session::MayHomePaths::new(config.may_dir.clone()).memory_file();
         let global_agents_path =
@@ -820,14 +931,21 @@ impl MayAgent {
             .session_role
             .parent_session_id()
             .unwrap_or(&config.session_id);
+        // Delegated workers share every ordinary service but carry no Fusion
+        // `sidekick`, swarm, truman or session-approval route: theirs come
+        // from their own authority.
+        let services = delegate.map_or_else(
+            || config.services.clone(),
+            |_| config.services.for_delegate(),
+        );
         let session_repos = crate::repo_clone::SessionRepos::new(
             repos_root,
             repos_session_id.as_str(),
             config.db.clone(),
         )
         .with_may_config(may_config.clone())
-        .with_forge_auth(config.services.forge_auth.clone())
-        .with_checkouts(config.services.checkouts.clone());
+        .with_forge_auth(services.forge_auth.clone())
+        .with_checkouts(services.checkouts.clone());
 
         let (
             (),
@@ -861,7 +979,7 @@ impl MayAgent {
                     .await
                     .map_err(MayAgentError::SessionIds)
             },
-            session_tools(&config, backend),
+            session_tools(config, backend),
             async {
                 if config.memory_off {
                     String::new()
@@ -892,7 +1010,7 @@ impl MayAgent {
         let catalog = tools.catalog().clone();
 
         let is_truman_simulator = config.session_role.is_truman_simulator();
-        if !is_truman_simulator {
+        if !is_truman_simulator && !is_delegate {
             sync_grants_with_workspace(
                 &grants,
                 &workspace,
@@ -909,7 +1027,10 @@ impl MayAgent {
         let call_interpreters = super::hooks::CallInterpreters::default();
         // Every wait on the user holds the same pause: a command's own
         // timeout never counts the time it waited on an answer.
-        let approval_pause = crate::harness::approval_pause::ApprovalPause::new();
+        let approval_pause = delegate.map_or_else(
+            crate::harness::approval_pause::ApprovalPause::new,
+            |authority| authority.pause.clone(),
+        );
         // Every derived approver clone shares the call→interpreter record.
         let permission_approver = config.permission_approver.clone().map(|approver| {
             approver
@@ -919,35 +1040,74 @@ impl MayAgent {
         // Subagent escalations are decided by the agent that launched them
         // before they reach the user: one registry shared by the handler and
         // the `subagent` command.
+        // A delegate has no user to fall back to: the approver and live
+        // config its gates share must be present rather than defaulted.
+        if delegate.is_some()
+            && (config.permission_approver.is_none() || config.live_config.is_none())
+        {
+            return Err(MayAgentError::Delegate(
+                "a delegated worker requires a permission approver and the daemon's live config"
+                    .to_string(),
+            ));
+        }
+        // The delegate's `unsafe`, `ssh`, `workspace` and publish gates all
+        // record under one route.
+        let delegate_route = delegate.map(|authority| {
+            (
+                super::publish_approval::BotPublishRoute {
+                    router: authority.approvals.clone(),
+                    bot_id: authority.bot_id.clone(),
+                    requester_kind: "delegate".to_string(),
+                    requester_id: authority.agent_id.clone(),
+                },
+                authority.pause.clone(),
+            )
+        });
         let mut child_approvals = crate::subagent::ChildApprovals::new();
         if let Some(prompts) = &config.session_prompts {
             child_approvals = child_approvals
                 .with_session(prompts.clone(), config.session_id.as_str().to_string());
         }
-        let supervising_bot = config
-            .db
-            .supervising_bot_for_session(config.session_id.as_str())
-            .await
-            .ok()
-            .flatten();
+        let supervising_bot = match delegate {
+            Some(authority) => Some(authority.bot_id.clone()),
+            None => config
+                .db
+                .supervising_bot_for_session(config.session_id.as_str())
+                .await
+                .ok()
+                .flatten(),
+        };
         let mut permissions = TerminalPermissionHandler::for_agent(
             permission_approver.clone(),
             config.network_policy.clone(),
             config.profile_id.clone(),
         )
         .with_non_interactive(config.non_interactive)
-        .with_ssh_authorizer(super::ssh_authorizer::MaySshAuthorizer::new_with_pause(
-            config.session_id.as_str().to_string(),
-            config.ask_user_broker.clone(),
-            config.db.clone(),
-            approval_pause.clone(),
-        ))
         .with_child_approvals(child_approvals.clone());
-        if let (Some(bot_id), Some(bot_router)) =
-            (supervising_bot.as_ref(), config.services.bot_approvals())
+        if !is_delegate {
+            permissions = permissions.with_ssh_authorizer(
+                super::ssh_authorizer::MaySshAuthorizer::new_with_pause(
+                    config.session_id.as_str().to_string(),
+                    config.ask_user_broker.clone(),
+                    config.db.clone(),
+                    approval_pause.clone(),
+                ),
+            );
+        }
+        if let Some((route, pause)) = &delegate_route {
+            permissions = permissions.with_bot_route(route.clone(), pause.clone());
+        } else if let (Some(bot_id), Some(bot_router)) =
+            (supervising_bot.as_ref(), services.bot_approvals())
         {
-            permissions =
-                permissions.with_bot_route(bot_id.clone(), bot_router, approval_pause.clone());
+            permissions = permissions.with_bot_route(
+                super::publish_approval::BotPublishRoute {
+                    router: bot_router,
+                    bot_id: bot_id.clone(),
+                    requester_kind: "session".to_string(),
+                    requester_id: config.session_id.as_str().to_string(),
+                },
+                approval_pause.clone(),
+            );
         }
         if is_truman_simulator {
             permissions = permissions.for_read_only_subagent();
@@ -984,8 +1144,7 @@ impl MayAgent {
                 runtime.refused_reads()
             });
         let read_epochs = FileReadEpochs::default();
-        let fusion_pair = config
-            .services
+        let fusion_pair = services
             .fusion()
             .and_then(|fusion| match &config.session_role {
                 crate::fusion::SessionRole::Main => {
@@ -1000,7 +1159,7 @@ impl MayAgent {
                 ),
                 crate::fusion::SessionRole::TrumanSimulator { .. } => None,
             });
-        let (write_lease, edit_tracker) = if config.session_role.is_sidekick() {
+        let (write_lease, edit_tracker) = if config.session_role.is_sidekick() || is_delegate {
             (None, None)
         } else {
             let tasks_path = session_paths.tasks_path();
@@ -1090,12 +1249,14 @@ impl MayAgent {
                 refused: refused_reads.clone(),
                 host_command_notices: host_command_notices.clone(),
                 read_epochs: read_epochs.clone(),
-                checkout_reads: Some(crate::command_policy::CheckoutReadTracker {
-                    checkouts: crate::command_policy::AnyCheckoutRegistry::new(
-                        config.services.checkouts.clone(),
-                    ),
-                    db: crate::command_policy::AnyCheckoutReadStore::new(config.db.clone()),
-                    session_id: config.session_id.as_str().to_string(),
+                checkout_reads: (!is_delegate).then(|| {
+                    crate::command_policy::CheckoutReadTracker {
+                        checkouts: crate::command_policy::AnyCheckoutRegistry::new(
+                            services.checkouts.clone(),
+                        ),
+                        db: crate::command_policy::AnyCheckoutReadStore::new(config.db.clone()),
+                        session_id: config.session_id.as_str().to_string(),
+                    }
                 }),
                 write_lease,
                 edit_mode: config.edit_mode,
@@ -1114,7 +1275,7 @@ impl MayAgent {
                         config.db.clone(),
                     )
                     .with_host(crate::host_git::HostGit::inherit())
-                    .with_signer_roots(config.services.signer_roots.clone()),
+                    .with_signer_roots(services.signer_roots.clone()),
                 );
                 // A container's subagent names its working directory by the
                 // container path the agent sees, not a host path.
@@ -1217,7 +1378,16 @@ impl MayAgent {
                     .and_then(|row| row.repo)
                     .map(|stored| crate::session::RepoBinding::parse(&stored))
                     .transpose()?;
-                let clone_source = if binding.is_none() {
+                let clone_source: Option<
+                    Result<
+                        Option<crate::repo_clone::CloneSource>,
+                        crate::repo_clone::RepoCloneError,
+                    >,
+                > = if is_delegate {
+                    // A worker's checkout authority is launch-time only: no
+                    // clone sources are derived inside its writable sandbox.
+                    None
+                } else if binding.is_none() {
                     if let Some(worktree) = worktree.clone() {
                         let ws_cfg = workspace.config.clone();
                         let may_cfg = may_config.clone();
@@ -1319,10 +1489,10 @@ impl MayAgent {
                             }
                         }
                         Ok(None) => {
-                            let repo_dir = config.services.checkouts.repo_dir(&repo_key);
+                            let repo_dir = services.checkouts.repo_dir(&repo_key);
                             grants.add_readable(&repo_dir);
                             readonly_checkouts.push(repo_dir);
-                            let checkouts = config.services.checkouts.clone();
+                            let checkouts = services.checkouts.clone();
                             let db = config.db.clone();
                             let session_id = config.session_id.as_str().to_string();
                             executor_core::Executor::spawn(
@@ -1404,12 +1574,24 @@ impl MayAgent {
                 let ask_balanced = config.ask_models.balanced.clone();
                 let ask_fast = config.ask_models.fast.clone();
 
+                // For a delegated worker the per-project workspace file is
+                // the bot-owned one (absent => defaults): the file inside its
+                // writable sandbox is never trusted.
+                let issue_ws_config = delegate.map_or_else(
+                    || session_paths.workspace_config(),
+                    |authority| {
+                        crate::session::MayHomePaths::new(config.may_dir.clone())
+                            .bot_paths(&authority.bot_id)
+                            .root()
+                            .join("workspace.toml")
+                    },
+                );
                 let issue_store = crate::issue::resolve_bound_issue_store(
                     binding.as_ref(),
                     &config.cwd,
-                    &session_paths.workspace_config(),
+                    &issue_ws_config,
                     &may_config,
-                    &config.services.forge_auth,
+                    &services.forge_auth,
                     config.db.clone(),
                 )?;
                 let mut publish_gate = config
@@ -1419,8 +1601,10 @@ impl MayAgent {
                     .map(|(live, approver)| {
                         super::publish_approval::PublishGate::new(live, approver)
                     });
-                if let (Some(bot_id), Some(bot_router)) =
-                    (supervising_bot.as_ref(), config.services.bot_approvals())
+                if let Some((route, _)) = &delegate_route {
+                    publish_gate = publish_gate.map(|gate| gate.with_bot_route(route.clone()));
+                } else if let (Some(bot_id), Some(bot_router)) =
+                    (supervising_bot.as_ref(), services.bot_approvals())
                 {
                     publish_gate = publish_gate.map(|gate| {
                         gate.with_bot_route(super::publish_approval::BotPublishRoute {
@@ -1457,6 +1641,13 @@ impl MayAgent {
                 let hook_runtime = permission_approver
                     .as_ref()
                     .and_then(|approver| approver.runtime_service.clone());
+                // A delegated worker never interrupts the user itself: its
+                // open questions go through the bot approval route instead.
+                let ask_user_runtime = if is_delegate {
+                    None
+                } else {
+                    hook_runtime.clone()
+                };
 
                 let language_guard = LanguageGuard::new(config.languages);
                 let subagent_tracker = config.subagent_tracker.clone().unwrap_or_default();
@@ -1469,7 +1660,7 @@ impl MayAgent {
                     .with_skill_registry(skill_registry)
                     .with_read_epochs(read_epochs.clone());
                 if let Some(truman) = config.truman_mode.as_ref()
-                    && let Some(truman_service) = config.services.truman()
+                    && let Some(truman_service) = services.truman()
                 {
                     toolkit = toolkit.with_truman_proxy(crate::truman::TrumanProxyBinding {
                         service: truman_service,
@@ -1502,7 +1693,7 @@ impl MayAgent {
                         sandbox_dir: config.sandbox_dir.clone(),
                         cwd: config.cwd.clone(),
                         db: config.db.clone(),
-                        ask_user: hook_runtime.clone(),
+                        ask_user: ask_user_runtime.clone(),
                         imagine: imagine_config,
                         task_runtime: match &config.environment {
                             AgentEnvironment::Container { .. } => TaskRuntimeKind::Container,
@@ -1541,7 +1732,7 @@ impl MayAgent {
                         rules_import: config.rules_import.clone(),
                         subagent_models: config.subagent_models.clone(),
                         model_listing: Some(config.model_listing.clone()),
-                        services: config.services.clone(),
+                        services: services.clone(),
                         session_role: config.session_role.clone(),
                         tui_registry: config.tui_registry.clone(),
                         non_interactive: config.non_interactive,
@@ -1550,7 +1741,7 @@ impl MayAgent {
                 ))
                 .await?;
                 let indexed_search_command = if let Some(ref wt) = worktree
-                    && config.services.repo_search.worktree_index_ready(wt).await
+                    && services.repo_search.worktree_index_ready(wt).await
                 {
                     Some(if config.edit_mode.uses_hashline() {
                         "rag"
@@ -1586,7 +1777,7 @@ impl MayAgent {
         let (
             commands,
             shared_terminal_commands,
-            mut runtime_system_context,
+            runtime_system_context,
             llm,
             btw_llm,
             issue_store,
@@ -1623,6 +1814,91 @@ impl MayAgent {
         shared_terminal_commands
             .fork_launcher
             .set_with_registry(&shell, registry.clone());
+        Ok(PreparedExecution {
+            session_paths,
+            workspace,
+            workspace_sync_key,
+            skills_dir,
+            grants,
+            memories_dir,
+            tools,
+            refused_reads,
+            call_interpreters,
+            read_epochs,
+            permissions,
+            fusion_pair,
+            edit_tracker,
+            edit_bypass_notices,
+            budgets,
+            host_command_notices,
+            shell,
+            registry,
+            shared_terminal_commands,
+            runtime_system_context,
+            llm,
+            btw_llm,
+            issue_store,
+            hook_runtime,
+            language_guard,
+            subagent_tracker,
+            task_events,
+            toolkit,
+            cache_lifetime,
+            vision_ocr,
+            works_in_clone,
+            readonly_checkouts,
+            readonly_checkout,
+            remote_repo,
+            indexed_search_command,
+        })
+    }
+
+    /// Builds a session agent from `config`: the full session tool surface
+    /// with the session's own permission handler and prompt brokers.
+    ///
+    /// # Errors
+    /// Returns [`MayAgentError`] on the preparation failures of the shared
+    /// execution assembly.
+    pub async fn new(config: MayAgentConfig) -> Result<Self, MayAgentError> {
+        let is_container = matches!(config.environment, AgentEnvironment::Container { .. });
+        let is_truman_simulator = config.session_role.is_truman_simulator();
+        let PreparedExecution {
+            session_paths,
+            workspace,
+            workspace_sync_key,
+            skills_dir,
+            grants,
+            memories_dir,
+            tools,
+            refused_reads,
+            call_interpreters,
+            read_epochs,
+            permissions,
+            fusion_pair,
+            edit_tracker,
+            edit_bypass_notices,
+            budgets,
+            host_command_notices,
+            shell,
+            registry,
+            shared_terminal_commands,
+            mut runtime_system_context,
+            llm,
+            btw_llm,
+            issue_store,
+            hook_runtime,
+            language_guard,
+            subagent_tracker,
+            task_events,
+            toolkit,
+            cache_lifetime,
+            vision_ocr,
+            works_in_clone,
+            readonly_checkouts,
+            readonly_checkout,
+            remote_repo,
+            indexed_search_command,
+        } = Self::prepare_execution(&config, None).await?;
 
         // The command table, the capabilities and the efficiency rules are
         // rendered from the commands registered above.
@@ -1980,6 +2256,33 @@ impl MayAgent {
             description_policy: config.description_policy,
             issue_backend,
             works_in_clone,
+        })
+    }
+
+    /// Prepares the shared execution assembly for a delegated worker under
+    /// `authority`: the same tools, sandbox, network policy, permissions and
+    /// command table a session gets, with escalations routed through the
+    /// owning bot instead of the user.
+    ///
+    /// # Errors
+    /// Returns [`MayAgentError`] on the same preparation failures as a
+    /// session build.
+    pub(crate) async fn delegate_execution(
+        config: &MayAgentConfig,
+        authority: &DelegateAuthority,
+    ) -> Result<DelegateExecution, MayAgentError> {
+        let prepared = Self::prepare_execution(config, Some(authority)).await?;
+        let commands = build_commands(
+            &prepared.shared_terminal_commands.descriptions,
+            prepared.registry.command_sets(),
+        );
+        Ok(DelegateExecution {
+            shell: prepared.shell,
+            toolkit: prepared.toolkit,
+            permissions: prepared.permissions,
+            fork_source: prepared.shared_terminal_commands.fork_source,
+            subagent_tracker: prepared.subagent_tracker,
+            commands,
         })
     }
 

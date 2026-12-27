@@ -483,6 +483,19 @@ impl Workspace {
         })
     }
 
+    /// A workspace whose config is the trusted empty default: used where the
+    /// sandbox's own `workspace.toml` is not trusted (e.g. a delegated
+    /// worker's writable directory) — nothing reads it.
+    #[must_use]
+    pub fn trusted_empty(sandbox: PathBuf, cwd: PathBuf, config_path: PathBuf) -> Self {
+        Self {
+            sandbox,
+            cwd,
+            config: WorkspaceConfig::default(),
+            config_path,
+        }
+    }
+
     /// Add a working directory (requires user approval).
     ///
     /// # Errors

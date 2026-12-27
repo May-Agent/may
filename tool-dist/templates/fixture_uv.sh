@@ -6,9 +6,7 @@ python)
     for request; do :; done
     dir="$UV_PYTHON_INSTALL_DIR/$request"
     mkdir -p "$dir/bin" "$UV_PYTHON_INSTALL_DIR/.temp"
-    cat > "$dir/bin/python3.13" <<'INTERPRETER'
-{{ interpreter|trim }}
-INTERPRETER
+    printf '%s' {{ interpreter_sq }} > "$dir/bin/python3.13" || exit 1
     chmod 755 "$dir/bin/python3.13"
     ln -s python3.13 "$dir/bin/python3"
     ln -s "$dir" "$UV_PYTHON_INSTALL_DIR/cpython-3.13-minor"

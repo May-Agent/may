@@ -255,6 +255,21 @@ impl SharedServices {
         }
     }
 
+    /// A copy without the session-coordination services: delegated workers
+    /// share every ordinary handle but get no `sidekick`, `swarm`, `truman` or
+    /// session-approval route (their own `DelegateAuthority` supplies it).
+    /// The local-environment cache shares normally.
+    #[must_use]
+    pub fn for_delegate(&self) -> Self {
+        Self {
+            swarm: Arc::new(arc_swap::ArcSwapOption::empty()),
+            fusion: Arc::new(arc_swap::ArcSwapOption::empty()),
+            truman: Arc::new(arc_swap::ArcSwapOption::empty()),
+            bot_approvals: Arc::new(arc_swap::ArcSwapOption::empty()),
+            ..self.clone()
+        }
+    }
+
     /// Installs the daemon's live [`crate::swarm::SwarmService`].
     pub fn set_swarm(&self, swarm: crate::swarm::SwarmService) {
         self.swarm.store(Some(Arc::new(swarm)));

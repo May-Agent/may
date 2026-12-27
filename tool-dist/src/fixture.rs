@@ -36,7 +36,9 @@ struct Interpreter {
 #[template(path = "fixture_uv.sh", escape = "none")]
 struct Uv {
     version: &'static str,
-    interpreter: String,
+    /// [`installed_interpreter`] shell-quoted for the `printf` argument (a
+    /// here-document needs a tempfile the test runner's sandbox denies).
+    interpreter_sq: String,
 }
 
 /// The fixture `bash`, which runs the host's.
@@ -65,7 +67,7 @@ fn interpreter() -> String {
 }
 
 /// The interpreter file as the fixture `uv` writes it: the template's text
-/// followed by the newline its heredoc adds.
+/// followed by one newline.
 fn installed_interpreter() -> String {
     format!("{}\n", interpreter().trim())
 }
@@ -75,7 +77,7 @@ fn script_tool(tool: ManagedTool) -> String {
         ManagedTool::Bash => Bash { version: VERSION }.render(),
         ManagedTool::Uv => Uv {
             version: VERSION,
-            interpreter: interpreter(),
+            interpreter_sq: shell_words::quote(&installed_interpreter()).into_owned(),
         }
         .render(),
         _ => Tool {

@@ -354,18 +354,46 @@ async fn handle_browser_request(
     }
 }
 
+/// The [`crate::session::SessionPaths`] a browser request by `session_id`
+/// resolves to: the session's own store paths when it names a session, the
+/// delegated worker's delegate-dir paths when it names one of a bot's
+/// workers — the worker id stands in for the session id everywhere the
+/// browser persists by it.
+pub(crate) async fn browser_session_paths(
+    db: &crate::db::ChatDb,
+    may_dir: &std::path::Path,
+    session_id: &str,
+) -> Result<crate::session::SessionPaths, String> {
+    match db.get_session(session_id).await {
+        Ok(Some(session)) => {
+            let store = SessionStore::new(MayHomePaths::new(may_dir.to_path_buf()));
+            Ok(store.session_paths(session_id, session.profile_id.as_deref()))
+        }
+        Ok(None) => db
+            .get_bot_delegate(session_id)
+            .await
+            .map_err(|error| session_error_text("failed to load session ", session_id, &error))?
+            .map(|delegate| {
+                crate::session::SessionPaths::new(
+                    MayHomePaths::new(may_dir.to_path_buf())
+                        .bot_paths(&delegate.bot_id)
+                        .delegate_dir(session_id),
+                )
+            })
+            .ok_or_else(|| session_not_found_text(session_id)),
+        Err(error) => Err(session_error_text(
+            "failed to load session ",
+            session_id,
+            &error,
+        )),
+    }
+}
+
 async fn resolve_browser_session_paths(
     runtime: &BrowserServiceRuntime,
     session_id: &str,
 ) -> Result<crate::session::SessionPaths, String> {
-    let session = runtime
-        .db
-        .get_session(session_id)
-        .await
-        .map_err(|error| session_error_text("failed to load session ", session_id, &error))?
-        .ok_or_else(|| session_not_found_text(session_id))?;
-    let store = SessionStore::new(MayHomePaths::new(runtime.may_dir.clone()));
-    let session_paths = store.session_paths(session_id, session.profile_id.as_deref());
+    let session_paths = browser_session_paths(&runtime.db, &runtime.may_dir, session_id).await?;
     tokio::fs::create_dir_all(session_paths.root())
         .await
         .map_err(|error| {
@@ -662,4 +690,60 @@ async fn query_browser_service(
     serde_json::from_slice(&response_bytes)
         .map(Some)
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::browser_session_paths;
+
+    /// A browser request by a delegated worker resolves to the worker's
+    /// delegate dir under the owning bot's paths, while a session id still
+    /// resolves to the session store — and an unknown id fails.
+    #[tokio::test]
+    async fn browser_session_paths_resolve_delegate_dirs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let may_dir = temp.path().join("may");
+        let db = crate::db::ChatDb::open(&temp.path().join("history.db"))
+            .await
+            .expect("db");
+        db.create_bot(crate::db::NewBotRow {
+            id: "bot-a",
+            agent_id: "bot-agent",
+            name: "Bot A",
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: &may_protocol::bot::BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("bot");
+        db.create_bot_delegate(crate::db::NewBotDelegate {
+            agent_id: "worker-1",
+            bot_id: "bot-a",
+            name: "Worker",
+            definition: "general",
+            work_dir: "/tmp/worker-1",
+            granted_worktrees: &[],
+        })
+        .await
+        .expect("delegate");
+
+        let paths = browser_session_paths(&db, &may_dir, "worker-1")
+            .await
+            .expect("delegate paths");
+        let expected = crate::session::SessionPaths::new(
+            crate::session::MayHomePaths::new(may_dir.clone())
+                .bot_paths("bot-a")
+                .delegate_dir("worker-1"),
+        );
+        assert_eq!(paths.root(), expected.root());
+
+        assert!(
+            browser_session_paths(&db, &may_dir, "never-existed")
+                .await
+                .is_err(),
+            "an unknown id fails"
+        );
+    }
 }
