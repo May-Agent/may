@@ -170,6 +170,7 @@ CREATE TABLE IF NOT EXISTS bot_delegate_messages (id INTEGER PRIMARY KEY AUTOINC
 CREATE INDEX IF NOT EXISTS idx_bot_delegate_messages_agent ON bot_delegate_messages(agent_id, ts_ms);
 CREATE TABLE IF NOT EXISTS bot_supervised_sessions (session_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_bot_supervised_sessions_bot ON bot_supervised_sessions(bot_id);
+CREATE TABLE IF NOT EXISTS bot_session_reports (session_id TEXT NOT NULL, turn_key TEXT NOT NULL, bot_id TEXT NOT NULL, PRIMARY KEY(session_id,turn_key));
 CREATE TABLE IF NOT EXISTS bot_approvals (request_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, requester_kind TEXT NOT NULL, requester_id TEXT NOT NULL, gate TEXT NOT NULL, subject TEXT NOT NULL, reason TEXT, status TEXT NOT NULL, decision_note TEXT, created_at TEXT NOT NULL, resolved_at TEXT);
 CREATE INDEX IF NOT EXISTS idx_bot_approvals_bot ON bot_approvals(bot_id, status, created_at);
 CREATE TABLE IF NOT EXISTS bot_schedules (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, cron_expression TEXT, run_at TEXT, prompt TEXT NOT NULL, enabled BOOLEAN NOT NULL DEFAULT 1, next_fire_at TEXT, last_fired_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);

@@ -27,8 +27,11 @@ use askama::Template;
 use async_channel::{Receiver, Sender};
 
 use super::state::DaemonState;
+use crate::bot::BotWakeFn;
 use crate::container::lifecycle::ContainerManager;
-use crate::db::{ChatDb, ChatDbError, MessageStatsParams, SessionContextSnapshotUpsert};
+use crate::db::{
+    BotSessionReport, ChatDb, ChatDbError, MessageStatsParams, SessionContextSnapshotUpsert,
+};
 use crate::session::ChatMessage;
 
 #[derive(Template)]
@@ -53,6 +56,9 @@ struct ContainerRuntimeUnavailableNotice<'a> {
 #[derive(Debug, Default)]
 struct SessionTranscriptBacklog {
     messages: Vec<ChatMessage>,
+    /// Supervised-turn reports to record alongside the deferred rows, one
+    /// per deferred terminal turn.
+    reports: Vec<BotSessionReport>,
     snapshot: Option<SessionContextSnapshotUpsert>,
     stats: Option<MessageStatsParams>,
     pending_alert: Option<DiskExhaustionCause>,
@@ -60,7 +66,10 @@ struct SessionTranscriptBacklog {
 
 impl SessionTranscriptBacklog {
     const fn is_empty(&self) -> bool {
-        self.messages.is_empty() && self.snapshot.is_none() && self.stats.is_none()
+        self.messages.is_empty()
+            && self.reports.is_empty()
+            && self.snapshot.is_none()
+            && self.stats.is_none()
     }
 }
 
@@ -132,9 +141,10 @@ impl PendingTranscriptStore {
         &self,
         session_id: &str,
         messages: Vec<ChatMessage>,
+        report: Option<BotSessionReport>,
         cause: DiskExhaustionCause,
     ) {
-        if messages.is_empty() {
+        if messages.is_empty() && report.is_none() {
             self.arm_alert(session_id, cause);
             return;
         }
@@ -142,6 +152,9 @@ impl PendingTranscriptStore {
             let mut sessions = self.sessions.lock().expect("pending transcript lock");
             let entry = sessions.entry(session_id.to_string()).or_default();
             entry.messages.extend(messages);
+            if let Some(report) = report {
+                entry.reports.push(report);
+            }
             if entry.pending_alert.is_none() {
                 entry.pending_alert = Some(cause);
             }
@@ -232,8 +245,35 @@ impl PendingTranscriptStore {
     ///
     /// # Panics
     /// Panics when the pending-transcript lock is poisoned.
-    pub async fn flush_session(&self, db: &ChatDb, session_id: &str) -> Result<bool, ChatDbError> {
-        let (messages, snapshot, stats) = {
+    /// Whether a `turn_key` report is already buffered for `session_id`:
+    /// the run-boundary fallback does not report again what a deferred flush
+    /// is still holding.
+    #[must_use]
+    pub fn has_deferred_report(&self, session_id: &str, turn_key: &str) -> bool {
+        self.sessions
+            .lock()
+            .expect("pending transcript lock")
+            .get(session_id)
+            .is_some_and(|entry| entry.reports.iter().any(|r| r.turn_key == turn_key))
+    }
+
+    /// Writes `session_id`'s deferred messages, reports, snapshot and stats
+    /// in order, waking every reported bot once its notice has committed.
+    /// A failed stage returns the taken items to the backlog, oldest first.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] when a write still fails (disk exhaustion or
+    /// storage failure); the backlog then keeps its entries.
+    ///
+    /// # Panics
+    /// Panics when the pending-transcript mutex is poisoned.
+    pub async fn flush_session(
+        &self,
+        db: &ChatDb,
+        session_id: &str,
+        wake: &BotWakeFn,
+    ) -> Result<bool, ChatDbError> {
+        let (messages, reports, snapshot, stats) = {
             let mut sessions = self.sessions.lock().expect("pending transcript lock");
             let Some(entry) = sessions.get_mut(session_id) else {
                 return Ok(false);
@@ -243,6 +283,7 @@ impl PendingTranscriptStore {
             }
             let taken = (
                 std::mem::take(&mut entry.messages),
+                std::mem::take(&mut entry.reports),
                 entry.snapshot.take(),
                 entry.stats.take(),
             );
@@ -250,22 +291,36 @@ impl PendingTranscriptStore {
             taken
         };
 
-        if !messages.is_empty()
-            && let Err(error) = db.append_chat_messages(session_id, &messages).await
-        {
-            let mut sessions = self.sessions.lock().expect("pending transcript lock");
-            let entry = sessions.entry(session_id.to_string()).or_default();
-            let mut combined = messages;
-            combined.append(&mut entry.messages);
-            entry.messages = combined;
-            if entry.snapshot.is_none() {
-                entry.snapshot = snapshot;
+        if !messages.is_empty() || !reports.is_empty() {
+            match db
+                .append_chat_messages_deferred(session_id, &messages, &reports)
+                .await
+            {
+                Ok(bots) => {
+                    for bot_id in bots {
+                        wake(&bot_id);
+                    }
+                }
+                Err(error) => {
+                    let mut sessions = self.sessions.lock().expect("pending transcript lock");
+                    let entry = sessions.entry(session_id.to_string()).or_default();
+                    let mut combined = messages;
+                    combined.append(&mut entry.messages);
+                    entry.messages = combined;
+                    entry.reports = reports
+                        .into_iter()
+                        .chain(std::mem::take(&mut entry.reports))
+                        .collect();
+                    if entry.snapshot.is_none() {
+                        entry.snapshot = snapshot;
+                    }
+                    if entry.stats.is_none() {
+                        entry.stats = stats;
+                    }
+                    drop(sessions);
+                    return Err(error);
+                }
             }
-            if entry.stats.is_none() {
-                entry.stats = stats;
-            }
-            drop(sessions);
-            return Err(error);
         }
 
         if let Some(snapshot) = snapshot {
@@ -319,8 +374,9 @@ impl PendingTranscriptStore {
     pub async fn flush_all(&self, state: &DaemonState) -> usize {
         let session_ids = self.pending_session_ids();
         let mut flushed = 0usize;
+        let wake = state.bot_service.wake_callback();
         for session_id in session_ids {
-            match self.flush_session(&state.db(), &session_id).await {
+            match self.flush_session(&state.db(), &session_id, &wake).await {
                 Ok(true) => {
                     flushed += 1;
                     state.notify_ui_events(crate::ui_event_bus::UiEventTopics::PROFILE_SESSIONS);
@@ -724,6 +780,7 @@ mod tests {
         ContainerReconnect, DiskExhaustionCause, ResilientContainerExec, classify_error_text,
         format_disk_exhausted_alert, format_disk_exhausted_tool_error,
     };
+    use crate::bot::BotWakeFn;
     use crate::chat::TurnKind;
     use crate::config::MayConfig;
     use crate::db::{MessageStatsParams, RunFence};
@@ -731,6 +788,11 @@ mod tests {
     use crate::state::DaemonState;
     use crate::types::ChatRequest;
     use may_protocol::disk_exhaustion::classify_io_error;
+
+    /// A wake sink for store-level flush tests that records nothing.
+    fn no_wake() -> BotWakeFn {
+        Arc::new(|_: &str| {})
+    }
 
     #[cfg(unix)]
     fn ok_status() -> ExitStatus {
@@ -852,6 +914,7 @@ mod tests {
                 "Cleaned workspace scratch files.",
                 jiff::Timestamp::now(),
             )],
+            None,
             DiskExhaustionCause::NoSpaceLeft,
         );
         let mut agent_ctx = Context::new();
@@ -900,7 +963,7 @@ mod tests {
         assert!(
             state
                 .pending_transcripts
-                .flush_session(&db, "s-disk")
+                .flush_session(&db, "s-disk", &no_wake())
                 .await
                 .is_err(),
             "while disk remains full, backlog stays queued without losing entries"
@@ -944,6 +1007,120 @@ mod tests {
             .expect("checkpoint recovered");
         assert_eq!(snap.checkpoint.tool_surface_hash, "hash-1");
         let _ = TurnKind::Prompt;
+    }
+
+    /// A supervised turn report deferred during exhaustion rebuffers intact
+    /// through a failed flush and then commits — waking its bot once.
+    #[tokio::test]
+    async fn deferred_supervised_report_flushes_and_wakes_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = MayConfig::default();
+        config.upsert_provider(
+            "openai",
+            crate::config::ProviderInstance::new(crate::config::ProviderType::OpenAI)
+                .with_api_key("sk-test"),
+        );
+        let state = Arc::new(
+            DaemonState::for_test(dir.path(), config)
+                .await
+                .expect("daemon state"),
+        );
+        let db = state.db();
+        db.create_session("s-rep", None, None)
+            .await
+            .expect("session");
+        db.create_bot(crate::db::NewBotRow {
+            id: "b1",
+            agent_id: "swift-amber-fox",
+            name: "Bot",
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: &may_protocol::bot::BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("bot");
+        db.register_bot_supervised_session("b1", "s-rep")
+            .await
+            .expect("supervise");
+        let fence = RunFence {
+            session_id: "s-rep".to_string(),
+            run_id: "run-1".to_string(),
+        };
+        assert!(db.claim_session_run(&fence).await.expect("claim"));
+        let report = crate::db::BotSessionReport::for_turn(
+            &fence,
+            None,
+            crate::db::BotSessionReportOutcome::Completed,
+            Some("turn answer".to_string()),
+        );
+
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        let woken_clone = Arc::clone(&woken);
+        let wake: BotWakeFn = Arc::new(move |bot_id: &str| {
+            woken_clone
+                .lock()
+                .expect("woken lock")
+                .push(bot_id.to_string());
+        });
+        // A report can be deferred on its own — no message rows needed.
+        state.pending_transcripts.defer_messages(
+            "s-rep",
+            Vec::new(),
+            Some(report),
+            DiskExhaustionCause::NoSpaceLeft,
+        );
+        assert!(
+            state
+                .pending_transcripts
+                .has_deferred_report("s-rep", "run:run-1")
+        );
+
+        // While writes still fault the whole batch re-buffers: the report is
+        // neither committed nor lost.
+        db.run_gates
+            .fail_transcript_disk_full
+            .store(true, Ordering::SeqCst);
+        assert!(
+            state
+                .pending_transcripts
+                .flush_session(&db, "s-rep", &wake)
+                .await
+                .is_err(),
+            "still-exhausted writes keep the backlog"
+        );
+        assert!(
+            state
+                .pending_transcripts
+                .has_deferred_report("s-rep", "run:run-1"),
+            "the report re-buffers on failure"
+        );
+        assert_eq!(*woken.lock().expect("woken"), Vec::<String>::new());
+
+        // Space returns: the report commits and wakes the owning bot once.
+        db.run_gates
+            .fail_transcript_disk_full
+            .store(false, Ordering::SeqCst);
+        assert!(
+            state
+                .pending_transcripts
+                .flush_session(&db, "s-rep", &wake)
+                .await
+                .expect("flush"),
+            "flushed"
+        );
+        assert_eq!(*woken.lock().expect("woken"), vec!["b1".to_string()]);
+        let events: Vec<String> = db
+            .pending_bot_inbox("b1")
+            .await
+            .expect("inbox")
+            .into_iter()
+            .filter(|entry| entry.kind == may_protocol::bot::BotInboxKind::SessionEvent)
+            .map(|entry| entry.body)
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].contains("Session s-rep completed: turn answer"));
     }
 
     #[derive(Clone)]

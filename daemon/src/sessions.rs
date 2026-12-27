@@ -115,7 +115,11 @@ pub async fn rewind_inner(
         .await
         .map_err(super::chat::acquire_refusal)?;
     let db = state.db();
-    let _ = state.pending_transcripts.flush_session(&db, id).await;
+    let wake = state.bot_service.wake_callback();
+    let _ = state
+        .pending_transcripts
+        .flush_session(&db, id, &wake)
+        .await;
 
     let rows = match db.get_messages(id).await {
         Ok(rows) => rows,

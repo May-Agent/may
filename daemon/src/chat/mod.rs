@@ -2201,9 +2201,10 @@ async fn flush_turn_persister_resilient(
     agent: Option<&mut MayAgent>,
 ) -> Result<bool, crate::db::ChatDbError> {
     let db = state.db();
+    let wake = state.bot_service.wake_callback();
     let _ = state
         .pending_transcripts
-        .flush_session(&db, session_id)
+        .flush_session(&db, session_id, &wake)
         .await;
     match turn_persister.flush(&db).await {
         Ok(_) => Ok(false),
@@ -2214,10 +2215,10 @@ async fn flush_turn_persister_resilient(
                     %error,
                     "deferring turn transcript writes until home environment disk space returns"
                 );
-                let deferred = turn_persister.take_pending_chat_messages();
+                let (deferred, report) = turn_persister.take_deferred();
                 state
                     .pending_transcripts
-                    .defer_messages(session_id, deferred, cause);
+                    .defer_messages(session_id, deferred, report, cause);
                 if let Some(agent) = agent
                     && let Ok(checkpoint) = agent.export_checkpoint().await
                 {
@@ -2508,7 +2509,7 @@ fn run_agent_loop<'a>(
             use_persisted_context_snapshot,
             kind,
         );
-        match crate::panic_boundary::catch(turn).await {
+        let result = match crate::panic_boundary::catch(turn).await {
             Ok(result) => result,
             Err(panicked) => {
                 let message = panicked.message().to_owned();
@@ -2518,8 +2519,72 @@ fn run_agent_loop<'a>(
                     .await;
                 Err(AgentLoopError::Panicked(message))
             }
+        };
+        if let Err(error) = &result {
+            report_supervised_turn_fallback(state, req, guard, error).await;
         }
+        result
     })
+}
+/// The fallback for an erroring turn that never wrote a terminal record — a
+/// preparation failure, a panic or a stop while preparing. The
+/// `(session_id, turn_key)` marker makes a turn that already reported
+/// through its own end record a no-op, and an unsupervised session or a
+/// queue entry released back for retry produces nothing.
+async fn report_supervised_turn_fallback(
+    state: &Arc<DaemonState>,
+    req: &ChatRequest,
+    guard: &SessionRunGuard,
+    error: &AgentLoopError,
+) {
+    let outcome = match error {
+        // A user- or client-stopped turn is cancelled for the bot; a
+        // daemon-restart stop writes `daemon_exit` and reports nothing.
+        AgentLoopError::Cancelled(reason) if cancels_agent_work(reason) => {
+            crate::db::BotSessionReportOutcome::Cancelled
+        }
+        AgentLoopError::Cancelled(_) | AgentLoopError::BrowserTakeoverPaused(_) => return,
+        AgentLoopError::ClientDisconnectedBeforeStreamStart => {
+            crate::db::BotSessionReportOutcome::Cancelled
+        }
+        _ => crate::db::BotSessionReportOutcome::Failed,
+    };
+    let detail =
+        matches!(outcome, crate::db::BotSessionReportOutcome::Failed).then(|| error.to_string());
+    let report =
+        crate::db::BotSessionReport::for_turn(guard.fence(), req.pending_entry_id, outcome, detail);
+    // A turn whose report rides the deferred-disk backlog needs no second
+    // write: it will land when space returns.
+    if state
+        .pending_transcripts
+        .has_deferred_report(&req.session_id, &report.turn_key)
+    {
+        return;
+    }
+    match state
+        .db()
+        .report_supervised_turn_as_run(guard.fence(), &report)
+        .await
+    {
+        Ok(Some(bot_id)) => state.bot_service.wake_bot(&bot_id),
+        Ok(None) => {}
+        Err(error) => {
+            if let Some(cause) = error.disk_exhaustion_cause() {
+                state.pending_transcripts.defer_messages(
+                    &req.session_id,
+                    Vec::new(),
+                    Some(report),
+                    cause,
+                );
+            } else {
+                tracing::warn!(
+                    session_id = %req.session_id,
+                    %error,
+                    "failed to record supervised turn report"
+                );
+            }
+        }
+    }
 }
 
 /// Sink capturing assistant reply text and errors for a Fusion companion sidekick turn.
@@ -2721,10 +2786,31 @@ async fn finish_cancelled_preparation(
     if !kind.is_resume() {
         let record = TurnEndRecord::new(end_kind_of_cancellation(reason));
         let message = ChatMessage::turn_end(&record, jiff::Timestamp::now());
-        let _ = state
+        // A user- or client-stopped supervised turn reports cancelled with
+        // its end record; a `daemon_exit` record reports nothing.
+        let report = matches!(record.kind, TurnEndKind::Interrupted).then(|| {
+            crate::db::BotSessionReport::for_turn(
+                guard.fence(),
+                req.pending_entry_id,
+                crate::db::BotSessionReportOutcome::Cancelled,
+                None,
+            )
+        });
+        match state
             .db()
-            .append_chat_messages_as_run(guard.fence(), &[message])
-            .await;
+            .append_chat_messages_as_run_with_report(guard.fence(), &[message], report.as_ref())
+            .await
+        {
+            Ok((_, Some(bot_id))) => state.bot_service.wake_bot(&bot_id),
+            Ok((_, None)) => {}
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %req.session_id,
+                    %error,
+                    "failed to persist the cancelled turn's end record"
+                );
+            }
+        }
     }
     if let Some(entry_id) = req.pending_entry_id {
         let _ = state
@@ -3050,7 +3136,11 @@ fn run_agent_loop_attempts<'a>(
                 last_todo_hash: None,
                 tasks_accepted,
                 tasks_edits: std::collections::HashMap::new(),
-                turn_persister: turn_persister::TurnPersister::new(guard.fence().clone()),
+                turn_persister: turn_persister::TurnPersister::for_turn(
+                    guard.fence().clone(),
+                    req.pending_entry_id,
+                    state.bot_service.wake_callback(),
+                ),
                 first_agent_event_seen: false,
                 first_visible_tool_seen: false,
                 first_text_seen: false,
@@ -4367,9 +4457,10 @@ async fn resolve_session_context_inner(
     }
 
     let db = state.db();
+    let wake = state.bot_service.wake_callback();
     let _ = state
         .pending_transcripts
-        .flush_session(&db, session_id.as_str())
+        .flush_session(&db, session_id.as_str(), &wake)
         .await;
     let (session_row, mut history, runtime_opt, raw_transcript, raw_snapshot) = if load_cold_replay
     {
@@ -4544,6 +4635,7 @@ async fn resolve_session_context_inner(
             state.pending_transcripts.defer_messages(
                 session_id.as_str(),
                 vec![ChatMessage::hidden_context(disk_alert.clone())],
+                None,
                 cause,
             );
             if !hidden_context_parts.iter().any(|part| part == &disk_alert) {
@@ -4733,6 +4825,7 @@ async fn resolve_session_context_inner(
                     state.pending_transcripts.defer_messages(
                         session_id.as_str(),
                         vec![ChatMessage::hidden_context(alert.clone()), user_message],
+                        None,
                         cause,
                     );
                     let _ = state.pending_transcripts.take_alert(session_id.as_str());
@@ -7135,6 +7228,288 @@ mod tests {
         );
     }
 
+    /// Registers `bot` supervising "session" for the report tests.
+    async fn supervise_session(state: &std::sync::Arc<DaemonState>, bot_id: &str) {
+        let db = state.db();
+        db.create_bot(crate::db::NewBotRow {
+            id: bot_id,
+            agent_id: "swift-amber-fox",
+            name: "Bot",
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: &may_protocol::bot::BotApprovalPolicy::default(),
+        })
+        .await
+        .expect("bot");
+        db.register_bot_supervised_session(bot_id, "session")
+            .await
+            .expect("supervise");
+    }
+
+    /// Bodies of `session_event` rows `bot_id` has been sent.
+    async fn session_event_bodies(
+        state: &std::sync::Arc<DaemonState>,
+        bot_id: &str,
+    ) -> Vec<String> {
+        state
+            .db()
+            .pending_bot_inbox(bot_id)
+            .await
+            .expect("inbox")
+            .into_iter()
+            .filter(|entry| entry.kind == may_protocol::bot::BotInboxKind::SessionEvent)
+            .map(|entry| entry.body)
+            .collect()
+    }
+
+    /// A completed supervised turn enqueues exactly one `session_event`.
+    #[tokio::test]
+    async fn a_completed_supervised_turn_reports_to_its_bot() {
+        let provider_a = stub_provider(vec![sse_text("turn answer")]).await;
+        let provider_b = stub_provider(Vec::new()).await;
+        let may_dir = tempfile::tempdir().expect("may dir");
+        let state = failover_state(may_dir.path(), &provider_a, &provider_b).await;
+        supervise_session(&state, "b1").await;
+
+        run_prompt_turn(&state, &mut TestSink::default())
+            .await
+            .expect("turn completes");
+
+        let bodies = session_event_bodies(&state, "b1").await;
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("Session session completed"),
+            "body: {}",
+            bodies[0]
+        );
+        assert!(bodies[0].contains("turn answer"));
+
+        // A second turn under a new run reports again — the dedup is per
+        // turn, not per session.
+        run_prompt_turn(&state, &mut TestSink::default())
+            .await
+            .expect("second turn");
+        assert_eq!(session_event_bodies(&state, "b1").await.len(), 2);
+    }
+
+    /// A queued supervised turn reports under its own `queue:` key.
+    #[tokio::test]
+    async fn queued_supervised_turns_report_each_entry() {
+        let provider_a = stub_provider(vec![sse_text("one"), sse_text("two")]).await;
+        let provider_b = stub_provider(Vec::new()).await;
+        let may_dir = tempfile::tempdir().expect("may dir");
+        let state = failover_state(may_dir.path(), &provider_a, &provider_b).await;
+        supervise_session(&state, "b1").await;
+        queue_messages(&state, &["first", "second"]).await;
+
+        let guard = state
+            .runtime_service
+            .runs()
+            .acquire("session")
+            .await
+            .expect("acquire run");
+        super::dispatch_follow_ups(state.clone(), guard)
+            .await
+            .expect("both queued turns run");
+
+        let bodies = session_event_bodies(&state, "b1").await;
+        assert_eq!(bodies.len(), 2, "each queued turn reports once");
+        assert!(bodies[0].contains("completed"));
+        assert!(bodies[1].contains("completed"));
+    }
+
+    /// A turn failing before it ever reached the model reports `failed`
+    /// through the run boundary's fallback.
+    #[tokio::test]
+    async fn a_failed_supervised_turn_reports_the_failure() {
+        let provider_a = stub_provider(Vec::new()).await;
+        let provider_b = stub_provider(Vec::new()).await;
+        let may_dir = tempfile::tempdir().expect("may dir");
+        let state = failover_state(may_dir.path(), &provider_a, &provider_b).await;
+        supervise_session(&state, "b1").await;
+        // An unknown model selector fails preparation immediately.
+        state
+            .db()
+            .create_session("broken", Some("t"), Some("nope::missing"))
+            .await
+            .expect("session");
+        state
+            .db()
+            .register_bot_supervised_session("b1", "broken")
+            .await
+            .expect("supervise broken");
+
+        let req = ChatRequest {
+            session_id: "broken".to_string(),
+            content: "hello".to_string(),
+            attachments: Vec::new(),
+            hidden_context_xml: None,
+            delivery_mode: crate::session::PendingUserMessageMode::default(),
+            pending_entry_id: None,
+        };
+        let guard = state
+            .runtime_service
+            .runs()
+            .acquire("broken")
+            .await
+            .expect("acquire run");
+        let result = run_agent_loop(
+            &state,
+            &req,
+            &mut TestSink::default(),
+            &guard,
+            true,
+            true,
+            &super::TurnKind::Prompt,
+        )
+        .await;
+        assert!(result.is_err(), "preparation fails: {result:?}");
+        let _ = guard.finish_idle(crate::session::RunOutcome::Failed).await;
+
+        let bodies = session_event_bodies(&state, "b1").await;
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("Session broken failed"),
+            "body: {}",
+            bodies[0]
+        );
+    }
+
+    /// A user-stopped supervised turn reports `was cancelled`.
+    #[tokio::test]
+    async fn a_cancelled_supervised_turn_reports_the_cancel() {
+        let provider = stub_provider(vec!["stall:partial".to_string()]).await;
+        let may_dir = tempfile::tempdir().expect("may dir");
+        let state = failover_state(may_dir.path(), &provider, &provider).await;
+        supervise_session(&state, "b1").await;
+        let mut sink = TestSink::default();
+        let stop = async {
+            last_body(&provider, 1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert!(
+                state
+                    .runtime_service
+                    .runs()
+                    .cancel("session", crate::session::CancelReason::User),
+                "the run is live"
+            );
+        };
+        let (result, ()) = tokio::join!(run_prompt_turn(&state, &mut sink), stop);
+        assert!(
+            matches!(result, Err(super::AgentLoopError::Cancelled(_))),
+            "cancelled: {result:?}"
+        );
+        let bodies = session_event_bodies(&state, "b1").await;
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains("was cancelled"), "body: {}", bodies[0]);
+    }
+
+    /// A daemon-restart stop writes `daemon_exit`: the bot gets no event.
+    #[tokio::test]
+    async fn a_daemon_restart_stop_reports_nothing() {
+        let provider = stub_provider(vec!["stall:partial".to_string()]).await;
+        let may_dir = tempfile::tempdir().expect("may dir");
+        let state = failover_state(may_dir.path(), &provider, &provider).await;
+        supervise_session(&state, "b1").await;
+        let mut sink = TestSink::default();
+        let stop = async {
+            // Wait on the actual provider request: the turn is live.
+            last_body(&provider, 1).await;
+            assert!(
+                state
+                    .runtime_service
+                    .runs()
+                    .cancel("session", crate::session::CancelReason::DaemonRestarting),
+                "the run is live"
+            );
+        };
+        let (result, ()) = tokio::join!(run_prompt_turn(&state, &mut sink), stop);
+        assert!(
+            matches!(result, Err(super::AgentLoopError::Cancelled(_))),
+            "restart stop is a cancellation: {result:?}"
+        );
+        assert_eq!(
+            session_event_bodies(&state, "b1").await,
+            Vec::<String>::new()
+        );
+    }
+
+    /// A supervising bot with a live loop wakes on the committed event: its
+    /// resident run consumes the inbox and the notice reaches the model.
+    #[tokio::test]
+    async fn a_supervised_turn_wakes_its_live_bot() {
+        let provider_a = stub_provider(vec![sse_text("turn answer"), sse_text("bot reply")]).await;
+        let provider_b = stub_provider(Vec::new()).await;
+        let may_dir = tempfile::tempdir().expect("may dir");
+        let state = failover_state(may_dir.path(), &provider_a, &provider_b).await;
+        // A real enabled bot on the same stub provider as the session model.
+        let bot = state
+            .bot_service
+            .create_bot(may_protocol::bot::CreateBotRequest {
+                name: "Watcher".to_string(),
+                persona: None,
+                model: Some("a::gpt-4o".to_string()),
+                profile_id: None,
+                enabled: true,
+                approval_policy: may_protocol::bot::BotApprovalPolicy::default(),
+            })
+            .await
+            .expect("bot loop starts");
+        state
+            .db()
+            .register_bot_supervised_session(&bot.id, "session")
+            .await
+            .expect("supervise");
+
+        run_prompt_turn(&state, &mut TestSink::default())
+            .await
+            .expect("turn completes");
+
+        // The session's request, then the woken bot's own model call.
+        last_body(&provider_a, 1).await;
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            body_containing(&provider_a, "session session completed"),
+        )
+        .await
+        .expect("the woken bot reaches the model with the notice");
+        assert!(
+            body.contains("session session completed: turn answer"),
+            "body: {body}"
+        );
+    }
+
+    /// A turn of an unsupervised session produces no `session_event`.
+    #[tokio::test]
+    async fn an_unsupervised_turn_reports_nothing() {
+        let provider_a = stub_provider(vec![sse_text("answer")]).await;
+        let provider_b = stub_provider(Vec::new()).await;
+        let may_dir = tempfile::tempdir().expect("may dir");
+        let state = failover_state(may_dir.path(), &provider_a, &provider_b).await;
+        // A bot exists but supervises another session.
+        supervise_session(&state, "b1").await;
+        state
+            .db()
+            .create_session("other", Some("t"), Some("a::gpt-4o"))
+            .await
+            .expect("other");
+        state
+            .db()
+            .execute_for_test("UPDATE bot_supervised_sessions SET session_id = 'other'")
+            .await
+            .expect("repoint");
+
+        run_prompt_turn(&state, &mut TestSink::default())
+            .await
+            .expect("turn completes");
+        assert_eq!(
+            session_event_bodies(&state, "b1").await,
+            Vec::<String>::new()
+        );
+    }
+
     /// A message enqueued on an idle session starts a turn that ends with the
     /// session idle and its recap timer armed.
     #[tokio::test]
@@ -8971,6 +9346,7 @@ mod tests {
         let provider = stub_provider(vec![format!("stall:{thinking}")]).await;
         let may_dir = tempfile::tempdir().expect("may dir");
         let state = failover_state(may_dir.path(), &provider, &provider).await;
+        supervise_session(&state, "b1").await;
         let mut sink = TestSink::default();
         let takeover = async {
             last_body(&provider, 1).await;
@@ -9000,6 +9376,11 @@ mod tests {
                 .await
                 .expect("takeover state loads"),
             "the takeover is still active"
+        );
+        assert_eq!(
+            session_event_bodies(&state, "b1").await,
+            Vec::<String>::new(),
+            "a paused turn never reports a terminal event"
         );
     }
 

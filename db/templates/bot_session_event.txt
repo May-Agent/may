@@ -1,0 +1,5 @@
+Session {{ session_id }} {{ verb }}
+{%- match detail -%}
+{%- when Some with (detail) %}: {{ detail }}
+{%- when None -%}
+{%- endmatch -%}
