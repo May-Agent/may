@@ -178,4 +178,6 @@ CREATE TABLE IF NOT EXISTS bot_store_fact_queue (id INTEGER PRIMARY KEY AUTOINCR
 CREATE INDEX IF NOT EXISTS idx_bot_store_fact_queue_bot ON bot_store_fact_queue(bot_id, status, id);
 CREATE TABLE IF NOT EXISTS bot_active_batches (bot_id TEXT PRIMARY KEY, batch_id INTEGER NOT NULL, needs_reply BOOLEAN NOT NULL, recall TEXT, checkpointed_ops INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS bot_operations (bot_id TEXT NOT NULL, batch_id INTEGER NOT NULL, call_id TEXT NOT NULL, name TEXT NOT NULL, args_json TEXT NOT NULL, result_json TEXT, started_at TEXT NOT NULL, PRIMARY KEY (bot_id, batch_id, call_id));
+CREATE TABLE IF NOT EXISTS bot_fact_operations (queue_id INTEGER PRIMARY KEY, bot_id TEXT NOT NULL, operation_id TEXT NOT NULL, UNIQUE(bot_id,operation_id));
+CREATE TABLE IF NOT EXISTS bot_memory_index (bot_id TEXT NOT NULL, path TEXT NOT NULL, hash TEXT, dirty INTEGER NOT NULL, PRIMARY KEY(bot_id,path));
 CREATE TABLE IF NOT EXISTS session_truman (session_id TEXT PRIMARY KEY, prompt TEXT NOT NULL, model TEXT NOT NULL, effort TEXT, updated_at TEXT NOT NULL);

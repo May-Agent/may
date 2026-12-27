@@ -179,6 +179,9 @@ pub struct BotStoreFactRow {
     pub id: i64,
     /// Owning bot id.
     pub bot_id: String,
+    /// Journal operation id this queue item carries (`may_{batch}_{seq}`);
+    /// rows enqueued before the mapping table existed get `legacy_{id}`.
+    pub operation_id: String,
     /// Natural-language fact, correction, or deletion instruction.
     pub fact: String,
     /// Originating message UTC timestamp.
@@ -533,6 +536,7 @@ impl From<RawBotScheduleRow> for BotScheduleItem {
 struct RawStoreFactRow {
     id: i64,
     bot_id: String,
+    operation_id: Option<String>,
     fact: String,
     source_time: String,
     source_agent: Option<String>,
@@ -561,11 +565,20 @@ struct RawBotOperationRow {
     started_at: String,
 }
 
+#[derive(Debug, serde::Deserialize, skyzen::FromRow)]
+struct PathHashRow {
+    path: String,
+    hash: Option<String>,
+}
+
 impl From<RawStoreFactRow> for BotStoreFactRow {
     fn from(row: RawStoreFactRow) -> Self {
         Self {
             id: row.id,
             bot_id: row.bot_id,
+            operation_id: row
+                .operation_id
+                .unwrap_or_else(|| format!("legacy_{}", row.id)),
             fact: row.fact,
             source_time: row.source_time,
             source_agent: row.source_agent,
@@ -727,6 +740,8 @@ impl ChatDb {
             "DELETE FROM bot_approvals WHERE bot_id = ?",
             "DELETE FROM bot_schedules WHERE bot_id = ?",
             "DELETE FROM bot_store_fact_queue WHERE bot_id = ?",
+            "DELETE FROM bot_fact_operations WHERE bot_id = ?",
+            "DELETE FROM bot_memory_index WHERE bot_id = ?",
             "DELETE FROM bot_active_batches WHERE bot_id = ?",
             "DELETE FROM bot_operations WHERE bot_id = ?",
             "DELETE FROM bots WHERE id = ?",
@@ -2014,37 +2029,80 @@ impl ChatDb {
 
     // ── Serial store_fact Queue ─────────────────────────────────
 
-    /// Enqueues a `store_fact` request into the bot's durable FIFO queue.
+    /// Enqueues a `store_fact` request into the bot's durable FIFO queue in
+    /// one transaction, binding it to the journal `operation_id` that issued
+    /// it. When a mapping for `(bot_id, operation_id)` already exists the
+    /// previously enqueued row is returned instead, so a recovered call can
+    /// never queue the same fact twice.
     ///
     /// # Errors
     /// Returns [`ChatDbError`] on storage failure.
     pub async fn enqueue_bot_store_fact(
         &self,
         bot_id: &str,
+        operation_id: &str,
         fact: &str,
         source_time: &str,
         source_agent: Option<&str>,
     ) -> Result<BotStoreFactRow, ChatDbError> {
+        let mut tx = self.db.begin().await?;
+        let existing = query!(
+            tx,
+            "SELECT q.id, q.bot_id, o.operation_id, q.fact, q.source_time, q.source_agent, q.status, q.commit_sha, q.error, q.created_at, q.finished_at FROM bot_fact_operations o JOIN bot_store_fact_queue q ON q.id = o.queue_id WHERE o.bot_id = ? AND o.operation_id = ?",
+            bot_id,
+            operation_id
+        )
+        .fetch_optional::<RawStoreFactRow>()
+        .await?;
+        if let Some(row) = existing {
+            tx.commit().await?;
+            return Ok(BotStoreFactRow::from(row));
+        }
         let now = jiff::Timestamp::now().to_string();
-        query!(
-            self.db,
-            "INSERT INTO bot_store_fact_queue (bot_id, fact, source_time, source_agent, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+        let mut row = query!(
+            tx,
+            "INSERT INTO bot_store_fact_queue (bot_id, fact, source_time, source_agent, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?) RETURNING id, bot_id, NULL AS operation_id, fact, source_time, source_agent, status, commit_sha, error, created_at, finished_at",
             bot_id,
             fact,
             source_time,
             source_agent,
             now.as_str()
         )
-        .execute()
-        .await?;
-        let row = query!(
-            self.db,
-            "SELECT id, bot_id, fact, source_time, source_agent, status, commit_sha, error, created_at, finished_at FROM bot_store_fact_queue WHERE bot_id = ? ORDER BY id DESC LIMIT 1",
-            bot_id
-        )
         .fetch_one::<RawStoreFactRow>()
         .await?;
+        query!(
+            tx,
+            "INSERT INTO bot_fact_operations (queue_id, bot_id, operation_id) VALUES (?, ?, ?)",
+            row.id,
+            bot_id,
+            operation_id
+        )
+        .execute()
+        .await?;
+        tx.commit().await?;
+        row.operation_id = Some(operation_id.to_string());
         Ok(BotStoreFactRow::from(row))
+    }
+
+    /// Returns the queue row bound to journal `operation_id`, if the
+    /// `store_fact` call it belongs to already enqueued durably.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure.
+    pub async fn bot_fact_operation(
+        &self,
+        bot_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<BotStoreFactRow>, ChatDbError> {
+        let row = query!(
+            self.db,
+            "SELECT q.id, q.bot_id, o.operation_id, q.fact, q.source_time, q.source_agent, q.status, q.commit_sha, q.error, q.created_at, q.finished_at FROM bot_fact_operations o JOIN bot_store_fact_queue q ON q.id = o.queue_id WHERE o.bot_id = ? AND o.operation_id = ?",
+            bot_id,
+            operation_id
+        )
+        .fetch_optional::<RawStoreFactRow>()
+        .await?;
+        Ok(row.map(BotStoreFactRow::from))
     }
 
     /// Returns the next pending `store_fact` item in FIFO order for `bot_id`.
@@ -2057,7 +2115,7 @@ impl ChatDb {
     ) -> Result<Option<BotStoreFactRow>, ChatDbError> {
         let row = query!(
             self.db,
-            "SELECT id, bot_id, fact, source_time, source_agent, status, commit_sha, error, created_at, finished_at FROM bot_store_fact_queue WHERE bot_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 1",
+            "SELECT q.id, q.bot_id, o.operation_id, q.fact, q.source_time, q.source_agent, q.status, q.commit_sha, q.error, q.created_at, q.finished_at FROM bot_store_fact_queue q LEFT JOIN bot_fact_operations o ON o.queue_id = q.id WHERE q.bot_id = ? AND q.status = 'pending' ORDER BY q.id ASC LIMIT 1",
             bot_id
         )
         .fetch_optional::<RawStoreFactRow>()
@@ -2065,29 +2123,192 @@ impl ChatDb {
         Ok(row.map(BotStoreFactRow::from))
     }
 
-    /// Marks a `store_fact` queue row completed or failed.
+    /// Marks a pending `store_fact` queue row rejected with `error`.
     ///
     /// # Errors
-    /// Returns [`ChatDbError`] on storage failure.
-    pub async fn finish_bot_store_fact(
-        &self,
-        id: i64,
-        commit_sha: Option<&str>,
-        error: Option<&str>,
-    ) -> Result<(), ChatDbError> {
-        let status = if error.is_some() { "failed" } else { "done" };
+    /// Returns [`ChatDbError`] on storage failure or when the row is not
+    /// pending anymore.
+    pub async fn fail_bot_store_fact(&self, id: i64, error: &str) -> Result<(), ChatDbError> {
         let finished_at = jiff::Timestamp::now().to_string();
-        query!(
+        let affected = query!(
             self.db,
-            "UPDATE bot_store_fact_queue SET status = ?, commit_sha = ?, error = ?, finished_at = ? WHERE id = ?",
-            status,
-            commit_sha,
+            "UPDATE bot_store_fact_queue SET status = 'failed', error = ?, finished_at = ? WHERE id = ? AND status = 'pending'",
             error,
             finished_at.as_str(),
             id
         )
         .execute()
+        .await?
+        .rows_written;
+        if affected != 1 {
+            return Err(storage_error(format!(
+                "failing store_fact {id} matched {affected} pending rows"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Atomically acknowledges one published `store_fact` commit: flips the
+    /// still-pending queue row to `done` with its `sha` and records the
+    /// published leaf manifest for the search index — changed or new paths
+    /// upsert `dirty = 1`, disappeared paths become `hash = NULL` tombstones
+    /// (`dirty = 1`), and already-dirty entries stay dirty until the index
+    /// worker acknowledges them.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure or when the queue row is
+    /// not pending anymore.
+    pub async fn complete_bot_store_fact(
+        &self,
+        item: &BotStoreFactRow,
+        sha: &str,
+        hashes: &std::collections::HashMap<String, String>,
+    ) -> Result<(), ChatDbError> {
+        let mut tx = self.db.begin().await?;
+        let affected = query!(
+            tx,
+            "UPDATE bot_store_fact_queue SET status = 'done', commit_sha = ?, finished_at = ? WHERE id = ? AND status = 'pending'",
+            sha,
+            jiff::Timestamp::now().to_string().as_str(),
+            item.id
+        )
+        .execute()
+        .await?
+        .rows_written;
+        if affected != 1 {
+            return Err(storage_error(format!(
+                "completing store_fact {} for bot {} matched {affected} pending rows",
+                item.id, item.bot_id
+            )));
+        }
+        Self::write_bot_memory_manifest_tx(&mut tx, &item.bot_id, hashes, false).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Seeds `bot_memory_index` from the existing live memory tree so the
+    /// durable index outbox covers installs that predate it — every live
+    /// leaf becomes a dirty upsert (a full refresh, as the old startup sync
+    /// did) and every recorded leaf missing from the live tree becomes a
+    /// dirty tombstone.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure.
+    pub async fn seed_bot_memory_index(
+        &self,
+        bot_id: &str,
+        hashes: &std::collections::HashMap<String, String>,
+    ) -> Result<(), ChatDbError> {
+        let mut tx = self.db.begin().await?;
+        Self::write_bot_memory_manifest_tx(&mut tx, bot_id, hashes, true).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Writes the desired leaf manifest inside `tx`: `refresh` marks every
+    /// supplied leaf dirty (the startup full refresh), while an incremental
+    /// write only dirties leaves whose hash changed; any stored leaf absent
+    /// from `hashes` becomes a `hash = NULL` tombstone.
+    async fn write_bot_memory_manifest_tx(
+        tx: &mut skyzen_services::DbTransaction,
+        bot_id: &str,
+        hashes: &std::collections::HashMap<String, String>,
+        refresh: bool,
+    ) -> Result<(), ChatDbError> {
+        let stored = query!(
+            tx,
+            "SELECT path, hash FROM bot_memory_index WHERE bot_id = ?",
+            bot_id
+        )
+        .fetch_all::<PathHashRow>()
         .await?;
+        let stored_map: std::collections::HashMap<&str, Option<&str>> = stored
+            .iter()
+            .map(|row| (row.path.as_str(), row.hash.as_deref()))
+            .collect();
+        for (path, hash) in hashes {
+            if refresh || stored_map.get(path.as_str()) != Some(&Some(hash.as_str())) {
+                query!(
+                    tx,
+                    "INSERT INTO bot_memory_index (bot_id, path, hash, dirty) VALUES (?, ?, ?, 1) ON CONFLICT(bot_id, path) DO UPDATE SET hash = excluded.hash, dirty = 1",
+                    bot_id,
+                    path.as_str(),
+                    hash.as_str()
+                )
+                .execute()
+                .await?;
+            }
+        }
+        for row in &stored {
+            if !hashes.contains_key(&row.path) && row.hash.is_some() {
+                query!(
+                    tx,
+                    "UPDATE bot_memory_index SET hash = NULL, dirty = 1 WHERE bot_id = ? AND path = ?",
+                    bot_id,
+                    row.path.as_str()
+                )
+                .execute()
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns every dirty `bot_memory_index` row `(path, desired hash)` —
+    /// `None` marks a tombstone the index must delete.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure.
+    pub async fn pending_bot_memory_index(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<(String, Option<String>)>, ChatDbError> {
+        let rows = query!(
+            self.db,
+            "SELECT path, hash FROM bot_memory_index WHERE bot_id = ? AND dirty = 1 ORDER BY path",
+            bot_id
+        )
+        .fetch_all::<PathHashRow>()
+        .await?;
+        Ok(rows.into_iter().map(|row| (row.path, row.hash)).collect())
+    }
+
+    /// Acknowledges one applied index change: a leaf upsert clears `dirty`
+    /// only while the recorded hash still matches what was applied, and a
+    /// tombstone (`hash = NULL`) is deleted only while no newer manifest
+    /// rewrite reverted it.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure.
+    pub async fn ack_bot_memory_index(
+        &self,
+        bot_id: &str,
+        path: &str,
+        hash: Option<&str>,
+    ) -> Result<(), ChatDbError> {
+        match hash {
+            Some(hash) => {
+                query!(
+                    self.db,
+                    "UPDATE bot_memory_index SET dirty = 0 WHERE bot_id = ? AND path = ? AND dirty = 1 AND hash = ?",
+                    bot_id,
+                    path,
+                    hash
+                )
+                .execute()
+                .await?;
+            }
+            None => {
+                query!(
+                    self.db,
+                    "DELETE FROM bot_memory_index WHERE bot_id = ? AND path = ? AND dirty = 1 AND hash IS NULL",
+                    bot_id,
+                    path
+                )
+                .execute()
+                .await?;
+            }
+        }
         Ok(())
     }
 }
@@ -2391,6 +2612,169 @@ mod tests {
                 .tool_surface_hash,
             "test",
             "the aborted begin must not have replaced the stored checkpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_store_fact_operation_mapping_is_idempotent_and_fifo() {
+        let dir = tempdir().expect("tempdir");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db");
+        let policy = BotApprovalPolicy::default();
+        db.create_bot(NewBotRow {
+            id: "b1",
+            agent_id: "swift-amber-fox",
+            name: "Bridge",
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: &policy,
+        })
+        .await
+        .expect("create bot");
+
+        // Same operation id never enqueues twice.
+        let first = db
+            .enqueue_bot_store_fact("b1", "may_1_1", "fact one", "t0", None)
+            .await
+            .expect("enqueue 1");
+        let repeat = db
+            .enqueue_bot_store_fact("b1", "may_1_1", "fact one", "t0", None)
+            .await
+            .expect("enqueue repeat");
+        assert_eq!(first.id, repeat.id);
+        assert_eq!(first.operation_id, "may_1_1");
+
+        let second = db
+            .enqueue_bot_store_fact("b1", "may_1_2", "fact two", "t1", None)
+            .await
+            .expect("enqueue 2");
+        assert_ne!(second.id, first.id);
+
+        // Lookup by operation id + FIFO head carries the operation id.
+        let mapped = db
+            .bot_fact_operation("b1", "may_1_1")
+            .await
+            .expect("mapping")
+            .expect("present");
+        assert_eq!(mapped.id, first.id);
+        let head = db
+            .next_pending_bot_store_fact("b1")
+            .await
+            .expect("pending")
+            .expect("head");
+        assert_eq!(head.id, first.id);
+        assert_eq!(head.operation_id, "may_1_1");
+
+        // A pre-migration row without a mapping gets a stable legacy id.
+        db.execute_for_test(
+            "INSERT INTO bot_store_fact_queue (bot_id, fact, source_time, status, created_at) VALUES ('b1', 'old fact', 't', 'pending', 'now')",
+        )
+        .await
+        .expect("legacy row");
+        db.complete_bot_store_fact(&first, "sha1", &std::collections::HashMap::new())
+            .await
+            .expect("complete 1");
+        db.complete_bot_store_fact(&second, "sha2", &std::collections::HashMap::new())
+            .await
+            .expect("complete 2");
+        let legacy = db
+            .next_pending_bot_store_fact("b1")
+            .await
+            .expect("pending")
+            .expect("legacy head");
+        assert_eq!(legacy.operation_id, format!("legacy_{}", legacy.id));
+    }
+
+    #[tokio::test]
+    async fn bot_memory_index_manifest_and_conditional_acks() {
+        let dir = tempdir().expect("tempdir");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db");
+        let policy = BotApprovalPolicy::default();
+        db.create_bot(NewBotRow {
+            id: "b1",
+            agent_id: "swift-amber-fox",
+            name: "Bridge",
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: &policy,
+        })
+        .await
+        .expect("create bot");
+
+        // Startup seed marks every live leaf dirty.
+        db.seed_bot_memory_index(
+            "b1",
+            &std::collections::HashMap::from([("old.md".to_string(), "h0".to_string())]),
+        )
+        .await
+        .expect("seed");
+        assert_eq!(
+            db.pending_bot_memory_index("b1").await.expect("pending"),
+            vec![("old.md".to_string(), Some("h0".to_string()))]
+        );
+
+        // Publishing a commit records the desired manifest: the new leaves go
+        // dirty and the vanished `old.md` becomes a tombstone.
+        let item = db
+            .enqueue_bot_store_fact("b1", "may_9_1", "fact", "t", None)
+            .await
+            .expect("enqueue");
+        db.complete_bot_store_fact(
+            &item,
+            "sha1",
+            &std::collections::HashMap::from([
+                ("a.md".to_string(), "h1".to_string()),
+                ("b.md".to_string(), "h2".to_string()),
+            ]),
+        )
+        .await
+        .expect("complete");
+        let pending = db.pending_bot_memory_index("b1").await.expect("pending");
+        assert_eq!(
+            pending,
+            vec![
+                ("a.md".to_string(), Some("h1".to_string())),
+                ("b.md".to_string(), Some("h2".to_string())),
+                ("old.md".to_string(), None),
+            ]
+        );
+
+        // Acks are conditional on the recorded hash.
+        db.ack_bot_memory_index("b1", "a.md", Some("WRONG"))
+            .await
+            .expect("wrong-hash ack");
+        assert!(
+            db.pending_bot_memory_index("b1")
+                .await
+                .expect("pending")
+                .iter()
+                .any(|(p, _)| p == "a.md"),
+            "a mismatched ack must not clear the dirty row"
+        );
+        db.ack_bot_memory_index("b1", "a.md", Some("h1"))
+            .await
+            .expect("ack a");
+        db.ack_bot_memory_index("b1", "old.md", None)
+            .await
+            .expect("ack tombstone");
+        assert_eq!(
+            db.pending_bot_memory_index("b1").await.expect("pending"),
+            vec![("b.md".to_string(), Some("h2".to_string()))]
+        );
+
+        // The queue row is done exactly once: a second complete fails.
+        assert!(
+            db.complete_bot_store_fact(&item, "sha1", &std::collections::HashMap::new())
+                .await
+                .is_err(),
+            "a non-pending row must not be re-acknowledged"
         );
     }
 }

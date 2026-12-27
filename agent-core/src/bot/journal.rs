@@ -200,6 +200,17 @@ impl BatchJournal {
         }
     }
 
+    /// The journal call id of `provider_call_id`'s oldest unconsumed call,
+    /// without consuming it — a tool running right now needs its own id
+    /// while `after_tool` still owns the pop.
+    #[must_use]
+    pub fn active_call_id(&self, provider_call_id: &str) -> Option<&str> {
+        self.journal_ids
+            .get(provider_call_id)
+            .and_then(VecDeque::front)
+            .map(String::as_str)
+    }
+
     /// The journal call id registered for `provider_call_id`, if any.
     pub fn journal_call_id(&mut self, provider_call_id: &str) -> Option<String> {
         self.journal_ids

@@ -16,7 +16,7 @@ use aither_core::LanguageModel;
 use aither_core::llm::Message;
 use aither_sandbox::{Grants, Interpreter, NetworkPolicyConfig};
 use askama::Template;
-use may_db::ChatDb;
+use may_db::{BotStoreFactRow, ChatDb};
 use may_protocol::bot::{BotMemoryCommit, BotMemoryNode, SeenMemory, SeenMemoryLedger};
 use may_protocol::session_layout::BotPaths;
 use may_repo_search::{CollectionBackend, Document, RepoSearchError};
@@ -704,36 +704,133 @@ fn copy_dir_contents(src: &Path, dst: &Path) -> Result<(), BotMemoryError> {
     Ok(())
 }
 
-/// Atomically publishes `staging_dir` into `live_dir` by staging into a sibling
-/// directory and swapping names so concurrent `recall` readers never see a half-written tree.
+/// The commit `memory.git`'s HEAD records for `operation_id`, if any.
 ///
-/// # Errors
-/// Returns [`BotMemoryError::Io`] on filesystem failure.
+/// The `store_fact` FIFO is serial: an operation whose commit landed but
+/// whose finish was never acknowledged is necessarily still HEAD, so an
+/// exact match on the final `May-Operation:` trailer means curation must
+/// not run again. [`git2::ErrorCode::UnbornBranch`] (and a missing repo) is
+/// "no commit yet" while every other lookup failure is real corruption/IO.
 #[allow(clippy::disallowed_methods, reason = "runs inside blocking::unblock")]
-pub fn publish_staging_atomically(
-    staging_dir: &Path,
+fn committed_head_sha(
+    git_dir: &Path,
+    operation_id: &str,
+) -> Result<Option<String>, BotMemoryError> {
+    if !git_dir.exists() {
+        return Ok(None);
+    }
+    let repo = git2::Repository::open_bare(git_dir)
+        .map_err(|error| BotMemoryError::Git(format!("open memory.git: {error}")))?;
+    let head = match repo.head() {
+        Ok(head) => head,
+        Err(error) if error.code() == git2::ErrorCode::UnbornBranch => return Ok(None),
+        Err(error) => {
+            return Err(BotMemoryError::Git(format!(
+                "memory.git HEAD lookup: {error}"
+            )));
+        }
+    };
+    let commit = head
+        .peel_to_commit()
+        .map_err(|error| BotMemoryError::Git(format!("memory.git HEAD commit: {error}")))?;
+    let trailer = format!("May-Operation: {operation_id}");
+    let message = std::str::from_utf8(commit.message_bytes()).map_err(|error| {
+        BotMemoryError::Git(format!("memory.git HEAD message is not UTF-8: {error}"))
+    })?;
+    // Exact comparison of the final non-empty line: a verbatim quote may
+    // legitimately contain a similar line anywhere earlier.
+    let committed = message
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|last| last.trim_end() == trailer);
+    Ok(committed.then(|| commit.id().to_string()))
+}
+
+/// Materializes commit `sha`'s tree into empty `target` through a
+/// bare-repository checkout (no index writes, no filters).
+#[allow(clippy::disallowed_methods, reason = "runs inside blocking::unblock")]
+fn checkout_commit_tree(git_dir: &Path, sha: &str, target: &Path) -> Result<(), BotMemoryError> {
+    let repo = git2::Repository::open_bare(git_dir)
+        .map_err(|error| BotMemoryError::Git(format!("open memory.git: {error}")))?;
+    let oid = git2::Oid::from_str(sha)
+        .map_err(|error| BotMemoryError::Git(format!("memory.git commit oid `{sha}`: {error}")))?;
+    let commit = repo
+        .find_commit(oid)
+        .map_err(|error| BotMemoryError::Git(format!("memory.git commit `{sha}`: {error}")))?;
+    let tree = commit
+        .tree()
+        .map_err(|error| BotMemoryError::Git(format!("memory.git tree for `{sha}`: {error}")))?;
+    let mut options = git2::build::CheckoutBuilder::new();
+    options
+        .target_dir(target)
+        .force()
+        .update_index(false)
+        .disable_filters(true);
+    repo.checkout_tree(tree.as_object(), Some(&mut options))
+        .map_err(|error| BotMemoryError::Git(format!("memory.git tree checkout: {error}")))?;
+    Ok(())
+}
+
+/// Atomically swaps materialized `incoming` with `live_dir` so concurrent
+/// `recall` readers always observe one whole version. The very first
+/// publish installs by plain rename while no live directory exists; there
+/// is deliberately no non-atomic fallback for the swap.
+#[allow(clippy::disallowed_methods, reason = "runs inside blocking::unblock")]
+fn exchange_live_dir(incoming: &Path, live_dir: &Path) -> Result<(), BotMemoryError> {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        let result = if live_dir.exists() {
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                incoming,
+                rustix::fs::CWD,
+                live_dir,
+                rustix::fs::RenameFlags::EXCHANGE,
+            )
+        } else {
+            rustix::fs::renameat(rustix::fs::CWD, incoming, rustix::fs::CWD, live_dir)
+        };
+        result.map_err(|error| BotMemoryError::Io(std::io::Error::from(error)))
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    {
+        let _ = (incoming, live_dir);
+        Err(BotMemoryError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "atomic memory directory exchange is not supported on this platform",
+        )))
+    }
+}
+
+/// Publishes commit `sha`'s tree into `live_dir`: checkout into a fresh
+/// isolated sibling, verify the materialized bytes still satisfy every
+/// structural invariant, then exchange it with the live tree in one rename.
+#[allow(clippy::disallowed_methods, reason = "runs inside blocking::unblock")]
+fn publish_head_tree_sync(
+    git_dir: &Path,
     live_dir: &Path,
+    sha: &str,
 ) -> Result<(), BotMemoryError> {
     let parent = live_dir
         .parent()
         .ok_or_else(|| BotMemoryError::Io(std::io::Error::other("memory dir has no parent")))?;
-    let suffix = crate::id::new();
-    let incoming = parent.join(format!(".memory.incoming.{suffix}"));
-    let backup = parent.join(format!(".memory.prev.{suffix}"));
-    mirror_dir_sync(staging_dir, &incoming)?;
-    if live_dir.exists() {
-        std::fs::rename(live_dir, &backup)?;
+    let incoming = tempfile::Builder::new()
+        .prefix(".memory.incoming.")
+        .tempdir_in(parent)?;
+    checkout_commit_tree(git_dir, sha, incoming.path())?;
+    let violations = verify_memory_tree(incoming.path())?;
+    if !violations.is_empty() {
+        let summary = violations
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(BotMemoryError::Git(format!(
+            "committed memory tree violates invariants: {summary}"
+        )));
     }
-    if let Err(err) = std::fs::rename(&incoming, live_dir) {
-        if backup.exists() {
-            let _ = std::fs::rename(&backup, live_dir);
-        }
-        return Err(BotMemoryError::Io(err));
-    }
-    if backup.exists() {
-        let _ = std::fs::remove_dir_all(&backup);
-    }
-    Ok(())
+    exchange_live_dir(incoming.path(), live_dir)
 }
 
 #[derive(Template)]
@@ -745,6 +842,7 @@ struct MemoryCommitTemplate<'a> {
     source_sender: &'a str,
     source_time: &'a str,
     verbatim_quote: &'a str,
+    operation_id: &'a str,
 }
 
 /// Provenance resolved from SQLite for one `store_fact` call.
@@ -874,6 +972,7 @@ pub fn commit_memory_staging_sync(
     staging_dir: &Path,
     fact: &str,
     source: &ResolvedFactSource,
+    operation_id: &str,
 ) -> Result<String, BotMemoryError> {
     init_if_needed(git_dir)?;
     let add_out = memory_git_base()
@@ -908,6 +1007,7 @@ pub fn commit_memory_staging_sync(
         source_sender: &source.source_sender,
         source_time: &source.source_time,
         verbatim_quote: &source.verbatim_quote,
+        operation_id,
     }
     .render()
     .expect("memory commit template must render");
@@ -1054,49 +1154,6 @@ impl<B: CollectionBackend> BotMemoryRag<B> {
         Self { backend }
     }
 
-    /// Incrementally upserts added/modified leaf `.md` files and deletes removed
-    /// ones from `may-bot-memory-<bot_id>` (never indexing `MEMORY.md`).
-    ///
-    /// # Errors
-    /// Returns [`BotMemoryError`] if reading files or updating `repo-search` fails.
-    pub async fn sync_incremental(
-        &self,
-        bot_id: &str,
-        previous_hashes: &HashMap<String, String>,
-        memory_root: &Path,
-    ) -> Result<HashMap<String, String>, BotMemoryError> {
-        let root = memory_root.to_path_buf();
-        let current = blocking::unblock(move || collect_leaf_files(&root)).await?;
-        let collection = bot_memory_collection(bot_id);
-
-        let mut to_upsert = Vec::new();
-        let mut next_hashes = HashMap::with_capacity(current.len());
-        for (rel_path, (hash, content)) in current {
-            if previous_hashes.get(&rel_path) != Some(&hash) {
-                to_upsert.push(Document {
-                    id: rel_path.clone(),
-                    title: rel_path.clone(),
-                    text: content,
-                });
-            }
-            next_hashes.insert(rel_path, hash);
-        }
-
-        let to_delete: Vec<String> = previous_hashes
-            .keys()
-            .filter(|rel| !next_hashes.contains_key(*rel))
-            .cloned()
-            .collect();
-
-        if !to_delete.is_empty() {
-            self.backend.delete(&collection, to_delete).await?;
-        }
-        if !to_upsert.is_empty() {
-            self.backend.upsert(&collection, to_upsert).await?;
-        }
-        Ok(next_hashes)
-    }
-
     /// Queries `may-bot-memory-<bot_id>` (`WireMode::Hybrid`) for `query`.
     ///
     /// Deduplicates against `ledger.seen_in_window` by normalized path and
@@ -1172,6 +1229,79 @@ impl<B: CollectionBackend> BotMemoryRag<B> {
     }
 }
 
+/// Drains the durable `bot_memory_index` outbox into `repo-search`.
+///
+/// Every dirty row is applied through idempotent backend ops, then
+/// acknowledged with its recorded hash — an upsert only counts while the
+/// live leaf still hashes to the recorded value and a tombstone deletes the
+/// document. `MEMORY.md` files are never part of the manifest.
+///
+/// # Errors
+/// Returns [`BotMemoryError`] when the queue read, a backend call, or an
+/// acknowledge fails — and also when dirty rows were skipped because their
+/// recorded leaf hash does not match the live tree, so the caller retries
+/// on the drain interval instead of dropping them silently.
+#[allow(clippy::implicit_hasher)]
+pub async fn drain_memory_index<B: CollectionBackend>(
+    db: &ChatDb,
+    bot_id: &str,
+    paths: &BotPaths,
+    rag: &BotMemoryRag<B>,
+) -> Result<(), BotMemoryError> {
+    let pending = db.pending_bot_memory_index(bot_id).await?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let live = paths.memory_dir();
+    let leaves = blocking::unblock(move || collect_leaf_files(&live)).await?;
+    let collection = bot_memory_collection(bot_id);
+    let mut skipped = 0usize;
+    let mut upserts = Vec::new();
+    let mut upsert_acks = Vec::new();
+    let mut deletes = Vec::new();
+    for (path, hash) in pending {
+        match hash {
+            Some(expected) => {
+                let Some((live_hash, content)) = leaves.get(&path) else {
+                    skipped += 1;
+                    continue;
+                };
+                if *live_hash != expected {
+                    skipped += 1;
+                    continue;
+                }
+                upserts.push(Document {
+                    id: path.clone(),
+                    title: path.clone(),
+                    text: content.clone(),
+                });
+                upsert_acks.push((path, expected));
+            }
+            None => deletes.push(path),
+        }
+    }
+    if !deletes.is_empty() {
+        let acked = deletes.clone();
+        rag.backend.delete(&collection, deletes).await?;
+        for path in acked {
+            db.ack_bot_memory_index(bot_id, &path, None).await?;
+        }
+    }
+    if !upserts.is_empty() {
+        rag.backend.upsert(&collection, upserts).await?;
+        for (path, hash) in upsert_acks {
+            db.ack_bot_memory_index(bot_id, &path, Some(&hash)).await?;
+        }
+    }
+    if skipped > 0 {
+        return Err(BotMemoryError::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("{skipped} dirty index row(s) not yet applicable"),
+        )));
+    }
+    Ok(())
+}
+
 /// Records that `recall(path)` showed `rel_path` with `file_hash` in the active
 /// uncompacted window, preventing redundant RAG injection of the same revision.
 pub fn record_leaf_seen(ledger: &mut SeenMemoryLedger, rel_path: &str, file_hash: String) {
@@ -1232,118 +1362,144 @@ pub trait CuratorFactory: Send + Sync + 'static {
     fn open_session(&self, bot_id: &str, staging_dir: PathBuf) -> CuratorSessionFuture<'_>;
 }
 
-/// Runs one `store_fact` item end-to-end.
+/// Runs one queued `store_fact` item end-to-end.
 ///
-/// 1. Resolves `(source_agent, source_time)` in SQLite (failing fast if invalid/unauthorized).
-/// 2. Mirrors `memory/` -> `memory.staging/`.
-/// 3. Runs the confined curator session on `memory.staging/`.
-/// 4. Runs `verify_memory_tree(memory.staging/)`; on any violation, feeds the
-///    rendered violation prompt back into the SAME warm curator session (up to
-///    `MAX_CURATOR_RETRIES`).
-/// 5. Commits `memory.staging/` to `memory.git` with the provenance template.
-/// 6. Atomically publishes `memory.staging/` -> `memory/`.
-/// 7. Incrementally syncs leaf `.md` files into `repo-search` (`may-bot-memory-<bot_id>`).
+/// 1. Reads `memory.git` HEAD: when its final `May-Operation:` trailer names
+///    `item.operation_id`, the serial FIFO guarantees this item's commit
+///    already landed — curation is skipped entirely so a crash can never
+///    produce a second commit or curator run for the same fact.
+/// 2. Otherwise resolves `(source_agent, source_time)`, mirrors `memory/` into
+///    the owned `memory.staging/` workspace, runs the confined curator session
+///    with up to [`MAX_CURATOR_RETRIES`] rounds of invariant feedback, and
+///    commits the verified staging tree exactly once carrying the operation
+///    id.
+/// 3. Publishes from the committed Git tree — never the writable curator
+///    sandbox — by materializing it into a fresh isolated sibling, verifying
+///    it, and exchanging it with `memory/` in one rename.
+/// 4. Acknowledges the queue row and the desired search-index manifest in one
+///    transaction (`complete_bot_store_fact`). Every failure before that
+///    commit leaves the FIFO head pending, so the next attempt republishes
+///    the same commit without duplicating it.
 ///
 /// # Errors
 /// Returns [`BotMemoryError`] if resolution, curation, invariant verification,
-/// git commit, atomic publish, or RAG sync fails.
+/// git commit, atomic publish, or the durable finish fails.
 ///
 /// # Panics
 /// Panics if a compiled Askama curator prompt template fails to render.
-#[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
-pub async fn run_one_store_fact<B: CollectionBackend>(
+pub async fn run_one_store_fact(
     db: &ChatDb,
-    bot_id: &str,
     bot_agent_id: &str,
     paths: &BotPaths,
-    fact: &str,
-    source_time: &str,
-    source_agent: Option<&str>,
+    item: &BotStoreFactRow,
     curator_factory: &dyn CuratorFactory,
-    rag: &BotMemoryRag<B>,
-    previous_leaf_hashes: &mut HashMap<String, String>,
 ) -> Result<String, BotMemoryError> {
     ensure_bot_memory_initialized(paths).await?;
-    let source =
-        resolve_store_fact_source(db, bot_id, bot_agent_id, source_time, source_agent).await?;
 
     let live_dir = paths.memory_dir();
     let staging_dir = paths.memory_staging_dir();
     let git_dir = paths.memory_git_dir();
 
-    // Mirror current live tree into isolated staging copy.
-    {
-        let src = live_dir.clone();
-        let dst = staging_dir.clone();
-        blocking::unblock(move || mirror_dir_sync(&src, &dst)).await?;
-    }
+    let committed = {
+        let git_dir = git_dir.clone();
+        let operation_id = item.operation_id.clone();
+        blocking::unblock(move || committed_head_sha(&git_dir, &operation_id)).await?
+    };
 
-    let initial_prompt = CuratorPromptTemplate {
-        bot_id,
-        fact,
-        source_agent: &source.source_agent,
-        source_sender: &source.source_sender,
-        source_time: &source.source_time,
-        verbatim_quote: &source.verbatim_quote,
-    }
-    .render()
-    .expect("curator prompt template must render");
-
-    let mut session = curator_factory
-        .open_session(bot_id, staging_dir.clone())
+    let commit_sha = if let Some(committed) = committed {
+        committed
+    } else {
+        let source = resolve_store_fact_source(
+            db,
+            &item.bot_id,
+            bot_agent_id,
+            &item.source_time,
+            item.source_agent.as_deref(),
+        )
         .await?;
-    session.step(&initial_prompt).await?;
 
-    for attempt in 0..=MAX_CURATOR_RETRIES {
-        let check_dir = staging_dir.clone();
-        let violations = blocking::unblock(move || verify_memory_tree(&check_dir)).await?;
-        if violations.is_empty() {
-            break;
+        // Mirror the current live tree into the owned disposable staging copy.
+        {
+            let src = live_dir.clone();
+            let dst = staging_dir.clone();
+            blocking::unblock(move || mirror_dir_sync(&src, &dst)).await?;
         }
-        if attempt == MAX_CURATOR_RETRIES {
-            let summary = violations
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(BotMemoryError::Curation(format!(
-                "memory tree still violates invariants after {MAX_CURATOR_RETRIES} retries: {summary}"
-            )));
-        }
-        let messages: Vec<String> = violations.into_iter().map(|v| v.message).collect();
-        let feedback = CuratorViolationsTemplate {
-            violations: &messages,
+
+        let initial_prompt = CuratorPromptTemplate {
+            bot_id: &item.bot_id,
+            fact: &item.fact,
+            source_agent: &source.source_agent,
+            source_sender: &source.source_sender,
+            source_time: &source.source_time,
+            verbatim_quote: &source.verbatim_quote,
         }
         .render()
-        .expect("curator violations template must render");
-        session.step(&feedback).await?;
-    }
+        .expect("curator prompt template must render");
 
-    // Commit verified staging tree to separated memory.git.
-    let commit_sha = {
+        let mut session = curator_factory
+            .open_session(&item.bot_id, staging_dir.clone())
+            .await?;
+        session.step(&initial_prompt).await?;
+
+        for attempt in 0..=MAX_CURATOR_RETRIES {
+            let check_dir = staging_dir.clone();
+            let violations = blocking::unblock(move || verify_memory_tree(&check_dir)).await?;
+            if violations.is_empty() {
+                break;
+            }
+            if attempt == MAX_CURATOR_RETRIES {
+                let summary = violations
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(BotMemoryError::Curation(format!(
+                    "memory tree still violates invariants after {MAX_CURATOR_RETRIES} retries: {summary}"
+                )));
+            }
+            let messages: Vec<String> = violations.into_iter().map(|v| v.message).collect();
+            let feedback = CuratorViolationsTemplate {
+                violations: &messages,
+            }
+            .render()
+            .expect("curator violations template must render");
+            session.step(&feedback).await?;
+        }
+
+        // Commit verified staging tree to separated memory.git with the
+        // operation id as provenance trailer.
         let git_dir = git_dir.clone();
         let staging_dir = staging_dir.clone();
-        let fact = fact.to_string();
-        let source = source.clone();
+        let fact = item.fact.clone();
+        let operation_id = item.operation_id.clone();
         blocking::unblock(move || {
-            commit_memory_staging_sync(&git_dir, &staging_dir, &fact, &source)
+            commit_memory_staging_sync(&git_dir, &staging_dir, &fact, &source, &operation_id)
         })
         .await?
     };
 
-    // Atomically publish staging -> live memory/.
+    // Publish the resolved commit's tree — the writable curator sandbox is
+    // never the publish source, and a republish after an unacknowledged
+    // commit restores exactly what was committed.
     {
-        let staging_dir = staging_dir.clone();
+        let git_dir = git_dir.clone();
         let live_dir = live_dir.clone();
-        blocking::unblock(move || publish_staging_atomically(&staging_dir, &live_dir)).await?;
+        let sha = commit_sha.clone();
+        blocking::unblock(move || publish_head_tree_sync(&git_dir, &live_dir, &sha)).await?;
     }
 
-    // Incrementally sync leaf .md files to repo-search (excluding MEMORY.md).
-    let next_hashes = rag
-        .sync_incremental(bot_id, previous_leaf_hashes, &live_dir)
+    // One transaction: the queue row flips done and the desired leaf manifest
+    // (minus MEMORY.md) records which search-index writes remain owed.
+    let hashes = {
+        let live_dir = live_dir.clone();
+        blocking::unblock(move || collect_leaf_files(&live_dir))
+            .await?
+            .into_iter()
+            .map(|(path, (hash, _))| (path, hash))
+            .collect()
+    };
+    db.complete_bot_store_fact(item, &commit_sha, &hashes)
         .await?;
-    *previous_leaf_hashes = next_hashes;
-
     Ok(commit_sha)
 }
 
@@ -1477,6 +1633,20 @@ impl<LLM: LanguageModel + 'static> CuratorSession for ConfinedShellCuratorSessio
     }
 }
 
+/// Whether a `store_fact` failure rejects the item — a terminal
+/// source/curator rejection gets a failed queue row so the FIFO advances —
+/// while a failed Git lookup, publication, or durable finish is transient
+/// and leaves the pending head for a retry.
+const fn is_terminal_store_fact_error(error: &BotMemoryError) -> bool {
+    matches!(
+        error,
+        BotMemoryError::InvalidPath(_)
+            | BotMemoryError::NotFound(_)
+            | BotMemoryError::SourceResolution(_)
+            | BotMemoryError::Curation(_)
+    )
+}
+
 /// Serial per-bot FIFO `store_fact` worker handle.
 #[derive(Clone)]
 pub struct BotMemoryCuratorQueue {
@@ -1494,7 +1664,9 @@ impl std::fmt::Debug for BotMemoryCuratorQueue {
 ///
 /// `coordination` is a per-bot lock shared across queue replacements: a
 /// queue spawned after a loop restart can never start a curation while a
-/// predecessor's run is still in flight.
+/// predecessor's run is still in flight. `index_coordination` does the same
+/// for the search-index worker — kept separate so a slow or down backend
+/// never holds the publication lock across a network await.
 pub struct CuratorSpawn<OnCommit> {
     /// Database handle.
     pub db: ChatDb,
@@ -1510,6 +1682,8 @@ pub struct CuratorSpawn<OnCommit> {
     pub on_commit: OnCommit,
     /// Per-bot lock serializing curation runs across queue replacements.
     pub coordination: Arc<async_lock::Mutex<()>>,
+    /// Per-bot lock serializing index drains across queue replacements.
+    pub index_coordination: Arc<async_lock::Mutex<()>>,
 }
 
 impl<OnCommit> std::fmt::Debug for CuratorSpawn<OnCommit> {
@@ -1522,78 +1696,188 @@ impl<OnCommit> std::fmt::Debug for CuratorSpawn<OnCommit> {
 
 impl BotMemoryCuratorQueue {
     /// Spawns a serial FIFO background task for `bot_id` that drains
-    /// `bot_store_fact_queue` one item at a time (`1 store_fact = 1 curator run = 1 git commit`).
-    pub fn spawn<B, OnCommit>(spawn: CuratorSpawn<OnCommit>, rag: BotMemoryRag<B>) -> Self
+    /// `bot_store_fact_queue` one item at a time (`1 store_fact = 1 curator
+    /// run = 1 git commit`), plus a separate index worker draining the
+    /// durable `bot_memory_index` outbox into `repo-search`. The two share no
+    /// lock over backend awaits, so a down index never blocks new facts.
+    pub fn spawn<B, OnCommit>(spawn: &CuratorSpawn<OnCommit>, rag: BotMemoryRag<B>) -> Self
     where
-        B: CollectionBackend + 'static,
-        OnCommit: Fn(String, Option<String>) + Send + Sync + 'static,
+        B: CollectionBackend + Clone + 'static,
+        OnCommit: Fn(String, Option<String>) + Clone + Send + Sync + 'static,
     {
-        let CuratorSpawn {
-            db,
-            bot_id,
-            bot_agent_id,
-            paths,
-            curator_factory,
-            on_commit,
-            coordination,
-        } = spawn;
+        let db = spawn.db.clone();
+        let bot_id = spawn.bot_id.clone();
+        let bot_agent_id = spawn.bot_agent_id.clone();
+        let paths = spawn.paths.clone();
+        let curator_factory = spawn.curator_factory.clone();
+        let on_commit = Arc::new(spawn.on_commit.clone());
+        let coordination = spawn.coordination.clone();
+        let index_coordination = spawn.index_coordination.clone();
         let (wake_tx, wake_rx) = async_channel::unbounded();
-        let on_commit = Arc::new(on_commit);
-        tokio::spawn(async move {
-            let mut leaf_hashes = {
-                let dir = paths.memory_dir();
-                blocking::unblock(move || collect_leaf_files(&dir))
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(k, (h, _))| (k, h))
-                    .collect::<HashMap<String, String>>()
-            };
-            loop {
+        let (index_tx, index_rx) = async_channel::unbounded::<()>();
+
+        // The index worker's lifetime is bound to the curation task: when it
+        // exits, `index_tx` drops and the worker's channel closes. It never
+        // holds the publication lock — a down backend cannot block facts.
+        tokio::spawn({
+            let db = db.clone();
+            let bot_id = bot_id.clone();
+            let paths = paths.clone();
+            async move {
+                // The first wake signals that the durable manifest is seeded;
+                // later wakes arrive on each publication.
+                if index_rx.recv().await.is_err() {
+                    return;
+                }
                 loop {
+                    let failed = {
+                        let _serialized = index_coordination.lock().await;
+                        match drain_memory_index(&db, &bot_id, &paths, &rag).await {
+                            Ok(()) => false,
+                            Err(error) => {
+                                tracing::warn!(bot_id, %error, "bot memory index drain failed");
+                                true
+                            }
+                        }
+                    };
+                    if index_rx.is_closed() {
+                        return;
+                    }
+                    let woke = if failed {
+                        // A failed drain retries on the drain timer without a
+                        // busy loop; a wake arrives on the next publication.
+                        futures_lite::future::or(
+                            async {
+                                async_io::Timer::after(may_repo_search::indexer::DRAIN_INTERVAL)
+                                    .await;
+                                true
+                            },
+                            async { index_rx.recv().await.is_ok() },
+                        )
+                        .await
+                    } else {
+                        index_rx.recv().await.is_ok()
+                    };
+                    if !woke {
+                        return;
+                    }
+                }
+            }
+        });
+
+        tokio::spawn(async move {
+            // Seed the durable manifest from the live tree BEFORE the first
+            // queued mutation, under the same lock the publication path
+            // holds: installs that predate the index table are reconciled
+            // here without racing a fresh commit's manifest, and an IO
+            // failure never substitutes an empty manifest — it retries on
+            // the drain interval or the next wake.
+            'seed: loop {
+                {
+                    let _serialized = coordination.lock().await;
+                    let dir = paths.memory_dir();
+                    match blocking::unblock(move || collect_leaf_files(&dir)).await {
+                        Ok(leaves) => {
+                            let hashes = leaves
+                                .into_iter()
+                                .map(|(path, (hash, _))| (path, hash))
+                                .collect::<HashMap<String, String>>();
+                            match db.seed_bot_memory_index(&bot_id, &hashes).await {
+                                Ok(()) => break 'seed,
+                                Err(error) => {
+                                    tracing::warn!(bot_id, %error, "failed to seed bot memory index manifest");
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(bot_id, %error, "failed to read live memory tree for index seed");
+                        }
+                    }
+                }
+                let woke = futures_lite::future::or(
+                    async {
+                        async_io::Timer::after(may_repo_search::indexer::DRAIN_INTERVAL).await;
+                        true
+                    },
+                    async { wake_rx.recv().await.is_ok() },
+                )
+                .await;
+                if !woke {
+                    return;
+                }
+            }
+            let _ = index_tx.try_send(());
+
+            loop {
+                let retry_after_failure = 'drain: loop {
                     if wake_rx.is_closed() {
                         return;
                     }
                     // Serialize BEFORE reading the queue: a replacement queue
                     // must not observe a pending item the predecessor is
-                    // about to consume.
+                    // about to consume. The guard covers the whole
+                    // publication through the durable finish, so the FIFO can
+                    // never advance past an unacknowledged commit.
                     let _serialized = coordination.lock().await;
                     let next = match db.next_pending_bot_store_fact(&bot_id).await {
                         Ok(Some(item)) => item,
-                        Ok(None) => break,
+                        Ok(None) => break 'drain false,
                         Err(error) => {
                             tracing::warn!(bot_id, %error, "failed to poll bot store_fact queue");
-                            break;
+                            break 'drain true;
                         }
                     };
                     match run_one_store_fact(
                         &db,
-                        &bot_id,
                         &bot_agent_id,
                         &paths,
-                        &next.fact,
-                        &next.source_time,
-                        next.source_agent.as_deref(),
+                        &next,
                         curator_factory.as_ref(),
-                        &rag,
-                        &mut leaf_hashes,
                     )
                     .await
                     {
                         Ok(sha) => {
-                            let _ = db.finish_bot_store_fact(next.id, Some(&sha), None).await;
+                            // The commit is durably acknowledged: report the
+                            // new memory version immediately — search-index
+                            // catching up must not delay it.
                             on_commit(bot_id.clone(), Some(sha));
+                            let _ = index_tx.try_send(());
+                        }
+                        Err(error) if is_terminal_store_fact_error(&error) => {
+                            tracing::warn!(bot_id, queue_id = next.id, %error, "bot store_fact curation rejected");
+                            if let Err(fail_error) =
+                                db.fail_bot_store_fact(next.id, &error.to_string()).await
+                            {
+                                // The rejection itself could not be recorded:
+                                // keep the head pending and back off on the
+                                // drain timer rather than tight-looping.
+                                tracing::warn!(bot_id, queue_id = next.id, %fail_error, "failed to mark rejected store_fact");
+                                break 'drain true;
+                            }
                         }
                         Err(error) => {
-                            tracing::warn!(bot_id, queue_id = next.id, %error, "bot store_fact curation failed");
-                            let _ = db
-                                .finish_bot_store_fact(next.id, None, Some(&error.to_string()))
-                                .await;
+                            // Transient (git lookup, publish, finish tx): the
+                            // FIFO head stays pending and retries on the
+                            // drain timer or the next wake.
+                            tracing::warn!(bot_id, queue_id = next.id, %error, "bot store_fact publication left pending");
+                            break 'drain true;
                         }
                     }
-                }
-                if wake_rx.recv().await.is_err() {
-                    break;
+                };
+                let woke = if retry_after_failure {
+                    futures_lite::future::or(
+                        async {
+                            async_io::Timer::after(may_repo_search::indexer::DRAIN_INTERVAL).await;
+                            true
+                        },
+                        async { wake_rx.recv().await.is_ok() },
+                    )
+                    .await
+                } else {
+                    wake_rx.recv().await.is_ok()
+                };
+                if !woke {
+                    return;
                 }
             }
         });
@@ -1612,7 +1896,7 @@ mod tests {
     use may_db::{NewBotInboxEntry, NewBotRow};
     use may_protocol::bot::{BotApprovalPolicy, BotInboxKind};
     use may_repo_search::backend::testing::MemoryCollections;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tempfile::tempdir;
 
     #[test]
@@ -1809,28 +2093,29 @@ mod tests {
             calls: calls.clone(),
             broken_first: true,
         };
-        let mut leaf_hashes = HashMap::new();
 
-        let sha1 = run_one_store_fact(
-            &db,
-            "bot-1",
-            "calm-coral-owl",
-            &paths,
-            "Record CJK food preferences",
-            &msg.ts_utc,
-            None,
-            &factory,
-            &rag,
-            &mut leaf_hashes,
-        )
-        .await
-        .expect("store_fact 1");
+        let item1 = db
+            .enqueue_bot_store_fact(
+                "bot-1",
+                "may_1_1",
+                "Record CJK food preferences",
+                &msg.ts_utc,
+                None,
+            )
+            .await
+            .expect("enqueue fact 1");
+        let sha1 = run_one_store_fact(&db, "calm-coral-owl", &paths, &item1, &factory)
+            .await
+            .expect("store_fact 1");
         assert_ne!(sha1, "");
         assert_eq!(
             calls.load(Ordering::SeqCst),
             2,
             "warm curator must receive violation feedback and retry"
         );
+        drain_memory_index(&db, "bot-1", &paths, &rag)
+            .await
+            .expect("index drain");
 
         // Check git provenance commit in separated memory.git.
         let commits = list_memory_commits_sync(&paths.memory_git_dir(), 10).expect("commits");
@@ -1843,6 +2128,15 @@ mod tests {
         );
         assert!(commits[0].message.contains("calm-coral-owl"));
         assert!(commits[0].message.contains(&msg.ts_utc));
+        assert_eq!(
+            commits[0]
+                .message
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty()),
+            Some("May-Operation: may_1_1"),
+            "commit trailer must carry the exact operation id"
+        );
 
         // Verify MEMORY.md is NOT indexed in repo-search, only leaf files.
         let indexed_ids = backend.ids(&bot_memory_collection("bot-1"));
@@ -1874,20 +2168,22 @@ mod tests {
             calls: Arc::new(AtomicUsize::new(0)),
             broken_first: false,
         };
-        let _sha2 = run_one_store_fact(
-            &db,
-            "bot-1",
-            "calm-coral-owl",
-            &paths,
-            "ramen update: prefer miso ramen",
-            &msg.ts_utc,
-            None,
-            &factory2,
-            &rag,
-            &mut leaf_hashes,
-        )
-        .await
-        .expect("store_fact 2");
+        let item2 = db
+            .enqueue_bot_store_fact(
+                "bot-1",
+                "may_1_2",
+                "ramen update: prefer miso ramen",
+                &msg.ts_utc,
+                None,
+            )
+            .await
+            .expect("enqueue fact 2");
+        let _sha2 = run_one_store_fact(&db, "calm-coral-owl", &paths, &item2, &factory2)
+            .await
+            .expect("store_fact 2");
+        drain_memory_index(&db, "bot-1", &paths, &rag)
+            .await
+            .expect("index drain 2");
         let recalled3 = rag
             .recall_for_event("bot-1", "麻辣烫", &paths.memory_dir(), &mut ledger, 5)
             .await
@@ -1927,5 +2223,552 @@ mod tests {
             violations.is_empty(),
             "staging tree must remain free of violations: {violations:?}"
         );
+    }
+
+    /// Search backend whose mutations fail while `down` is set.
+    #[derive(Debug, Clone, Default)]
+    struct FlakyCollections {
+        inner: MemoryCollections,
+        down: Arc<AtomicBool>,
+    }
+
+    #[allow(clippy::unused_async_trait_impl)]
+    impl CollectionBackend for FlakyCollections {
+        async fn upsert(
+            &self,
+            collection: &str,
+            documents: Vec<Document>,
+        ) -> Result<(), RepoSearchError> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(RepoSearchError::Launch("backend down".to_string()));
+            }
+            self.inner.upsert(collection, documents).await
+        }
+
+        async fn delete(&self, collection: &str, ids: Vec<String>) -> Result<(), RepoSearchError> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(RepoSearchError::Launch("backend down".to_string()));
+            }
+            self.inner.delete(collection, ids).await
+        }
+
+        async fn search(
+            &self,
+            collection: &str,
+            query: &str,
+        ) -> Result<Vec<may_repo_search::CollectionHit>, RepoSearchError> {
+            self.inner.search(collection, query).await
+        }
+    }
+
+    /// Curator that removes the leaf file instead of writing one.
+    struct DeletingCuratorFactory;
+
+    struct DeletingCurator {
+        staging: PathBuf,
+    }
+
+    impl CuratorFactory for DeletingCuratorFactory {
+        fn open_session(
+            &self,
+            _bot_id: &str,
+            staging_dir: PathBuf,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<Box<dyn CuratorSession>, BotMemoryError>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                Ok(Box::new(DeletingCurator {
+                    staging: staging_dir,
+                }) as Box<dyn CuratorSession>)
+            })
+        }
+    }
+
+    impl CuratorSession for DeletingCurator {
+        fn step<'a>(
+            &'a mut self,
+            _prompt: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), BotMemoryError>> + Send + 'a>> {
+            let staging = self.staging.clone();
+            Box::pin(async move {
+                let _ = std::fs::remove_file(staging.join("preference/food.md"));
+                std::fs::write(
+                    staging.join("preference/MEMORY.md"),
+                    "# Preferences\n\nNothing stored.\n",
+                )?;
+                std::fs::write(
+                    staging.join("MEMORY.md"),
+                    "# Memory\n\n- `preference/`: prefs\n",
+                )?;
+                Ok(())
+            })
+        }
+    }
+
+    fn write_test_memory_tree(root: &Path, index: &str, food: &str) {
+        std::fs::create_dir_all(root.join("preference")).expect("mkdir");
+        std::fs::write(root.join("MEMORY.md"), index).expect("index");
+        std::fs::write(
+            root.join("preference/MEMORY.md"),
+            "# Preferences\n\n- `food.md`: CJK food\n",
+        )
+        .expect("pref index");
+        std::fs::write(root.join("preference/food.md"), food).expect("food");
+    }
+
+    /// A `store_fact` whose commit already sits at `memory.git` HEAD must
+    /// republish the committed tree without ever re-running the curator —
+    /// mutated staging content must not leak into the live tree.
+    #[tokio::test]
+    async fn committed_head_skips_curation_and_restores_committed_tree() {
+        let dir = tempdir().expect("tempdir");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db");
+        let policy = BotApprovalPolicy::default();
+        db.create_bot(NewBotRow {
+            id: "bot-1",
+            agent_id: "calm-coral-owl",
+            name: "Bridge",
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: &policy,
+        })
+        .await
+        .expect("bot");
+        let paths = BotPaths::new(dir.path().join("bots/bot-1"));
+        ensure_bot_memory_initialized(&paths).await.expect("init");
+
+        let item = db
+            .enqueue_bot_store_fact(
+                "bot-1",
+                "may_1_1",
+                "Record CJK food preferences",
+                "2026-06-20T09:00:00Z",
+                None,
+            )
+            .await
+            .expect("enqueue");
+
+        // The post-commit/pre-publish crash state: HEAD already records the
+        // operation while the queue row is still pending — and the staging
+        // sandbox was since reused for different content.
+        let staging = paths.memory_staging_dir();
+        write_test_memory_tree(
+            &staging,
+            "# Memory\n\n- `preference/`: prefs\n",
+            "Likes 麻辣烫, 寿司, 비빔밥.\n",
+        );
+        let source = ResolvedFactSource {
+            source_agent: "calm-coral-owl".to_string(),
+            source_sender: "Lexo".to_string(),
+            source_time: "2026-06-20T09:00:00Z".to_string(),
+            verbatim_quote: "I love 麻辣烫".to_string(),
+        };
+        let sha = commit_memory_staging_sync(
+            &paths.memory_git_dir(),
+            &staging,
+            "Record CJK food preferences",
+            &source,
+            "may_1_1",
+        )
+        .expect("commit");
+        write_test_memory_tree(
+            &staging,
+            "# Memory\n\n- `preference/`: OTHER\n",
+            "STALE STAGING CONTENT\n",
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = ScriptedCuratorFactory {
+            calls: calls.clone(),
+            broken_first: false,
+        };
+        let republished = run_one_store_fact(&db, "calm-coral-owl", &paths, &item, &factory)
+            .await
+            .expect("republish");
+        assert_eq!(republished, sha, "the existing commit is reused verbatim");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "an already-committed op must never re-run the curator"
+        );
+        assert_eq!(
+            std::fs::read_to_string(paths.memory_dir().join("preference/food.md"))
+                .expect("live food"),
+            "Likes 麻辣烫, 寿司, 비빔밥.\n",
+            "the live tree must hold the committed bytes, not mutated staging"
+        );
+        let row = db
+            .bot_fact_operation("bot-1", "may_1_1")
+            .await
+            .expect("mapping")
+            .expect("row");
+        assert_eq!(row.status, "done");
+        assert_eq!(row.commit_sha.as_deref(), Some(sha.as_str()));
+        assert_eq!(
+            list_memory_commits_sync(&paths.memory_git_dir(), 10)
+                .expect("commits")
+                .len(),
+            1,
+            "recovery must never commit twice"
+        );
+    }
+
+    /// A crash between the atomic exchange and the durable finish leaves the
+    /// live tree already published with the head still pending: the retry
+    /// republishes the same commit and acknowledges it — no second commit, no
+    /// curator run.
+    #[tokio::test]
+    async fn publish_before_durable_finish_retries_publish_not_commit() {
+        let dir = tempdir().expect("tempdir");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db");
+        let policy = BotApprovalPolicy::default();
+        db.create_bot(NewBotRow {
+            id: "bot-1",
+            agent_id: "calm-coral-owl",
+            name: "Bridge",
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: &policy,
+        })
+        .await
+        .expect("bot");
+        let paths = BotPaths::new(dir.path().join("bots/bot-1"));
+        ensure_bot_memory_initialized(&paths).await.expect("init");
+
+        let item = db
+            .enqueue_bot_store_fact(
+                "bot-1",
+                "may_1_1",
+                "Record CJK food preferences",
+                "2026-06-20T09:00:00Z",
+                None,
+            )
+            .await
+            .expect("enqueue");
+        let staging = paths.memory_staging_dir();
+        write_test_memory_tree(
+            &staging,
+            "# Memory\n\n- `preference/`: prefs\n",
+            "Likes 麻辣烫, 寿司, 비빔밥.\n",
+        );
+        let source = ResolvedFactSource {
+            source_agent: "calm-coral-owl".to_string(),
+            source_sender: "Lexo".to_string(),
+            source_time: "2026-06-20T09:00:00Z".to_string(),
+            verbatim_quote: "I love 麻辣烫".to_string(),
+        };
+        let sha = commit_memory_staging_sync(
+            &paths.memory_git_dir(),
+            &staging,
+            "Record CJK food preferences",
+            &source,
+            "may_1_1",
+        )
+        .expect("commit");
+
+        // Fail the durable finish: the exchange still publishes first.
+        db.execute_for_test(
+            "CREATE TRIGGER fail_store_fact_finish BEFORE UPDATE ON bot_store_fact_queue BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )
+        .await
+        .expect("trigger");
+        let factory = ScriptedCuratorFactory {
+            calls: Arc::new(AtomicUsize::new(0)),
+            broken_first: false,
+        };
+        let error = run_one_store_fact(&db, "calm-coral-owl", &paths, &item, &factory)
+            .await
+            .expect_err("the failed finish must surface");
+        assert!(
+            matches!(error, BotMemoryError::Db(_)),
+            "finish failure must be a DB error, got {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(paths.memory_dir().join("preference/food.md"))
+                .expect("live food"),
+            "Likes 麻辣烫, 寿司, 비빔밥.\n",
+            "the exchange publishes before the finish transaction"
+        );
+        assert!(
+            db.next_pending_bot_store_fact("bot-1")
+                .await
+                .expect("pending")
+                .is_some(),
+            "an unacknowledged commit keeps the FIFO head pending"
+        );
+
+        db.execute_for_test("DROP TRIGGER fail_store_fact_finish")
+            .await
+            .expect("drop trigger");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory = ScriptedCuratorFactory {
+            calls: calls.clone(),
+            broken_first: false,
+        };
+        let republished = run_one_store_fact(&db, "calm-coral-owl", &paths, &item, &factory)
+            .await
+            .expect("retry publishes and finishes");
+        assert_eq!(republished, sha);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no recuration on retry");
+        assert_eq!(
+            list_memory_commits_sync(&paths.memory_git_dir(), 10)
+                .expect("commits")
+                .len(),
+            1
+        );
+        assert!(
+            db.next_pending_bot_store_fact("bot-1")
+                .await
+                .expect("pending")
+                .is_none()
+        );
+    }
+
+    /// The index outbox survives backend outages: dirty rows keep their
+    /// desired manifest until acknowledged, later facts still publish, and a
+    /// healed drain applies upserts and tombstones exactly once.
+    #[tokio::test]
+    async fn index_outbox_retries_after_backend_failure_incl_deletes() {
+        let dir = tempdir().expect("tempdir");
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("db");
+        let policy = BotApprovalPolicy::default();
+        db.create_bot(NewBotRow {
+            id: "bot-1",
+            agent_id: "calm-coral-owl",
+            name: "Bridge",
+            persona: None,
+            model: None,
+            profile_id: None,
+            enabled: true,
+            approval_policy: &policy,
+        })
+        .await
+        .expect("bot");
+        let paths = BotPaths::new(dir.path().join("bots/bot-1"));
+        let backend = FlakyCollections::default();
+        let rag = BotMemoryRag::new(backend.clone());
+        let factory = ScriptedCuratorFactory {
+            calls: Arc::new(AtomicUsize::new(0)),
+            broken_first: false,
+        };
+        let t0: jiff::Timestamp = "2026-06-20T09:00:00Z".parse().expect("ts");
+        db.enqueue_bot_inbox_at(
+            NewBotInboxEntry {
+                bot_id: "bot-1",
+                kind: BotInboxKind::UserMessage,
+                sender_id: Some("user"),
+                sender_name: Some("Lexo"),
+                body: "I love 麻辣烫",
+                meta_json: None,
+            },
+            t0,
+        )
+        .await
+        .expect("inbox source");
+
+        backend.down.store(true, Ordering::SeqCst);
+        let item1 = db
+            .enqueue_bot_store_fact(
+                "bot-1",
+                "may_1_1",
+                "Record CJK food preferences",
+                "2026-06-20T09:00:00Z",
+                None,
+            )
+            .await
+            .expect("enqueue 1");
+        // Publication is independent of the search backend: it commits,
+        // publishes and records the manifest while the backend is down.
+        run_one_store_fact(&db, "calm-coral-owl", &paths, &item1, &factory)
+            .await
+            .expect("publish during outage");
+        assert!(
+            drain_memory_index(&db, "bot-1", &paths, &rag)
+                .await
+                .is_err(),
+            "a down backend fails the drain"
+        );
+        assert!(
+            !db.pending_bot_memory_index("bot-1")
+                .await
+                .expect("pending")
+                .is_empty(),
+            "unacknowledged index rows stay dirty"
+        );
+
+        // A second fact still commits + publishes during the outage.
+        let item2 = db
+            .enqueue_bot_store_fact(
+                "bot-1",
+                "may_1_2",
+                "ramen update: prefer miso ramen",
+                "2026-06-20T09:00:00Z",
+                None,
+            )
+            .await
+            .expect("enqueue 2");
+        run_one_store_fact(&db, "calm-coral-owl", &paths, &item2, &factory)
+            .await
+            .expect("second publish during outage");
+
+        // Heal: one drain applies both manifest updates.
+        backend.down.store(false, Ordering::SeqCst);
+        drain_memory_index(&db, "bot-1", &paths, &rag)
+            .await
+            .expect("healed drain");
+        assert_eq!(
+            db.pending_bot_memory_index("bot-1").await.expect("pending"),
+            []
+        );
+        let ids = backend.inner.ids(&bot_memory_collection("bot-1"));
+        assert_eq!(
+            ids,
+            vec!["preference/food.md".to_string()],
+            "only leaf files are indexed — MEMORY.md never is"
+        );
+
+        // A fact that deletes the leaf leaves a tombstone the drain applies.
+        let item3 = db
+            .enqueue_bot_store_fact(
+                "bot-1",
+                "may_1_3",
+                "forget the food preference",
+                "2026-06-20T09:00:00Z",
+                None,
+            )
+            .await
+            .expect("enqueue 3");
+        run_one_store_fact(
+            &db,
+            "calm-coral-owl",
+            &paths,
+            &item3,
+            &DeletingCuratorFactory,
+        )
+        .await
+        .expect("deleting publish");
+
+        // The delete leg survives an outage the same way the upsert leg did.
+        backend.down.store(true, Ordering::SeqCst);
+        assert!(
+            drain_memory_index(&db, "bot-1", &paths, &rag)
+                .await
+                .is_err(),
+            "a down backend also fails the tombstone drain"
+        );
+        assert_eq!(
+            backend.inner.ids(&bot_memory_collection("bot-1")),
+            vec!["preference/food.md".to_string()],
+            "a failed delete leaves the indexed document in place"
+        );
+        // Reopen as a restarted process would, heal, and retry the drain.
+        drop(db);
+        let db = ChatDb::open(&dir.path().join("history.db"))
+            .await
+            .expect("reopen db");
+        backend.down.store(false, Ordering::SeqCst);
+        drain_memory_index(&db, "bot-1", &paths, &rag)
+            .await
+            .expect("tombstone drain");
+        assert!(
+            backend
+                .inner
+                .ids(&bot_memory_collection("bot-1"))
+                .is_empty(),
+            "the tombstone must delete the indexed document"
+        );
+        assert_eq!(
+            db.pending_bot_memory_index("bot-1").await.expect("pending"),
+            []
+        );
+        assert_eq!(
+            list_memory_commits_sync(&paths.memory_git_dir(), 10)
+                .expect("commits")
+                .len(),
+            3,
+            "one commit per durable store_fact"
+        );
+    }
+
+    /// A concurrent `MEMORY.md` reader must always observe one whole version:
+    /// the rename exchange never exposes a missing or half-written tree.
+    #[tokio::test]
+    async fn publish_exchange_never_shows_partial_tree() {
+        let dir = tempdir().expect("tempdir");
+        let paths = BotPaths::new(dir.path().join("bots/atomic"));
+        ensure_bot_memory_initialized(&paths).await.expect("init");
+        let staging = paths.memory_staging_dir();
+        let git_dir = paths.memory_git_dir();
+        let live = paths.memory_dir();
+        let source = ResolvedFactSource {
+            source_agent: "calm-coral-owl".to_string(),
+            source_sender: "Lexo".to_string(),
+            source_time: "2026-06-20T09:00:00Z".to_string(),
+            verbatim_quote: "quote".to_string(),
+        };
+
+        let allowed: std::collections::BTreeSet<String> = (0..24)
+            .map(|i| format!("# Memory v{i}\n\n- `preference/`: prefs\n"))
+            .chain(std::iter::once(
+                "# Memory Index\n\nNo facts stored yet.\n".to_string(),
+            ))
+            .collect();
+        let stop = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let reader = {
+            let live = live.clone();
+            let stop = stop.clone();
+            let observed = observed.clone();
+            std::thread::spawn(move || {
+                while stop.load(Ordering::SeqCst) == 0 {
+                    match std::fs::read_to_string(live.join("MEMORY.md")) {
+                        Ok(content) => {
+                            observed.lock().expect("observed").insert(content);
+                        }
+                        Err(error) => {
+                            observed
+                                .lock()
+                                .expect("observed")
+                                .insert(format!("READ-ERROR:{error}"));
+                        }
+                    }
+                }
+            })
+        };
+
+        for i in 0..24 {
+            write_test_memory_tree(
+                &staging,
+                &format!("# Memory v{i}\n\n- `preference/`: prefs\n"),
+                &format!("leaf v{i}\n"),
+            );
+            let sha =
+                commit_memory_staging_sync(&git_dir, &staging, "fact", &source, &format!("op_{i}"))
+                    .expect("commit");
+            publish_head_tree_sync(&git_dir, &live, &sha).expect("publish");
+        }
+        stop.store(1, Ordering::SeqCst);
+        reader.join().expect("reader");
+        let observed = observed.lock().expect("observed").clone();
+        assert!(
+            !observed.is_empty(),
+            "the reader observed no MEMORY.md reads"
+        );
+        for content in &observed {
+            assert!(
+                allowed.contains(content),
+                "reader observed a non-atomic tree state: {content:?}"
+            );
+        }
     }
 }

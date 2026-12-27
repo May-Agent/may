@@ -50,7 +50,7 @@ use super::memory::{
 use super::tools::{
     BotToolContext, CreateSessionTool, DecideApprovalTool, DelegateAgentTool, ReadAgentTool,
     RecallTool, ResumeAgentTool, ScheduleTool, SendMessageTool, SessionBridge, StopAgentTool,
-    StopSessionTool, StoreFactTool,
+    StopSessionTool, StoreFactTool, store_fact_result_text,
 };
 use crate::agent_link::AgentMessaging;
 use crate::notification::NotificationService;
@@ -571,6 +571,7 @@ where
     loops: Arc<Mutex<HashMap<String, Arc<BotLoopHandle>>>>,
     lifecycle: Arc<Mutex<HashMap<String, Arc<async_lock::Mutex<()>>>>>,
     curator_locks: Arc<Mutex<HashMap<String, Arc<async_lock::Mutex<()>>>>>,
+    index_locks: Arc<Mutex<HashMap<String, Arc<async_lock::Mutex<()>>>>>,
     shutting_down: AtomicBool,
 }
 
@@ -686,6 +687,7 @@ where
             loops: loops.clone(),
             lifecycle: Arc::new(Mutex::new(HashMap::new())),
             curator_locks: Arc::new(Mutex::new(HashMap::new())),
+            index_locks: Arc::new(Mutex::new(HashMap::new())),
             shutting_down: AtomicBool::new(false),
         });
 
@@ -1281,6 +1283,18 @@ where
             .clone()
     }
 
+    /// Per-bot async lock shared by every index worker spawned for the bot,
+    /// kept separate from the curator lock so a slow search backend never
+    /// holds up publication.
+    fn index_lock(&self, bot_id: &str) -> Arc<async_lock::Mutex<()>> {
+        self.index_locks
+            .lock()
+            .expect("bot index locks")
+            .entry(bot_id.to_string())
+            .or_default()
+            .clone()
+    }
+
     /// Stops `bot_id`'s loop and joins the task before returning: the stop
     /// signal also cancels any in-flight `run.drive`, so the active batch
     /// stays durable for the next start. Callers must hold the bot's
@@ -1363,7 +1377,7 @@ where
             let ui_bus = self.ui_event_bus.clone();
             let wake_tx_c = wake_tx.clone();
             BotMemoryCuratorQueue::spawn(
-                CuratorSpawn {
+                &CuratorSpawn {
                     db: self.db.clone(),
                     bot_id: bot.id.clone(),
                     bot_agent_id: bot.agent_id.clone(),
@@ -1379,6 +1393,7 @@ where
                         ui_bus.publish(UiEventTopics::BOTS);
                     },
                     coordination: self.curator_lock(&bot.id),
+                    index_coordination: self.index_lock(&bot.id),
                 },
                 self.rag.clone(),
             )
@@ -1430,12 +1445,6 @@ where
             reminded_once: false,
             pending_memory_recall: None,
         }));
-
-        let initial_hashes = HashMap::new();
-        let _ = self
-            .rag
-            .sync_incremental(&bot_id, &initial_hashes, &paths.memory_dir())
-            .await;
 
         // The operation journal shared with `BotHooks`: `Some` while a batch
         // run is live, `None` between batches.
@@ -1521,6 +1530,28 @@ where
                             continue;
                         }
                     };
+                    let mut ops = ops;
+                    // A `store_fact` call whose enqueue committed durably but
+                    // whose journal result never landed is not uncertain: the
+                    // fact-operations mapping re-derives the exact recorded
+                    // result instead of forcing a duplicate enqueue.
+                    match self
+                        .resolve_store_fact_results(&bot_id, &bot_row.agent_id, &mut ops)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(error) => {
+                            tracing::error!(%bot_id, %error, "failed to resolve store_fact operations");
+                            self.record_trace(
+                                &bot_id,
+                                "error",
+                                &format!("store_fact journal resolution failed: {error}"),
+                            )
+                            .await;
+                            wait_on_wake_or_stop(&wake_rx, &stop_rx).await;
+                            continue;
+                        }
+                    }
                     if ops.iter().any(|op| op.result_json.is_none()) {
                         // At least one journaled call left no result: replaying
                         // the batch through the model could duplicate an
@@ -1718,7 +1749,7 @@ where
                         .join("\n");
                     let recall_block = {
                         let mut ledger_snapshot = seen_memory.lock().map_or_default(|g| g.clone());
-                        let recalled = self
+                        let recalled = match self
                             .rag
                             .recall_for_event(
                                 &bot_id,
@@ -1728,8 +1759,13 @@ where
                                 MAX_RAG_HITS,
                             )
                             .await
-                            .ok()
-                            .flatten();
+                        {
+                            Ok(recalled) => recalled,
+                            Err(error) => {
+                                tracing::warn!(%bot_id, %error, "bot memory recall failed");
+                                None
+                            }
+                        };
                         if let Ok(mut guard) = seen_memory.lock() {
                             *guard = ledger_snapshot;
                         }
@@ -2040,7 +2076,7 @@ where
             bot_id: bot.id.clone(),
             db: self.db.clone(),
             paused_for_inbox,
-            journal,
+            journal: journal.clone(),
             run_checkpoints,
             seen_memory: seen_memory.clone(),
         };
@@ -2057,7 +2093,7 @@ where
             .hooks(hooks)
             .context_source(context_source)
             .tool(SendMessageTool::new(tool_ctx.clone()))
-            .tool(StoreFactTool::new(tool_ctx.clone()))
+            .tool(StoreFactTool::new(tool_ctx.clone(), journal.clone()))
             .tool(RecallTool::new(tool_ctx.clone()))
             .tool(DelegateAgentTool::new(tool_ctx.clone()))
             .tool(StopAgentTool::new(tool_ctx.clone()))
@@ -2136,6 +2172,47 @@ where
             });
 
         Ok(agent)
+    }
+
+    /// Re-derives recorded results for `store_fact` operations whose enqueue
+    /// committed durably but whose journal result never landed before the
+    /// run was interrupted. The durable `(bot_id, operation_id)` mapping
+    /// stores the canonical resolved source, so the recorded result is
+    /// reproduced without re-reading the possibly removed original message —
+    /// no second queue row, no uncertainty notice.
+    ///
+    /// # Errors
+    /// Returns [`ChatDbError`] on storage failure — the batch then waits for
+    /// the next wake, journaled rows unchanged.
+    async fn resolve_store_fact_results(
+        &self,
+        bot_id: &str,
+        bot_agent_id: &str,
+        ops: &mut [BotOperation],
+    ) -> Result<(), ChatDbError> {
+        for op in ops.iter_mut() {
+            if op.result_json.is_some() || op.name != "store_fact" {
+                continue;
+            }
+            let Some(item) = self.db.bot_fact_operation(bot_id, &op.call_id).await? else {
+                continue;
+            };
+            let result = ToolResult::text(store_fact_result_text(
+                item.id,
+                item.source_agent.as_deref().unwrap_or(bot_agent_id),
+                &item.source_time,
+            ));
+            let result_json = serde_json::to_string(&result).map_err(|error| {
+                ChatDbError::Storage(format!(
+                    "failed to encode resolved store_fact result: {error}"
+                ))
+            })?;
+            self.db
+                .finish_bot_operation(bot_id, op.batch_id, &op.call_id, &result_json)
+                .await?;
+            op.result_json = Some(result_json);
+        }
+        Ok(())
     }
 
     /// Terminalizes a batch that holds journaled calls with unknown results:
