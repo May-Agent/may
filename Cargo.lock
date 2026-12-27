@@ -5842,7 +5842,7 @@ dependencies = [
 
 [[package]]
 name = "may-agent"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aither-agent",
  "aither-codex",
@@ -6407,7 +6407,7 @@ dependencies = [
 
 [[package]]
 name = "may-patch"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "askama 0.16.1",
  "tempfile",
